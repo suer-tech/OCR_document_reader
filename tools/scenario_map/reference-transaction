@@ -1,0 +1,30 @@
+#!/bin/sh
+# An optional observer. Git must always be able to finish its transaction.
+[ "$1" = committed ] || exit 0
+updated=false
+while read -r old new ref; do
+    [ "$ref" = refs/remotes/origin/main ] && [ "$old" != "$new" ] || continue
+    case "$new" in *[!0]*) updated=true ;; esac
+done
+[ "$updated" = true ] || exit 0
+
+# The installed tools and dependencies belong to a dedicated detached worktree.
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 0
+unset $(git rev-parse --local-env-vars)
+cd "$common/ocr-atlas-viewer" || exit 0
+atlas=tools/scenario_map
+trusted=$(cat "$common/ocr-atlas-viewer.sha") || exit 0
+if [ "$(git rev-parse --verify HEAD)" != "$trusted" ] ||
+   ! git diff --no-ext-diff --quiet "$trusted" -- "$atlas"; then
+    echo 'OCR atlas update skipped. Check the installed tools against the trusted revision.' >&2
+    exit 0
+fi
+python="$atlas/.venv/bin/python"
+[ -x "$python" ] || python="$atlas/.venv/Scripts/python.exe"
+if [ ! -x "$python" ]; then
+    echo 'OCR atlas update skipped. Set up the environment in ocr-atlas-viewer (tools/scenario_map/README.md).' >&2
+    exit 0
+fi
+PYTHONUTF8=1 "$python" "$atlas/sync.py" ||
+    echo 'OCR atlas update failed. Run tools/scenario_map/sync.py from ocr-atlas-viewer for details.' >&2
+exit 0

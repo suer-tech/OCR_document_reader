@@ -1,0 +1,29 @@
+<div id="codePanel" hidden>
+  <div class="code-fields">
+    <select id="codeScope" aria-label="Область кода"><option value="pipeline">Обработка OCR</option><option value="all">Весь репозиторий</option><option value="tests">Тесты</option></select>
+    <input id="codeSearch" type="search" placeholder="Найти модуль или функцию" aria-label="Поиск по модулям и функциям">
+    <select id="codeFile" aria-label="Файл"></select>
+    <select id="codeFunc" aria-label="Функция"></select>
+    <select id="codeSite" aria-label="Конструкция исходного кода"></select>
+  </div>
+  <small id="codeStatus" role="status"></small>
+</div>
+<div id="examplesPanel" hidden class="player-panel">
+  <div class="code-fields">
+    <input type="search" id="exampleQuery" aria-label="Поиск записи теста" placeholder="Найти запись теста">
+    <select id="examplePick" aria-label="Запись успешного теста"></select>
+    <select id="exampleScale" aria-label="Детализация записи"><option value="component">По компонентам</option><option value="function">По функциям</option><option value="line">По строкам</option></select>
+    <input type="range" id="examplePos" aria-label="Шаг записи" min="0" max="0" value="0">
+  </div>
+</div>
+<div class="player-panel" id="playerPanel">
+  <div class="player-controls">
+    <label class="sr-only" for="scenarioPick">Сценарий воспроизведения</label><select id="scenarioPick"></select>
+    <button id="playRoute" type="button">▶ Запустить</button>
+    <button id="pauseRoute" type="button" disabled>Пауза</button>
+    <select id="playSpeed" aria-label="Темп воспроизведения"><option value="1100">1×</option><option value="550">2×</option><option value="2200">½×</option></select>
+  </div>
+  <div id="playStatus" aria-live="polite"></div><div id="playChoices"></div>
+  <details id="playHistory" hidden><summary>Пройденный путь</summary><ol></ol><button id="replayRoute">Повторить этот путь</button></details>
+</div>
+<div id="codeViewport" hidden></div>

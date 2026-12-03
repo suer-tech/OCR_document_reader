@@ -83,3 +83,9 @@ Thumbs.db
 *.jpeg
 
 nul
+
+!/.agents/skills/ocr-code-review/SKILL.md
+!/.agents/skills/ocr-code-review/references/candidate.md
+!/tools/scenario_map/package.json
+!/tools/scenario_map/package-lock.json
+/tools/scenario_map/node_modules/

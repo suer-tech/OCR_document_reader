@@ -8,6 +8,12 @@
 
 ## 🗂 Оглавление Wiki
 
+### Карта обработки документов и скиллы Codex
+
+[Интерактивная карта](DOCUMENT_PROCESSING_SCENARIOS.html) · [Карта в Markdown](DOCUMENT_PROCESSING_SCENARIOS.md) · [Запуск и обновление на другом компьютере](../../tools/scenario_map/README.md)
+
+Для тестов создай Python-окружение проекта и из корня клона установи зависимости командой `python -m pip install -e "./OCR-document-parser[dev]"`. В Codex открой корень клона. Команда `$ocr-testing` запускает отдельный тестовый процесс. Команда `$ocr-code-review` проверяет подготовленные изменения и вызывает `$ocr-testing` для входного и финального прогонов.
+
 ### Основная документация
 
 1. [🏛 Архитектура Системы (ARCHITECTURE.md)](/docs/wiki/ARCHITECTURE.md)
