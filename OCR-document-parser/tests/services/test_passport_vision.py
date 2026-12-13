@@ -213,10 +213,49 @@ def test_rejected_values_keep_contract_and_raw_text():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile_id", ["passport_main", "passport_registration"])
+@pytest.mark.parametrize("content_type", ["text", "doc", "docx", "image"])
+async def test_passport_source_follows_input_on_initial_and_retry(picture, transport, profile_id, content_type):
+    profile = router.load_profile(profile_id)
+    client, respond = transport
+    values = {
+        "passport_series": "0306", "passport_number": "001234", "last_name": "Тестов",
+        "first_name": "Иван", "patronymic": "Иванович", "gender": "Мужской",
+        "birth_date": "01.02.1990", "birth_place": "г. Тестовый", "issue_date": "03.04.2010",
+        "department_code": "001-002", "issued_by": "Тестовым отделом",
+        "registration_address": "123456, г. Тестовый, ул. Синтетическая, д. 17А, кв. 999",
+        "region": "Тестовая область", "city": "г. Тестовый", "street": "ул. Синтетическая",
+        "post_index": None,
+    }
+    missing = "registration_address" if profile_id == "passport_registration" else "birth_place"
+    initial = {name: values[name] for name in profile["fields"]}
+    initial[missing] = None
+    respond(answer(profile, **initial))
+    first = client.post.return_value
+    respond({missing: values[missing], "raw_text": values[missing]})
+    client.post.side_effect = [first, client.post.return_value]
+    source_text = "Текст исходного документа"
+    fields = await document_intel_service.simple_extract_fields(
+        source_text, profile, profile_id, "run", "doc", str(picture), content_type=content_type,
+    )
+    assert client.post.await_count == 2
+    assert fields[missing]["empty_field_retries"] == 1
+    expected_value = "Г. ТЕСТОВЫЙ" if missing == "birth_place" else values[missing]
+    assert fields[missing]["value"] == expected_value
+    if content_type != "image":
+        assert fields["_raw_text"] == source_text
+    expected_source = "из изображения паспорта" if content_type == "image" else "из текста документа"
+    for name in set(profile["fields"]) - {"post_index"}:
+        assert fields[name]["value"] is not None
+        assert expected_source in fields[name]["reasoning"]
+        assert fields[name]["source"] == "passport_vision"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("address,expected,lookup_count", [
     ("г. Тест, ул. Тестовая, д. 1", "123456", 1),
     ("654321, г. Тест, ул. Тестовая, д. 1", "654321", 0),
-])
+], ids=["directory", "printed"])
 async def test_registration_verifies_index_without_another_model_request(
     picture, transport, monkeypatch, address, expected, lookup_count
 ):
@@ -227,6 +266,9 @@ async def test_registration_verifies_index_without_another_model_request(
     monkeypatch.setattr(vision, "search_postal_index_by_address", lookup)
     fields = await vision.extract_passport_fields(str(picture), profile)
     assert fields["post_index"]["value"] == expected
+    assert fields["post_index"]["confidence"] == (0.9 if lookup_count else 1.0)
+    assert fields["post_index"]["source"] == ("tool_fallback" if lookup_count else "registration_address")
+    assert ("DaData" in fields["post_index"]["reasoning"]) == bool(lookup_count)
     assert lookup.call_count == lookup_count
     client.post.assert_awaited_once()
 
@@ -288,7 +330,8 @@ async def test_worker_routes_passport_input_and_saves_results(
     ocr = (MagicMock(wraps=run_processor.ocr_service.extract_text_at_ingest) if from_text else
            MagicMock(side_effect=AssertionError("Separate OCR must never run")))
     monkeypatch.setattr(run_processor.ocr_service, "extract_text_at_ingest", ocr)
-    monkeypatch.setattr(vision, "search_postal_index_by_address", MagicMock(return_value=""))
+    lookup = MagicMock(return_value="")
+    monkeypatch.setattr(vision, "search_postal_index_by_address", lookup)
     profile = router.load_profile(profile_id)
     client, respond = transport
     model_text = "" if response_kind == "empty" else "ТЕСТОВ 03 06 001234"
@@ -324,6 +367,7 @@ async def test_worker_routes_passport_input_and_saves_results(
     else:
         ocr.assert_not_called()
     assert client.post.await_count == 4
+    lookup.assert_not_called()
     webhook.assert_awaited_once()
     assert webhook.await_args.args[1]["raw_text"] == expected_text
     assert webhook.await_args.args[1]["status"] == "done"
@@ -338,7 +382,14 @@ async def test_worker_routes_passport_input_and_saves_results(
         assert stored.text == expected_text
         fields = session.scalar(select(models.StructuredVersion)).data
         assert "_raw_text" not in fields
-        assert fields[next(iter(profile["fields"]))]["source"] in {"passport_vision","registration_address"}
+        first = next(iter(profile["fields"]))
+        assert fields[first]["source"] == "passport_vision"
+        assert fields[first]["reasoning"] == webhook.await_args.args[1]["fields"][first]["reasoning"]
+        if profile_id == "passport_registration":
+            assert fields["post_index"]["value"] is None
+            assert webhook.await_args.args[1]["fields"]["post_index"]["value"] is None
+        if from_text:
+            assert "изображения" not in fields[first]["reasoning"]
         quality = session.scalar(select(models.QualityScore))
         assert quality.technical_score == (0.8 if expected_text else 0.2)
     engine.dispose()
