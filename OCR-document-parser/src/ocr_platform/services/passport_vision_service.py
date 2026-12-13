@@ -15,10 +15,14 @@ import pymupdf
 from PIL import Image, ImageOps, ImageSequence
 
 from ocr_platform.config.settings import get_settings
-from ocr_platform.services.agent_tools import search_postal_index_by_address
 from ocr_platform.observability.logging import get_logger
-from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
-
+from ocr_platform.services.agent_tools import search_postal_index_by_address
+from ocr_platform.services.field_retries import (
+    MAX_EMPTY_FIELD_RETRIES,
+    empty_value,
+    merge_missing,
+    required_names,
+)
 
 PASSPORT_PROFILES = {"passport_main", "passport_registration"}
 logger = get_logger(__name__)
@@ -184,7 +188,7 @@ def _prompt(profile: dict[str, Any], *, from_text: bool = False) -> str:
     )
 
 
-def _parse_fields(content: str, profile: dict[str, Any]) -> dict:
+def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = False) -> dict:
     try:
         data = json.loads(content)
     except (ValueError, TypeError) as exc:
@@ -194,7 +198,11 @@ def _parse_fields(content: str, profile: dict[str, Any]) -> dict:
         raise ValueError("Passport vision returned unexpected or missing fields")
     raw_text = data.pop("raw_text")
     if not isinstance(raw_text, str):
-        raise ValueError("Passport vision raw_text must be a string")
+        raise ValueError("Passport vision raw_text must be a string")  # noqa: TRY004 - Invalid provider JSON is a value error.
+    source_reason = (
+        "Прямое извлечение из текста документа." if from_text
+        else "Прямое извлечение из изображения паспорта."
+    )
     results = {}
     for name, value in data.items():
         if value is not None and not isinstance(value, str):
@@ -217,7 +225,7 @@ def _parse_fields(content: str, profile: dict[str, Any]) -> dict:
             "reasoning": (
                 "Значение отклонено проверкой формата; требуется ручная проверка исходного текста."
                 if isinstance(original_value, str) and original_value.strip() and value is None
-                else "Прямое извлечение из изображения паспорта."
+                else source_reason
             ),
             "source": "passport_vision",
         }
@@ -228,26 +236,35 @@ def _parse_fields(content: str, profile: dict[str, Any]) -> dict:
 
 
 def _verify_postal_index(results: dict) -> None:
-    """Preserve the existing reference lookup, without another model call."""
+    """Only trust an index in the address or the directory's success response."""
     if "post_index" not in results:
         return
     address = results.get("registration_address", {}).get("value")
     value = None
     source = "registration_address"
+    reason = "Почтовый индекс не подтверждён."
     if address:
-        match = re.search(r"(?<!\d)(\d{6})(?!\d)", address)
-        if not match:
+        match = re.search(r"(?<!\d)([0-9]{6})(?!\d)", address)
+        if match:
+            value = match.group(1)
+            reason = "Почтовый индекс указан в адресе регистрации."
+        else:
             source = "tool_fallback"
             try:
                 lookup = search_postal_index_by_address(None, address)
-            except Exception:
+            except Exception:  # noqa: BLE001 - Never propagate lookup errors containing a private address.
                 lookup = ""
-            match = re.search(r"(?<!\d)(\d{6})(?!\d)", lookup or "")
-        value = match.group(1) if match else None
+            match = re.fullmatch(r"Found postal index: ([0-9]{6})", lookup) if isinstance(lookup, str) else None
+            if match:
+                value = match.group(1)
+                reason = "Почтовый индекс подтверждён по справочнику DaData."
+    confidence = 0.0
+    if value is not None:
+        confidence = 1.0 if source == "registration_address" else 0.9
     results["post_index"] = {
         "value": value,
-        "confidence": (1.0 if source == "registration_address" else 0.9) if value else 0.0,
-        "reasoning": "Почтовый индекс проверен по адресу регистрации и справочному поиску.",
+        "confidence": confidence,
+        "reasoning": reason,
         "source": source,
     }
 
@@ -291,7 +308,7 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ValueError("Passport vision returned an invalid response") from exc
-        return _parse_fields(content, requested_profile)
+        return _parse_fields(content, requested_profile, from_text=from_text)
 
     # Transport failures of the initial request still fail the run. Missing
     # values have a separate bounded retry policy, without re-reading good fields.

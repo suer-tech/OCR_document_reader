@@ -1,7 +1,7 @@
-import re
-import socket
 import concurrent.futures
+import re
 from functools import lru_cache
+
 import requests
 from bs4 import BeautifulSoup
 from pydantic_ai import RunContext
@@ -14,8 +14,6 @@ DDGS_TIMEOUT = 15
 
 _inn_search_cache: dict[str, str] = {}
 _name_search_cache: dict[str, str] = {}
-_postal_index_cache: dict[str, str] = {}
-
 
 
 def _extract_inn_from_text(text: str) -> str | None:
@@ -45,7 +43,7 @@ def _fetch_page_text(url: str, timeout: int = 8) -> str | None:
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "html.parser")
             return soup.get_text(" ", strip=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Optional page fetch must tolerate third-party parser failures.
         logger.debug("fetch_page_failed", url=url, error=str(exc))
     return None
 
@@ -114,7 +112,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
                     logger.info("inn_found_via_dadata", inn=dadata_inn)
                     _inn_search_cache[creditor_name] = f"Found INN: {dadata_inn}"
                     return _inn_search_cache[creditor_name]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - A failed provider future must not prevent other INN lookups.
                 logger.warning("dadata_search_failed", error=str(e))
 
             # Быстрая проверка Yahoo
@@ -125,7 +123,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
                     logger.info("inn_found_via_yahoo", inn=inn)
                     _inn_search_cache[creditor_name] = f"Found INN: {inn}"
                     return _inn_search_cache[creditor_name]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - A failed provider future must not prevent other INN lookups.
                 logger.warning("yahoo_search_failed", error=str(e))
 
             # Проверка DuckDuckGo
@@ -164,7 +162,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
         logger.warning("ddg_search_timed_out", creditor_name=creditor_name)
     except ImportError:
         logger.warning("duckduckgo_search_not_installed")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - DDGS may raise provider-specific errors before HTML fallback.
         logger.warning("ddg_search_failed", error=str(exc))
 
     # --- Шаг 2: Фоллбэк на прямой HTML запрос к DuckDuckGo ---
@@ -187,130 +185,124 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
                     logger.info("inn_found_in_html_snippet", inn=inn)
                     _inn_search_cache[creditor_name] = f"Found INN: {inn}"
                     return _inn_search_cache[creditor_name]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - The final HTML fallback must tolerate third-party parser errors.
         logger.warning("ddg_html_fallback_failed", error=str(exc))
 
     _inn_search_cache[creditor_name] = "INN not found. Could not locate the INN for the given creditor name via web search."
     return _inn_search_cache[creditor_name]
 
 
+# The model can mix a person's name or free text into an address. Accept only
+# labelled components, including numbered streets such as "ул. 8 Марта".
+_PLACE_NAME = r"[а-яё]{2,64}(?:-[а-яё]{1,64}){0,3}"
+_ADDRESS_SEPARATOR = r"(?:,\s*|\s+)"
+_POSTAL_LOCATION = re.compile(
+    rf"(?:(?:республика\s+(?P<republic>{_PLACE_NAME})|"
+    rf"(?P<region>{_PLACE_NAME})\s+(?P<region_type>область|обл|край)\.?){_ADDRESS_SEPARATOR})?"
+    rf"(?P<place_type>город|г|село|с|деревня|дер|пос[её]лок|пос|пгт)\.?\s+(?P<place>{_PLACE_NAME}){_ADDRESS_SEPARATOR}"
+    r"(?P<street_type>улица|ул|переулок|пер|проспект|просп|пр-кт|шоссе|проезд|площадь|пл|набережная|наб|бульвар)\.?\s+"
+    rf"(?P<street>(?:[0-9]{{1,4}}\s+)?{_PLACE_NAME}){_ADDRESS_SEPARATOR}",
+    re.IGNORECASE,
+)
+# A slash, hyphen or single "к." can separate a private unit from the house.
+_BUILDING_NUMBER = r"[0-9]{1,5}[а-яёa-z]?"
+_BLOCK_LABEL = r"(?:корпус|корп|строение|стр)"
+_POSTAL_BUILDING = re.compile(
+    rf"(?<!\w)(?:дом|д)\.?\s*№?\s*(?P<house>{_BUILDING_NUMBER})"
+    rf"(?:{_ADDRESS_SEPARATOR}(?P<block_type>{_BLOCK_LABEL})\.?\s*№?\s*(?P<block>{_BUILDING_NUMBER}))?",
+    re.IGNORECASE,
+)
+_POSTAL_UNIT = re.compile(
+    r"(?:[\s,;]+(?:(?:кв(?:артира)?|ком(?:ната|н)?|пом(?:ещ(?:ение)?)?|оф(?:ис)?)\.?\s*№?\s*)?"
+    r"[0-9]{1,5}[а-яё]?)?",
+    re.IGNORECASE,
+)
+_POSTAL_TYPES = (
+    ("республика", "респ"), ("область", "обл"), ("край",),
+    ("город", "г"), ("село", "с"), ("деревня", "дер", "д"), ("поселок", "пос", "п"),
+    ("пгт", "поселок городского типа"), ("улица", "ул"), ("переулок", "пер"),
+    ("проспект", "просп", "пр-кт"), ("шоссе", "ш"), ("проезд", "пр-д"),
+    ("площадь", "пл"), ("набережная", "наб"), ("бульвар", "б-р"),
+    ("дом", "д"), ("корпус", "корп", "к"), ("строение", "стр"),
+)
+
+
+def _postal_text(value: str) -> str:
+    return " ".join(value.casefold().replace("ё", "е").split())
+
+
+def _matches_postal_component(data: dict, key: str, expected: str | None, label: str | None) -> bool:
+    """Compare DaData's name and any supplied short and long type labels."""
+    actual = data.get(key)
+    types = [data[k] for k in (f"{key}_type", f"{key}_type_full") if data.get(k) is not None]
+    if expected is None:
+        return actual is None and not types
+    if not isinstance(actual, str) or _postal_text(actual) != _postal_text(expected):
+        return False
+    # A building can have both a corpus and a structure with the same number.
+    if key == "block" and not types:
+        return False
+    expected_type = _postal_text(label or "")
+    allowed = next((group for group in _POSTAL_TYPES if expected_type in group), ())
+    return all(isinstance(t, str) and _postal_text(t).rstrip(".") in allowed for t in types)
+
+
 def search_postal_index_by_address(ctx: RunContext[str], address: str) -> str:
-    """Search for the postal index (zip code) of a Russian address using DaData and DuckDuckGo fallback.
+    """Look up a Russian building's postal index in DaData without sending unit details."""
+    from ocr_platform.config.settings import get_settings
 
-    Args:
-        address: Full or partial Russian address string (e.g. 'г. Москва, ул. Ленина, д. 1').
-
-    Returns:
-        String like 'Found postal index: 123456' or a message explaining why it was not found.
-    """
-    address = address.strip()
-    if not address:
-        return "Postal index not found. Empty address provided."
-
-    cached = _postal_index_cache.get(address)
-    if cached is not None:
-        logger.info("postal_index_cache_hit", address=address, result=cached)
-        return cached
-
-    logger.info("search_postal_index_by_address", address=address)
-
-    # --- Шаг 1: DaData suggest/address (наиболее точный) ---
+    missing = "Postal index not found."
+    # Only the building is needed. Never send an unparsed address, even on failure.
+    address = " ".join(address.split())
+    location = _POSTAL_LOCATION.match(address)
+    if not location:
+        return missing
+    building = _POSTAL_BUILDING.match(address, location.end())
+    if not building or not _POSTAL_UNIT.fullmatch(address, building.end()):
+        return missing
+    query = location.group() + building.group()
     try:
-        from ocr_platform.config.settings import get_settings
         api_key = get_settings().dadata_api_key
-        if api_key:
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Token {api_key}",
-            }
-            resp = requests.post(
-                "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/address",
-                json={"query": address, "count": 1},
-                headers=headers,
-                timeout=8,
-            )
-            if resp.status_code == 200:
-                suggestions = resp.json().get("suggestions", [])
-                if suggestions:
-                    postal_code = suggestions[0].get("data", {}).get("postal_code")
-                    if postal_code:
-                        logger.info("postal_index_found_via_dadata", index=postal_code, address=address)
-                        result = f"Found postal index: {postal_code}"
-                        _postal_index_cache[address] = result
-                        return result
-            else:
-                logger.warning("dadata_address_api_error", status_code=resp.status_code)
-        else:
-            logger.warning("dadata_api_key_missing_for_postal_index")
-    except Exception as exc:
-        logger.warning("dadata_address_search_failed", error=str(exc))
-
-    # --- Шаг 2: DuckDuckGo поиск как фоллбэк ---
-    logger.info("fallback_to_ddg_for_postal_index", address=address)
-    try:
-        from duckduckgo_search import DDGS
-        query = f"почтовый индекс {address}"
-        with DDGS() as ddg:
-            results = list(ddg.text(query, max_results=5, safesearch="off"))
-
-        index_pattern = re.compile(r"\b(\d{6})\b")
-        for r in results:
-            snippet = f"{r.get('title', '')} {r.get('body', '')}"
-            m = index_pattern.search(snippet)
-            if m:
-                postal_code = m.group(1)
-                logger.info("postal_index_found_via_ddg_snippet", index=postal_code, address=address)
-                result = f"Found postal index: {postal_code}"
-                _postal_index_cache[address] = result
-                return result
-
-        # Заходим на первые 2 страницы
-        for r in results[:2]:
-            page_url = r.get("href", "")
-            if not page_url:
-                continue
-            page_text = _fetch_page_text(page_url)
-            if page_text:
-                m = index_pattern.search(page_text)
-                if m:
-                    postal_code = m.group(1)
-                    logger.info("postal_index_found_on_page", index=postal_code, url=page_url)
-                    result = f"Found postal index: {postal_code}"
-                    _postal_index_cache[address] = result
-                    return result
-    except ImportError:
-        logger.warning("duckduckgo_search_not_installed")
-    except Exception as exc:
-        logger.warning("ddg_postal_index_search_failed", error=str(exc))
-
-    # --- Шаг 3: Прямой HTML-запрос к DuckDuckGo ---
-    try:
-        query = f"почтовый индекс {address}"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        resp = requests.post(
-            "https://html.duckduckgo.com/html/",
-            data={"q": query},
-            headers=headers,
-            timeout=10,
+        if not api_key:
+            return missing
+        response = requests.post(
+            "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/address",
+            json={"query": query, "count": 2},
+            headers={"Accept": "application/json", "Authorization": f"Token {api_key}"},
+            timeout=8,
+            allow_redirects=False,
         )
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "html.parser")
-            index_pattern = re.compile(r"\b(\d{6})\b")
-            for a in soup.find_all("a", class_="result__snippet")[:5]:
-                m = index_pattern.search(a.text)
-                if m:
-                    postal_code = m.group(1)
-                    logger.info("postal_index_found_in_html_snippet", index=postal_code)
-                    result = f"Found postal index: {postal_code}"
-                    _postal_index_cache[address] = result
-                    return result
-    except Exception as exc:
-        logger.warning("ddg_html_postal_index_fallback_failed", error=str(exc))
+        if response.status_code != 200:
+            return missing
+        payload = response.json()
+    except Exception as exc:  # noqa: BLE001 - Never propagate an exception containing the submitted address.
+        # A caller logs exceptions verbatim, including transport errors with the submitted address.
+        logger.warning("postal_index_lookup_failed", error=type(exc).__name__)
+        return missing
 
-    result = "Postal index not found. Could not locate the postal index for the given address via web search."
-    _postal_index_cache[address] = result
-    return result
+    suggestions = payload.get("suggestions") if isinstance(payload, dict) else None
+    if not isinstance(suggestions, list) or len(suggestions) != 1 or not isinstance(suggestions[0], dict):
+        return missing
+    data = suggestions[0].get("data")
+    if not isinstance(data, dict):
+        return missing
+    region = location["region"] or location["republic"]
+    if region and not _matches_postal_component(data, "region", region, location["region_type"] or "республика"):
+        return missing
+    # A settlement can belong to a larger city. The innermost place must match.
+    place_key = "settlement" if data.get("settlement") is not None else "city"
+    if not _matches_postal_component(data, place_key, location["place"], location["place_type"]):
+        return missing
+    if not _matches_postal_component(data, "street", location["street"], location["street_type"]):
+        return missing
+    if not _matches_postal_component(data, "house", building["house"], "дом"):
+        return missing
+    if not _matches_postal_component(data, "block", building["block"], building["block_type"]):
+        return missing
+    code = data.get("postal_code")
+    if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
+        return missing
+    return f"Found postal index: {code}"
 
 
 def search_creditor_name(ctx: RunContext[str], inn: str) -> str:
@@ -374,7 +366,7 @@ def _search_by_inn(inn: str) -> str | None:
             return "\n".join(texts)
         else:
             logger.warning("dadata_api_error", status_code=resp.status_code, error=resp.text)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Optional company enrichment must tolerate provider failures.
         logger.warning("dadata_request_failed", error=str(exc))
         
     return None
