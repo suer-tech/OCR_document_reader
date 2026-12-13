@@ -10,7 +10,6 @@ import requests
 from ocr_platform.config import settings
 from ocr_platform.services import agent_tools, passport_vision_service
 
-
 BUILDING = "г. Тестовый, ул. Синтетическая, д. 17А"
 ADDRESS = BUILDING + ", кв. 999"
 URL = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/address"

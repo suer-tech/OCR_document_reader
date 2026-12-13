@@ -1,6 +1,7 @@
-import re
 import concurrent.futures
+import re
 from functools import lru_cache
+
 import requests
 from bs4 import BeautifulSoup
 from pydantic_ai import RunContext
@@ -42,7 +43,7 @@ def _fetch_page_text(url: str, timeout: int = 8) -> str | None:
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "html.parser")
             return soup.get_text(" ", strip=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Optional page fetch must tolerate third-party parser failures.
         logger.debug("fetch_page_failed", url=url, error=str(exc))
     return None
 
@@ -111,7 +112,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
                     logger.info("inn_found_via_dadata", inn=dadata_inn)
                     _inn_search_cache[creditor_name] = f"Found INN: {dadata_inn}"
                     return _inn_search_cache[creditor_name]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - A failed provider future must not prevent other INN lookups.
                 logger.warning("dadata_search_failed", error=str(e))
 
             # Быстрая проверка Yahoo
@@ -122,7 +123,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
                     logger.info("inn_found_via_yahoo", inn=inn)
                     _inn_search_cache[creditor_name] = f"Found INN: {inn}"
                     return _inn_search_cache[creditor_name]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - A failed provider future must not prevent other INN lookups.
                 logger.warning("yahoo_search_failed", error=str(e))
 
             # Проверка DuckDuckGo
@@ -161,7 +162,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
         logger.warning("ddg_search_timed_out", creditor_name=creditor_name)
     except ImportError:
         logger.warning("duckduckgo_search_not_installed")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - DDGS may raise provider-specific errors before HTML fallback.
         logger.warning("ddg_search_failed", error=str(exc))
 
     # --- Шаг 2: Фоллбэк на прямой HTML запрос к DuckDuckGo ---
@@ -184,7 +185,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
                     logger.info("inn_found_in_html_snippet", inn=inn)
                     _inn_search_cache[creditor_name] = f"Found INN: {inn}"
                     return _inn_search_cache[creditor_name]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - The final HTML fallback must tolerate third-party parser errors.
         logger.warning("ddg_html_fallback_failed", error=str(exc))
 
     _inn_search_cache[creditor_name] = "INN not found. Could not locate the INN for the given creditor name via web search."
@@ -201,7 +202,7 @@ _POSTAL_LOCATION = re.compile(
     rf"(?P<place_type>город|г|село|с|деревня|дер|пос[её]лок|пос|пгт)\.?\s+(?P<place>{_PLACE_NAME}){_ADDRESS_SEPARATOR}"
     r"(?P<street_type>улица|ул|переулок|пер|проспект|просп|пр-кт|шоссе|проезд|площадь|пл|набережная|наб|бульвар)\.?\s+"
     rf"(?P<street>(?:[0-9]{{1,4}}\s+)?{_PLACE_NAME}){_ADDRESS_SEPARATOR}",
-    re.I,
+    re.IGNORECASE,
 )
 # A slash, hyphen or single "к." can separate a private unit from the house.
 _BUILDING_NUMBER = r"[0-9]{1,5}[а-яёa-z]?"
@@ -209,12 +210,12 @@ _BLOCK_LABEL = r"(?:корпус|корп|строение|стр)"
 _POSTAL_BUILDING = re.compile(
     rf"(?<!\w)(?:дом|д)\.?\s*№?\s*(?P<house>{_BUILDING_NUMBER})"
     rf"(?:{_ADDRESS_SEPARATOR}(?P<block_type>{_BLOCK_LABEL})\.?\s*№?\s*(?P<block>{_BUILDING_NUMBER}))?",
-    re.I,
+    re.IGNORECASE,
 )
 _POSTAL_UNIT = re.compile(
     r"(?:[\s,;]+(?:(?:кв(?:артира)?|ком(?:ната|н)?|пом(?:ещ(?:ение)?)?|оф(?:ис)?)\.?\s*№?\s*)?"
     r"[0-9]{1,5}[а-яё]?)?",
-    re.I,
+    re.IGNORECASE,
 )
 _POSTAL_TYPES = (
     ("республика", "респ"), ("область", "обл"), ("край",),
@@ -274,7 +275,7 @@ def search_postal_index_by_address(ctx: RunContext[str], address: str) -> str:
         if response.status_code != 200:
             return missing
         payload = response.json()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Never propagate an exception containing the submitted address.
         # A caller logs exceptions verbatim, including transport errors with the submitted address.
         logger.warning("postal_index_lookup_failed", error=type(exc).__name__)
         return missing
@@ -365,7 +366,7 @@ def _search_by_inn(inn: str) -> str | None:
             return "\n".join(texts)
         else:
             logger.warning("dadata_api_error", status_code=resp.status_code, error=resp.text)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Optional company enrichment must tolerate provider failures.
         logger.warning("dadata_request_failed", error=str(exc))
         
     return None

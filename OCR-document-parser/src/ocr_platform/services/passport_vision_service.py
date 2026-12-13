@@ -15,10 +15,14 @@ import pymupdf
 from PIL import Image, ImageOps, ImageSequence
 
 from ocr_platform.config.settings import get_settings
-from ocr_platform.services.agent_tools import search_postal_index_by_address
 from ocr_platform.observability.logging import get_logger
-from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
-
+from ocr_platform.services.agent_tools import search_postal_index_by_address
+from ocr_platform.services.field_retries import (
+    MAX_EMPTY_FIELD_RETRIES,
+    empty_value,
+    merge_missing,
+    required_names,
+)
 
 PASSPORT_PROFILES = {"passport_main", "passport_registration"}
 logger = get_logger(__name__)
@@ -194,7 +198,7 @@ def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = Fa
         raise ValueError("Passport vision returned unexpected or missing fields")
     raw_text = data.pop("raw_text")
     if not isinstance(raw_text, str):
-        raise ValueError("Passport vision raw_text must be a string")
+        raise ValueError("Passport vision raw_text must be a string")  # noqa: TRY004 - Invalid provider JSON is a value error.
     source_reason = (
         "Прямое извлечение из текста документа." if from_text
         else "Прямое извлечение из изображения паспорта."
@@ -248,7 +252,7 @@ def _verify_postal_index(results: dict) -> None:
             source = "tool_fallback"
             try:
                 lookup = search_postal_index_by_address(None, address)
-            except Exception:
+            except Exception:  # noqa: BLE001 - Never propagate lookup errors containing a private address.
                 lookup = ""
             match = re.fullmatch(r"Found postal index: ([0-9]{6})", lookup) if isinstance(lookup, str) else None
             if match:
