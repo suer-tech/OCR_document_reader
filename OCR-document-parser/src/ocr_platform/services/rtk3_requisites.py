@@ -53,7 +53,8 @@ def normalize_creditor(value: str) -> str:
         value = re.sub(pattern, replacement, value, flags=re.I)
     value = re.sub(r"\bколлекторск(?:ого|ому|им|ом)\s+бюро\b", "коллекторское бюро", value, flags=re.I)
     value = re.sub(r"\bСБЕРБАНК\b", "Сбербанк", value)
-    for form in ["ООО", "ПАО", "АО", "ПКО", "ИП"]:
+    value = re.sub(r"\bиндивидуальн\w*\s+предпринимател\w*\b", "ИП", value, flags=re.I)
+    for form in ["ООО", "НАО", "ПАО", "АО", "ПКО", "ИП", "ФГКУ", "ФГБУ"]:
         value = re.sub(r"\b" + form + r"\b", form, value, flags=re.I)
     if TAX_RECORD_START.search(value):
         value = re.sub(r"межрайонн[а-яё]+\s+инспекци[а-яё]+", "Межрайонная инспекция", value, flags=re.I)
@@ -113,10 +114,81 @@ def tax_name_matches(value: str, quote: str) -> bool:
     return bool(re.search(r"(?<!\w)" + re.escape(wanted) + r"(?!\w)", source))
 
 
+def _registry_patronymic(word: str) -> bool:
+    # Ильич, Кузьмич and Никитич do not end in -вич.
+    return bool(_PATRONYMIC.search(word) or re.search(r"ич(?:а|у|ом|ем|е|н[а-яё]+)?$", word, re.I))
+
+
+def entrepreneur_person(name: str) -> re.Match | None:
+    """Only one full name may follow the sole trader designation."""
+    bare = re.sub(r"^(?:ип|индивидуальн\w* предпринимател\w*) ", "", compact(name))
+    person = PERSON.fullmatch(bare.replace("ё", "е").title())
+    return person if person and "(" not in bare and _registry_patronymic(person[3]) else None
+
+
+def _bound_legal_forms(name: str, source: str) -> set[str]:
+    """Bind the form to one name, including a parenthesized suffix in a longer order."""
+    source = re.sub(
+        r"(?:\bбанк(?:а|у|ом)?\s+(?:«[^»]+»|[\w-]+)|«[^»]+»)\s*\((?:ПАО|АО)\)",
+        lambda match: normalize_creditor(match[0]), source, flags=re.I,
+    )
+    form = r"\b(?:ООО|НАО|ПАО|АО|ИП)\b"
+    bare_name = re.sub("^" + form, "", name).strip()
+    target = registry_name_key(bare_name)
+    mixed_or_private = private_or_mixed_subject(bare_name)
+    person = entrepreneur_person(bare_name)
+    found = set()
+    for match in re.finditer(form, source):
+        following = source[match.end():].lstrip()
+        if match[0] == "ИП":
+            candidate = PERSON.match(compact(following).replace("ё", "е").title())
+            if person and candidate and person_key(person) == person_key(candidate):
+                found.add("ИП")
+            continue
+        if mixed_or_private:
+            continue
+        # Normalize quotes, but preserve list boundaries such as "(ПАО), ...".
+        if target and re.match(re.escape(target) + r"(?!\w)", registry_name_key(following)):
+            found.add(match[0])
+    return found
+
+
+def registry_name_key(name: str) -> str:
+    return compact(re.sub(r'[«»"“”„]', " ", name))
+
+
+def private_or_mixed_subject(name: str) -> bool:
+    """Reject extra parties before quote removal, even when only initials are printed."""
+    name = re.sub(r'["“„]([^"“”„]+)["“”]', r"«\1»", compact(name))
+    if re.search(r"»(?!»*(?:\s*\((?:ооо|нао|пао|ао)\))?$)|[,;]|\b[а-яё]\.|\b(?:и|или|либо|совместно с)\b|"
+                 r"\b(?:в лице|по доверенности|представител(?:ь|я|ю|ем|е|и|ей))\b", name):
+        return True
+    bare = re.sub(r"^(?:(?:ооо|нао|пао|ао|пко|фгку|фгбу|банк|ип)\s+)+", "", registry_name_key(name))
+    person = bare.title()
+    # A preceding organization or representative label can overlap a person's
+    # first words. Check every possible start before sending the whole subject.
+    return any(_registry_patronymic(match[2]) or _registry_patronymic(match[3]) for word in re.finditer(r"\b[А-ЯЁ]", person)
+               if (match := PERSON.match(person, word.start())))
+
+
+def registry_prefix_matches(name: str, quote: str) -> bool:
+    """A generic organization prefix is not evidence that a person is a company."""
+    target = registry_name_key(name)
+    if not re.match(r"^(?:банк|пко|фгку|фгбу)\b", target):
+        return True
+    if private_or_mixed_subject(name):
+        return False
+    source = registry_name_key(normalize_creditor(quote))
+    source = re.sub(r"\bбанк(?:а|у|ом)\b", "банк", source)
+    return bool(re.search(r"(?<!\w)" + re.escape(target) + r"(?!\w)", source))
+
+
 def creditor_value(value: str | None, quote: str, text: str) -> Requisite:
     if not value or not quote.strip() or compact(quote) not in compact(text):
         return Requisite(None, problem="Наименование кредитора не подтверждено буквальной цитатой.")
     normalized = normalize_creditor(value)
+    if not registry_prefix_matches(normalized, quote):
+        return Requisite(None, quote, "В цитате нет подтверждения полного имени кредитора.")
     form, tokens = identity(normalized)
     source = normalize_creditor(quote)
     if form == "НАО":
@@ -125,10 +197,10 @@ def creditor_value(value: str | None, quote: str, text: str) -> Requisite:
     source_tokens = set(re.findall(r"[а-яёa-z0-9]+", source.casefold()))
     # A shared generic word 'банк' cannot prove an invented organization name.
     person_names = list(persons(normalized))
-    same_person = bool(form in {None, "ИП"} and len(person_names) == 1
-        and compact(re.sub(r"^ИП\s+", "", normalized)) == compact(person_names[0].group(0)) and any(
+    source_forms = _bound_legal_forms(normalized, source)
+    same_person = "ИП" in source_forms or bool(form is None and len(person_names) == 1
+        and compact(normalized) == compact(person_names[0].group(0)) and any(
         person_key(person_names[0]) == person_key(candidate) for candidate in persons(quote)))
-    source_forms = set(re.findall(r"\b(?:ООО|НАО|ПАО|АО|ИП)\b", source))
     if not tokens or (not tokens <= source_tokens and not same_person and not tax_name_matches(normalized, quote)) or (form and form not in source_forms):
         return Requisite(None, quote, "Наименование кредитора не соответствует организации в цитате.")
     if not form and len(source_forms) == 1 and normalized != "Банк ВТБ":
@@ -138,6 +210,7 @@ def creditor_value(value: str | None, quote: str, text: str) -> Requisite:
 
 INN = re.compile(r"\b(?:ИНН|идентификационный\s+номер\s+налогоплательщика)\s*[:№]?\s*([0-9]{12}|[0-9]{10})(?![0-9])", re.I)
 WORD = r"[А-ЯЁ][А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)*"
+_PATRONYMIC = re.compile(r"(?:вич[а-яё]*|вн[а-яё]+|\s+(?:оглы|кызы))$", re.I)
 PERSON = re.compile(
     rf"\b(?!(?:ИП|ПАО|АО|ООО|ПКО)\b)({WORD})"
     rf"(?:\s+\((?:(?i:ранее)(?:\s+(?i:фамилия))?\s*[-–—]?\s*)?{WORD}(?:,\s*{WORD})*\))?"
@@ -153,7 +226,7 @@ def person_key(match: re.Match) -> tuple[str, str, str]:
 
 def persons(text: str):
     for match in PERSON.finditer(text):
-        if re.search(r"(?:вич[а-яё]*|вн[а-яё]+|\s+(?:оглы|кызы))$", match[3], re.I):
+        if _PATRONYMIC.search(match[3]):
             yield match
 
 

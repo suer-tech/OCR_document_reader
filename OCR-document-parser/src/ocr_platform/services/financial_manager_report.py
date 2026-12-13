@@ -20,12 +20,12 @@ from ocr_platform.services.financial_manager_report_prompts import (
     EXTRACT_REPORT, RETRY_MONEY, RETRY_REQUIRED, TRANSCRIBE_PAGES,
 )
 from ocr_platform.services.financial_manager_report_schema import (
-    Fact, FinancialManagerReport, Money, MoneyRetry, PageText, ReportModel, Section, Source, Transcription,
+    Fact, FinancialManagerReport, Money, MoneyRetry, PageText, ReportModel, ScannedReport, Section, Source, Transcription,
 )
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 
 REVIEW_CODE = "financial_manager_report_requires_review"
-TRANSCRIPTION_BATCH_SIZE = 2
+MAX_REQUIRED_RETRIES = 2
 RASTER_PAGE_FRACTION = 0.15
 UNCERTAIN_REASONS = {"unreadable", "ambiguous", "unsupported_source"}
 CELL_LABELS = ("table", "row", "column")
@@ -66,77 +66,65 @@ def read_pdf(storage_path: str) -> list[ReportPage]:
             # A scanned table may coexist with a small searchable header on the same page.
             raster_area = sum((pymupdf.Rect(item["bbox"]) & page.rect).get_area()
                               for item in page.get_image_info())
-            native_text = (text if any(c.isalpha() for c in text)
-                           and raster_area < RASTER_PAGE_FRACTION * page.rect.get_area() else None)
+            # A page number alone is not a text layer for a raster table.
+            has_text = bool(text) and (not raster_area or any(c.isalpha() for c in text))
+            if has_text and raster_area < RASTER_PAGE_FRACTION * page.rect.get_area():
+                pages.append(ReportPage(number, text, None))
+                continue
             scale = min(3.0, 2400 / max(page.rect.width, page.rect.height))
             pixels = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             encoded = base64.b64encode(pixels.tobytes("jpeg", jpg_quality=90)).decode("ascii")
-            pages.append(ReportPage(number, native_text, {
+            pages.append(ReportPage(number, text or None, {
                 "type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + encoded, "detail": "high"},
             }))
     return pages
 
 
-def _parse_report_fields(schema: type[BaseModel], payload: object) -> BaseModel:
-    if not isinstance(payload, dict):
-        raise ValueError("Report response is not an object")
+def _parse_report_fields(schema: type[BaseModel], payload: dict) -> dict:
+    """One malformed field must not discard other confirmed values."""
     fields = {}
     for name, spec in schema.model_fields.items():
-        if name not in payload:
-            continue
-        try:
-            fields[name] = TypeAdapter(spec.rebuild_annotation()).validate_python(payload[name])
-        except ValidationError:
-            continue
-    if not fields:
-        raise ValueError("Report response has no usable fields")
-    return schema.model_construct(**fields)
+        if name in payload:
+            try:
+                fields[name] = TypeAdapter(spec.rebuild_annotation()).validate_python(payload[name])
+            except ValidationError:
+                continue
+    return fields
 
 
-async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run_id, attempts=2, targets=None,
-               allow_partial_fields=False, retry_empty=False):
+def _numbered_text(pages: list[ReportPage]) -> str:
+    return "\n\f\n".join(f"[Страница {page.number}]\n{page.native_text}" for page in pages)
+
+
+async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run_id, targets=None) -> dict:
     numbers = ", ".join(str(page.number) for page in pages)
     images = [page.image for page in pages if page.image is not None]
     if images:
         user_content = f"Номера страниц в порядке изображений: {numbers}."
     else:
-        user_content = "Текст исходного документа. Для ссылок на источник используй номер блока 1."
+        user_content = "Текст исходного документа. Используй указанные физические номера страниц."
     if targets:
         user_content += "\n" + json.dumps(targets, ensure_ascii=False, separators=(",", ":"))
     if not images:
-        user_content += "\n\n[Документ, блок 1]\n" + (pages[0].native_text or "")
+        user_content += "\n\n" + _numbered_text(pages)
     # Argon rejects nested JSON schemas in response_format. Check the contract locally.
     system_prompt = prompt + "\nJSON Schema ответа:\n" + json.dumps(
         schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"),
     )
-    for attempt in range(attempts):
-        response = await asyncio.to_thread(
-            call_llm_json_with_fallback, provider=config["provider"], models=[config["model"]],
-            task_name=task, request_type=task, profile_id=PROFILE_ID, document_id=document_id,
-            pipeline_run_id=pipeline_run_id, temperature=0.0,
-            timeout_seconds=float(config.get("timeout_seconds", 180)),
-            reasoning_effort=config.get("reasoning_effort", "low"), max_tokens=int(config.get("max_tokens", 16384)),
-            system_prompt=system_prompt,
-            user_content=user_content,
-            image_parts=images or None,
-            response_schema={"type": "json_object"},
-        )
-        if response is None:
-            if retry_empty:
-                continue
-            return None
-        try:
-            parsed = (_parse_report_fields(schema, response.parsed) if allow_partial_fields
-                      else schema.model_validate(response.parsed))
-            if isinstance(parsed, Transcription) and sorted(page.page for page in parsed.pages) != [
-                page.number for page in pages
-            ]:
-                raise ValueError("Wrong transcription page IDs")
-            return parsed
-        except (ValidationError, ValueError):
-            logger.warning("financial_manager_report_invalid_model_response", task=task, attempt=attempt + 1,
-                           document_id=document_id, pipeline_run_id=pipeline_run_id)
-    return None
+    response = await asyncio.to_thread(
+        call_llm_json_with_fallback, provider=config["provider"], models=[config["model"]],
+        task_name=task, request_type=task, profile_id=PROFILE_ID, document_id=document_id,
+        pipeline_run_id=pipeline_run_id, temperature=0.0,
+        timeout_seconds=float(config.get("timeout_seconds", 180)),
+        reasoning_effort=config.get("reasoning_effort", "low"), max_tokens=int(config.get("max_tokens", 16384)),
+        system_prompt=system_prompt, user_content=user_content, image_parts=images or None,
+        response_schema={"type": "json_object"},
+    )
+    if response is not None and isinstance(response.parsed, dict):
+        return response.parsed
+    logger.warning("financial_manager_report_invalid_model_response", task=task,
+                   document_id=document_id, pipeline_run_id=pipeline_run_id)
+    return {}
 
 
 def _source(source: Source | None, page_count: int) -> dict | None:
@@ -165,38 +153,123 @@ def _quoted_money(quote: str, value: str) -> bool:
                 and Decimal(number) == Decimal(value))
 
 
-def _fact(fact: Fact, page_count: int) -> tuple[object, dict | None, str | None]:
+def _fact(fact: Fact, page_count: int, field: str | None = None) -> tuple[object, dict | None, str | None]:
     source = _source(fact.source, page_count)
     value = fact.value.strip() if isinstance(fact.value, str) else fact.value
     if value is None or value == "":
         return None, source, fact.reason or "not_stated"
-    if not source or (isinstance(fact, Fact[Money]) and not _quoted_money(source.get("quote", ""), value)):
+    if not source:
         return None, source, "unsupported_source"
+    if isinstance(fact, Fact[Money]):
+        if not _quoted_money(source.get("quote", ""), value):
+            return None, source, "unsupported_source"
+        if field and (not all(key in source for key in CELL_LABELS) or _money_column(source["column"]) != field):
+            return None, source, "unsupported_source"
     return value, source, None
 
 
-def _row_money_evidence(
-    row: BaseModel, page_count: int,
-) -> tuple[dict, set[int], list[tuple[str, dict]]]:
+def _normalize(text: str) -> str:
+    text = re.sub(r"[‐‑‒–—−]", "-", text.casefold().replace("ё", "е"))
+    return " ".join(text.split())
+
+
+def _case_text(text: str) -> str:
+    text = re.sub(r"\b[aа]\s*(?=\d)", "а", text)
+    return re.sub(r"(?<=\d)\s*([/-])\s*(?=\d)", r"\1", text)
+
+
+def _contains_quote(page: str, quote: str) -> bool:
+    # A model may start its quote inside a date, an INN or a name.
+    left = r"(?<!\w)" if quote[0].isalnum() else ""
+    right = r"(?!\w)" if quote[-1].isalnum() else ""
+    return bool(re.search(left + re.escape(quote) + right, page))
+
+
+def _matches_header(name: str, value: str, quote: str, page: str | None) -> bool:
+    """Check both links: the value belongs to the quote, the quote to its cited page."""
+    quote = _normalize(quote)
+    value = _normalize(value)
+    if not quote:
+        return False
+    if name == "case_number":
+        value, quote = _case_text(value), _case_text(quote)
+        if page is not None:
+            page = _case_text(page)
+        # A partial year or a fragment of a dispute number is not a match.
+        if not re.fullmatch(r"а\d{1,3}-\d+(?:-\d+)?/(?:\d{2}|\d{4})(?:[-/][\w.]+)*", value):
+            return False
+        match = re.search(rf"(?<![\w/-]){re.escape(value)}(?![\w/-])", quote)
+        if not match or page is None:
+            return bool(match)
+        # Bind the boundary check to the cited occurrence, even if the same number recurs.
+        left = r"(?<![\w/-])" if match.start() == 0 else ""
+        right = r"(?![\w/-])" if match.end() == len(quote) else ""
+        return bool(re.search(left + re.escape(quote) + right, page))
+    if page is not None and not _contains_quote(page, quote):
+        return False
+    if name == "debtor_inn":
+        return value == re.sub(r"\D", "", quote)
+    if name == "procedure_type":
+        patterns = {"ри": r"\b(?:ри|реализаци\w*\s+имуществ\w*)\b",
+                    "рд": r"\b(?:рд|реструктуризаци\w*\s+долг\w*)\b"}
+        return [key for key, pattern in patterns.items() if re.search(pattern, quote)] == [value]
+    if name in {"report_date", "inventory_date"}:
+        year, month, day = value.split("-")
+        months = ("января февраля марта апреля мая июня июля августа сентября октября ноября декабря").split()
+        date = rf"0?{int(day)}[./-]0?{int(month)}[./-]{year}"
+        written = rf'0?{int(day)}[»"]?\s+{months[int(month) - 1]}\s+{year}'
+        return bool(re.search(rf"(?<!\d)(?:{value}|{date}|{written})(?!\d)", quote))
+    return bool(re.search(rf"(?<!\w){re.escape(value)}(?!\w)", quote))
+
+
+def _header_fact(name: str, node: Fact, page_count: int, texts: dict[int, str] | None):
+    value, evidence, reason = _fact(node, page_count)
+    if value is not None:
+        page = _normalize(texts.get(evidence["page"], "")) if texts is not None else None
+        if not _matches_header(name, value, evidence.get("quote", ""), page):
+            return None, evidence, "unsupported_source"
+    return value, evidence, reason
+
+
+# A target_id identifies the request, not the column the model actually read.
+MONEY_COLUMNS = {
+    "manager_valuation": r"\bуправляющ\w*",
+    "appraiser_valuation": r"\bоценщик\w*",
+    "contract_price": r"\bдоговор\w*",
+    "paid_amount": r"\b(?:оплачен\w*|оплат\w*|погаш\w*|уплачен\w*)",
+    "included_amount": r"\b(?:включ\w*|признанн\w*)",
+    "obligation_amount": r"\b(?:размер|сумма)\s+(?:текущ\w+\s+)?обязательств\w*",
+    "unpaid_balance": r"\b(?:непогаш\w*|остат\w*|неоплачен\w*)",
+}
+
+
+def _money_column(column: str) -> str | None:
+    label = _normalize(column)
+    matches = {key for key, pattern in MONEY_COLUMNS.items() if re.search(pattern, label)}
+    # A pledge agreement or contract number is not a monetary column.
+    if "contract_price" in matches and not re.search(r"\b(?:стоимост|цен|сумм)\w*", label):
+        matches.remove("contract_price")
+    return matches.pop() if len(matches) == 1 else None
+
+
+def _row_money_evidence(row: BaseModel, page_count: int) -> tuple[dict, list[dict], list[tuple[str, dict]]]:
     anchor_fields = {"name", "creditor_name", "claim_type"}
     context_fields = anchor_fields | {"queue", "queue_part", "outside_register"}
-    context = {}
-    pages = set()
-    uncertain_cells = []
+    context, anchors, uncertain_cells = {}, [], []
     for field, fact in row:
         if isinstance(fact, Fact[Money]):
-            value, source, reason = _fact(fact, page_count)
+            value, source, reason = _fact(fact, page_count, field)
             if reason in UNCERTAIN_REASONS:
                 uncertain_cells.append((field, source or {}))
             elif value is not None:
-                pages.add(source["page"])
+                anchors.append(source)
         elif field in context_fields and isinstance(fact, Fact):
             value, source, _ = _fact(fact, page_count)
             if value is not None:
                 context[field] = value
                 if field in anchor_fields:
-                    pages.add(source["page"])
-    return context, pages, uncertain_cells
+                    anchors.append(source)
+    return context, anchors, uncertain_cells
 
 
 def _money_retry_targets(report: FinancialManagerReport, page_count: int) -> list[MoneyRetryTarget]:
@@ -205,31 +278,152 @@ def _money_retry_targets(report: FinancialManagerReport, page_count: int) -> lis
         if not isinstance(section, Section):
             continue
         section_source = _source(section.source, page_count) or {}
-        section_labels = {"table": section_source["table"]} if "table" in section_source else {}
         for row_index, row in enumerate(section.rows, 1):
-            row_source = _source(getattr(row, "source", None), page_count) or {}
-            field_context, row_pages, money_cells = _row_money_evidence(row, page_count)
-            context = {"section": section_name, "row_index": row_index}
+            row_source = _source(getattr(row, "source", None), page_count)
+            context, anchors, money_cells = _row_money_evidence(row, page_count)
             if row_source:
                 context["row_source"] = row_source
-                row_pages.add(row_source["page"])
+                anchors.append(row_source)
+            if not money_cells or not anchors:
+                continue
+            context.update(section=section_name, row_index=row_index)
             if hasattr(row, "row_kind"):
                 context["row_kind"] = row.row_kind
-            context.update(field_context)
-            row_labels = {**section_labels, **{key: row_source[key] for key in ("table", "row") if key in row_source}}
+            # A guessed cell cannot overrule the row's own label or its neighbouring cells.
+            tables = {_normalize(s["table"]) for s in [section_source, *anchors] if "table" in s}
+            rows = {_normalize(s["row"]) for s in anchors if "row" in s}
+            if len(tables) != 1 or len(rows) != 1:
+                continue
+            location = {"table": tables.pop(), "row": rows.pop()}
             for field, cell_source in money_cells:
-                pages = row_pages | ({cell_source["page"]} if cell_source else set())
-                if not pages:
+                if any(key in cell_source and _normalize(cell_source[key]) != label for key, label in location.items()):
                     continue
-                labels = {
-                    **row_labels,
-                    **{key: cell_source[key] for key in CELL_LABELS if key in cell_source},
-                }
-                targets.append(MoneyRetryTarget(row, field, pages, labels, context))
+                labels = dict(location)
+                # A rejected column label must not veto a correction from the right cell.
+                if "column" in cell_source and _money_column(cell_source["column"]) == field:
+                    labels["column"] = _normalize(cell_source["column"])
+                pages = {anchor["page"] for anchor in anchors}
+                if cell_source:
+                    pages.intersection_update({cell_source["page"]})
+                if pages:
+                    targets.append(MoneyRetryTarget(row, field, pages, labels, context))
     return targets
 
 
-async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], config: dict, **context) -> None:
+# Scan complete numbers in reading order. Removing all whitespace would join
+# adjacent cells, and a substring search would drop a leading sign or thousands.
+_PRINTED_MONEY = re.compile(
+    r"(?<![\d.,])(?P<number>[+-]? *(?:[0-9]{1,3}(?:[ .][0-9]{3})+|[0-9]+)(?:[.,][0-9]{1,2})?)"
+    r"(?!\d|[.,]\d)(?: *(?:руб(?:лей|ля|ль)?\.?|₽))?"
+)
+
+
+def _printed_amounts(text: str) -> set[str]:
+    text = re.sub(r"[^\S\t\r\n\f]+", " ", text.casefold())
+    text = re.sub(r"[‐‑‒–—−]", "-", text)
+    return {
+        token.replace(" ", "")
+        for match in _PRINTED_MONEY.finditer(text)
+        for token in (match.group(), match["number"])
+    }
+
+
+@dataclass
+class _PrintedRow:
+    fields: frozenset[str]
+    labels: set[str]
+    anchors: dict[str, str]
+    amounts: dict[str, list[str]]
+
+
+class PageAmounts:
+    """Check literal amounts and use visible headers when the text preserves columns."""
+
+    def __init__(self, text: str):
+        self.tokens = _printed_amounts(text)
+        self.rows: list[_PrintedRow] = []
+        columns = {}
+        width = 0
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            # DOCX and Markdown separators take precedence over spacing inside a cell.
+            if "\t" in line:
+                parts = line.split("\t")
+            elif "|" in line:
+                parts = line.split("|")
+            else:
+                parts = re.split(r" {2,}", line)
+            cells = [_normalize(c) for c in parts]
+            if len(cells) < 2:
+                columns = {}
+                continue
+            if not any(re.match(r"[-+]?\d", c) for c in cells):
+                header = {i: key for i, c in enumerate(cells) if (key := _money_column(c))}
+                if header:
+                    columns, width = header, len(cells)
+                    fields = frozenset(columns.values())
+                    # paid_amount is shared by several sections. The other headers identify them.
+                    fields = fields - {"paid_amount"} or fields
+                    # A creditor may have several distinct claims and vice versa.
+                    anchors = {i: key for i, c in enumerate(cells) for key, pattern in (
+                        ("creditor_name", r"(?:наименование\s+)?кредитора?"),
+                        ("claim_type", r"(?:вид|тип|характер)\s+требовани\w+"),
+                    ) if re.fullmatch(pattern, c)}
+                    continue
+            if not columns or len(cells) != width:
+                continue
+            labels = {c for i, c in enumerate(cells) if c and i not in columns}
+            for label in tuple(labels):
+                # "2 Автомобиль" may occupy one cell or two.
+                if match := re.fullmatch(r"№?\s*(\d+)[.)]?\s+(.+)", label):
+                    labels.update(match.groups())
+            amounts: dict[str, list[str]] = {}
+            for i, field in columns.items():
+                amounts.setdefault(field, []).append(cells[i])
+            self.rows.append(_PrintedRow(fields, labels, {k: cells[i] for i, k in anchors.items()}, amounts))
+
+    def confirms(self, row: BaseModel, field: str, source: dict, value: str) -> bool:
+        if _normalize(source["quote"]).replace(" ", "") not in self.tokens:
+            return False
+        row_label = _normalize(source["row"])
+        names = {key: _normalize(fact.value) for key in ("name", "creditor_name", "claim_type")
+                 if (fact := getattr(row, key, None)) and fact.value}
+        name = names.get("name")
+        identities = {row_label, *names.values()}
+        matches = []
+        relevant_table = False
+        for printed in self.rows:
+            # A column from another section cannot cancel usable evidence for this one.
+            if printed.fields.isdisjoint(type(row).model_fields):
+                continue
+            labels = printed.labels
+            if not labels:
+                # A row with no identifier still binds a printed number to its column.
+                roles = {key for key, cells in printed.amounts.items()
+                         if any(_quoted_money(cell, value) for cell in cells)}
+                if roles:
+                    relevant_table = True
+                    if field in roles:
+                        matches.append(value)
+                continue
+            relevant_table = True
+            if labels.isdisjoint(identities):
+                continue
+            numbers = {s for s in labels if s.isdigit()}
+            if numbers and row_label.isdigit() and row_label not in numbers:
+                continue
+            if name and labels - numbers and name not in labels:
+                continue
+            if any(names[k] != text for k, text in printed.anchors.items() if k in names):
+                continue
+            matches.extend(printed.amounts.get(field, ()))
+        # In a matching table a missing column cannot be supplied by another cell.
+        return not relevant_table or bool(matches) and all(_quoted_money(cell, value) for cell in matches)
+
+
+async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], config: dict,
+                       printed: dict[int, PageAmounts], **context) -> None:
     pending = _money_retry_targets(report, len(pages))
     if not pending:
         return
@@ -237,14 +431,16 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
     requested_pages = set().union(*(target.pages for target in pending))
     response = await _ask(
         MoneyRetry, RETRY_MONEY, [page for page in pages if page.number in requested_pages], config,
-        task="financial_manager_report_money_retry", attempts=1, **context,
+        task="financial_manager_report_money_retry", **context,
         targets=[
             {"target_id": target_id, "field": target.field, "pages": sorted(target.pages),
              "location": target.labels, **target.context}
             for target_id, target in targets.items()
         ],
     )
-    if response is None:
+    try:
+        response = MoneyRetry.model_validate(response)
+    except ValidationError:
         return
     counts = Counter(cell.target_id for cell in response.cells)
     for cell in response.cells:
@@ -254,18 +450,33 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
         value, source, _ = _fact(cell.fact, len(pages))
         if (value is None or source["page"] not in target.pages
                 or not all(key in source for key in CELL_LABELS)
-                or any(source[key].casefold().split() != label.casefold().split()
-                       for key, label in target.labels.items())):
+                or _money_column(source["column"]) != target.field
+                or source["page"] not in printed
+                or not printed[source["page"]].confirms(target.row, target.field, source, value)
+                or any(_normalize(source[key]) != label for key, label in target.labels.items())):
             continue
         setattr(target.row, target.field, cell.fact)
 
 
-def _row(row: BaseModel, page_count: int) -> tuple[dict, bool]:
+def _row(row: BaseModel, page_count: int, section_source: dict | None,
+         printed: dict[int, PageAmounts] | None) -> tuple[dict, bool]:
     values, sources, reasons = {}, {}, {}
     uncertain = False
+    # Prefer the row's own source. Property and sales rows identify the object by name.
+    anchor = getattr(row, "source", None) or getattr(getattr(row, "name", None), "source", None)
+    location = _source(anchor, page_count) or {}
+    table = location.get("table") or (section_source or {}).get("table")
     for key, fact in row:
         if isinstance(fact, Fact):
-            value, source, reason = _fact(fact, page_count)
+            value, source, reason = _fact(fact, page_count, key)
+            if value is not None and isinstance(fact, Fact[Money]):
+                for axis, label in (("table", table), ("row", location.get("row"))):
+                    if label and axis in source and _normalize(source[axis]) != _normalize(label):
+                        value, reason = None, "unsupported_source"
+                        break
+                page = (printed or {}).get(source["page"])
+                if value is not None and page and not page.confirms(row, key, source, value):
+                    value, reason = None, "unsupported_source"
             values[key] = value
             if source:
                 sources[key] = source
@@ -282,14 +493,55 @@ def _row(row: BaseModel, page_count: int) -> tuple[dict, bool]:
     return values, uncertain
 
 
-def _section(section: Section, page_count: int) -> tuple[dict, str | None]:
+_ABSENCE = (
+    r"(?:нет|отсутству(?:ет|ют)|не (?:имеется|имеются|имеет|было|выявлен\w*|обнаружен\w*|"
+    r"установлен\w*|проводил\w*|осуществлял\w*|поступал\w*|предъявлял\w*|зарегистрирован\w*))"
+)
+_DECLARATION_SUBJECTS = {
+    "property_inventory": r"(?:имуществ\w*|актив\w*|объект\w*|конкурсн\w* масс\w*)(?: должника)?",
+    "property_sales": (r"(?:продаж\w*|реализаци\w*|торг(?:и|ов|ах)|реализован\w*)"
+                       r"(?: (?:по продаже |по реализации )?имуществ\w*(?: должника)?)?"),
+    "creditor_register": r"(?:реестр\w* )?(?:требовани\w*(?: кредитор\w*)?|кредитор\w*|реестр\w*)",
+    "current_payments": r"текущ\w* (?:платеж\w*|обязательств\w*|расход\w*|требовани\w*)",
+}
+
+
+def _declared_empty(name: str, quote: str, page: str | None) -> bool:
+    # Only an explicit declaration counts. "Payments settled, no balance" reports payments.
+    subject = _DECLARATION_SUBJECTS[name]
+    separator = r"(?: +| *[:-] *)"
+    declaration = rf"(?:{subject}{separator}{_ABSENCE}|{_ABSENCE}{separator}{subject})"
+    for clause in re.split(r"[.!?;]", quote):
+        if re.fullmatch(declaration, clause.strip()):
+            # Keep wrapped qualifiers with the sentence. A preceding numeric table row may end at a newline.
+            return page is None or (_contains_quote(_normalize(page), quote) and any(
+                _normalize(part) == clause.strip() for part in re.split(r"[.!?;]|\r?\n[ \t]*\r?\n|(?<=\d[.,]\d\d)[ \t]*[\r\n]+", page)
+            ))
+    return False
+
+
+def _page_amounts(pages: list[ReportPage], incomplete: list[ReportPage]) -> dict[int, PageAmounts]:
+    unread = {p.number for p in incomplete}
+    return {p.number: PageAmounts(p.native_text) for p in pages if p.number not in unread}
+
+
+def _row_has_value(row: BaseModel, values: dict) -> bool:
+    # Metadata such as row_kind or a table heading is not a reported value.
+    return any(isinstance(fact, Fact) and values[field] is not None
+               for field, fact in row)
+
+
+def _section(name: str, section: Section, page_count: int, texts: dict[int, str] | None = None,
+             printed: dict[int, PageAmounts] | None = None) -> tuple[dict, str | None]:
     status, source, rows, uncertain = section.status, _source(section.source, page_count), [], False
     for row in section.rows:
-        result, row_uncertain = _row(row, page_count)
+        result, row_uncertain = _row(row, page_count, source, printed)
         rows.append(result)
-        uncertain |= row_uncertain
+        uncertain |= row_uncertain or not _row_has_value(row, result)
+    quote = _normalize(source.get("quote", "")) if source else ""
+    page = texts.get((source or {}).get("page"), "") if texts is not None else None
     if (status == "listed" and (not rows or uncertain)
-            or status == "none_declared" and (rows or not (source and re.search(r"\w", source.get("quote", ""))))
+            or status == "none_declared" and (rows or not _declared_empty(name, quote, page))
             or status in {"unreadable", "not_found"} and rows):
         status = "partial"
     issue = {
@@ -300,37 +552,30 @@ def _section(section: Section, page_count: int) -> tuple[dict, str | None]:
     return {"status": status, "source": source, "rows": rows}, issue
 
 
-def _has_required_value(node: object, page_count: int) -> bool:
+def _has_required_value(name: str, node: object, texts: dict[int, str], printed: dict[int, PageAmounts]) -> bool:
     if isinstance(node, Fact):
-        return _fact(node, page_count)[0] is not None
+        return _header_fact(name, node, len(texts), texts)[0] is not None
     if isinstance(node, Section):
         if node.rows:
-            return True
-        return _section(node, page_count)[0]["status"] == "none_declared"
+            # Keep partial evidence for cell-level corrections, but retry a table of placeholders.
+            source = _source(node.source, len(texts))
+            return any(_row_has_value(row, _row(row, len(texts), source, printed)[0]) for row in node.rows)
+        return _section(name, node, len(texts), texts)[0]["status"] == "none_declared"
     return False
 
 
-async def _retry_required(report: FinancialManagerReport, pages: list[ReportPage], profile: dict, **context) -> None:
-    pending = {
+def _missing_fields(report: FinancialManagerReport, profile: dict, texts: dict[int, str],
+                    printed: dict[int, PageAmounts]) -> dict:
+    return {
         name: (spec.rebuild_annotation(), ...)
         for name, spec in FinancialManagerReport.model_fields.items()
-        if profile["fields"][name].get("required") and not _has_required_value(getattr(report, name, None), len(pages))
+        if profile["fields"][name].get("required")
+        and not _has_required_value(name, getattr(report, name, None), texts, printed)
     }
-    if not pending:
-        return
-    schema = create_model("MissingRequiredReportFields", __base__=ReportModel, **pending)
-    response = await _ask(
-        schema, EXTRACT_REPORT + RETRY_REQUIRED, pages, profile["models"]["llm_extraction"],
-        task="financial_manager_report_required_retry", attempts=1, allow_partial_fields=True, **context,
-    )
-    if response is None:
-        return
-    for name, node in response:
-        if _has_required_value(node, len(pages)):
-            setattr(report, name, node)
 
 
-def build_fields(report: FinancialManagerReport | None, page_count: int, profile: dict) -> dict:
+def build_fields(report: FinancialManagerReport | None, page_count: int, profile: dict, *,
+                 texts: dict[int, str] | None = None, printed: dict[int, PageAmounts] | None = None) -> dict:
     fields = {}
     for name, cfg in profile["fields"].items():
         if name == "report_text_complete":
@@ -338,12 +583,12 @@ def build_fields(report: FinancialManagerReport | None, page_count: int, profile
         node = getattr(report, name, None)
         evidence, issue = None, None
         if isinstance(node, Fact):
-            value, evidence, reason = _fact(node, page_count)
+            value, evidence, reason = _header_fact(name, node, page_count, texts)
             reasoning = MISSING_REASONS.get(reason) if reason else evidence.get("quote")
             if value is None and (cfg.get("required") or reason in UNCERTAIN_REASONS):
                 issue = reasoning
         elif isinstance(node, Section):
-            value, issue = _section(node, page_count)
+            value, issue = _section(name, node, page_count, texts, printed)
             reasoning = issue
         elif report is None:
             value = None
@@ -351,11 +596,6 @@ def build_fields(report: FinancialManagerReport | None, page_count: int, profile
         else:
             value = None
             reasoning = issue = "Argon не вернул значение поля." if cfg.get("required") else None
-        if name == "debtor_inn" and value is not None:
-            quote_digits = re.sub(r"\D", "", evidence.get("quote", ""))
-            if value != quote_digits:
-                value = None
-                reasoning = issue = MISSING_REASONS["unsupported_source"]
         fields[name] = {
             "value": value, "source": "document" if evidence or isinstance(node, Section) else None,
             "extraction_method": "llm", "reasoning": reasoning,
@@ -368,14 +608,19 @@ def build_fields(report: FinancialManagerReport | None, page_count: int, profile
 
 
 def _page_text(page: ReportPage, parsed: PageText | None) -> tuple[str, bool]:
-    if page.native_text is not None:
+    if page.image is None:
         return page.native_text, True
-    if parsed and parsed.status == "blank" and not (parsed.text or "").strip():
+    if not page.native_text and parsed and parsed.status == "blank" and not (parsed.text or "").strip():
         return "", True
     if parsed and parsed.status in {"readable", "partial"} and (parsed.text or "").strip():
+        text = parsed.text
+        if page.native_text and _normalize(page.native_text) not in _normalize(text):
+            text += "\n" + page.native_text
         if parsed.status == "readable":
-            return parsed.text, True
-        return parsed.text + "\n[Страница прочитана частично]", False
+            return text, True
+        return text + "\n[Страница прочитана частично]", False
+    if page.native_text:
+        return page.native_text + "\n[Страница прочитана частично]", False
     return "[Текст страницы не получен]", False
 
 
@@ -391,39 +636,135 @@ def _read_report_pages(storage_path: str, content_type: str, source_text: str | 
     return read_pdf(storage_path)
 
 
+def _valid_transcripts(payload: dict, expected: set[int]) -> dict[int, PageText]:
+    items = payload.get("pages")
+    if not isinstance(items, list):
+        return {}
+    # Do not let an omitted, duplicate or invalid ID discard other pages in the batch.
+    records = [item for item in items if isinstance(item, dict) and type(item.get("page")) is int]
+    counts = Counter(item["page"] for item in records)
+    parsed = {}
+    for item in records:
+        number = item["page"]
+        if number in expected and counts[number] == 1:
+            try:
+                parsed[number] = PageText.model_validate(item)
+            except ValidationError:
+                continue
+    return parsed
+
+
+def _merge_transcripts(parsed: dict[int, PageText], pages: list[ReportPage], payload: dict) -> None:
+    for number, item in _valid_transcripts(payload, {p.number for p in pages}).items():
+        previous = parsed.get(number)
+        if previous and previous.status == "partial" and (previous.text or "").strip():
+            if item.status not in {"readable", "partial"} or not (item.text or "").strip():
+                continue
+            # A different fragment marked readable cannot invalidate earlier literal evidence.
+            fragments = _normalize(previous.text).split("[неразборчиво]")
+            reread = _normalize(item.text)
+            if any(part.strip() not in reread for part in fragments):
+                continue
+        parsed[number] = item
+
+
+def _assemble(pages: list[ReportPage], parsed: dict[int, PageText]) -> tuple[list[ReportPage], list[ReportPage]]:
+    text_pages, incomplete = [], []
+    for page in pages:
+        text, complete = _page_text(page, parsed.get(page.number))
+        text_pages.append(ReportPage(page.number, text, None))
+        if not complete:
+            incomplete.append(page)
+    return text_pages, incomplete
+
+
+async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, **context):
+    scans = [page for page in pages if page.image is not None]
+    scanned = len(scans) == len(pages)
+    parsed: dict[int, PageText] = {}
+    if scanned:
+        primary = await _ask(ScannedReport, EXTRACT_REPORT + "\n" + TRANSCRIBE_PAGES, scans, config,
+                             task="financial_manager_report_fields", **context)
+        _merge_transcripts(parsed, scans, primary)
+    else:
+        missing = scans
+        for _ in range(2):
+            if not missing:
+                break
+            payload = await _ask(Transcription, TRANSCRIBE_PAGES, missing, config,
+                                 task="financial_manager_report_transcription", **context)
+            _merge_transcripts(parsed, missing, payload)
+            _, missing = _assemble(missing, parsed)
+        text_pages, _ = _assemble(pages, parsed)
+        primary = await _ask(FinancialManagerReport, EXTRACT_REPORT, text_pages, config,
+                             task="financial_manager_report_fields", **context)
+
+    report = FinancialManagerReport.model_construct(**_parse_report_fields(FinancialManagerReport, primary))
+    text_pages, incomplete = _assemble(pages, parsed)
+    texts = {p.number: p.native_text for p in text_pages}
+    # Missing transcripts cannot disprove a structured field, but still require manual review.
+    printed = _page_amounts(text_pages, incomplete)
+    inputs = scans if scanned else text_pages
+    remaining = MAX_REQUIRED_RETRIES
+    # In a scan a field and the page that proves it can arrive on separate attempts.
+    proposals: dict[str, list[object]] = {}
+    while remaining:
+        pending = _missing_fields(report, profile, texts, printed)
+        # A scan can need both text and fields. Share one budget and request only missing page IDs.
+        missing = incomplete if scanned else []
+        if not pending and not missing:
+            break
+        remaining -= 1
+        if not pending:
+            payload = await _ask(Transcription, TRANSCRIBE_PAGES, missing, config,
+                                 task="financial_manager_report_transcription", **context)
+        else:
+            prompt = EXTRACT_REPORT + RETRY_REQUIRED
+            if missing:
+                pending["pages"] = (list[PageText], ...)
+                ids = ", ".join(str(p.number) for p in missing)
+                prompt += TRANSCRIBE_PAGES + f"\nВ массив pages включи только страницы с номерами {ids}."
+            schema = create_model("MissingRequiredReportFields", __base__=ReportModel, **pending)
+            payload = await _ask(schema, prompt, inputs, config,
+                                 task="financial_manager_report_required_retry", **context)
+        if missing:
+            _merge_transcripts(parsed, missing, payload)
+            text_pages, incomplete = _assemble(pages, parsed)
+            texts = {p.number: p.native_text for p in text_pages}
+            printed = _page_amounts(text_pages, incomplete)
+        # Re-read pages can both confirm old fields and expose clipped values.
+        # Keep their original sources when confirmed and retry newly missing fields.
+        still_missing = _missing_fields(report, profile, texts, printed)
+        if not pending and not still_missing:
+            break
+        for name in still_missing:
+            if name in pending and name in payload:
+                proposed = _parse_report_fields(FinancialManagerReport, {name: payload[name]})
+                proposals.setdefault(name, []).extend(proposed.values())
+            for node in proposals.get(name, ()):
+                if _has_required_value(name, node, texts, printed):
+                    setattr(report, name, node)
+                    break
+    if remaining:
+        await _retry_money(report, inputs, config, printed, **context)
+    return build_fields(report, len(pages), profile, texts=texts, printed=printed), text_pages, incomplete
+
+
 async def extract_fields(
     storage_path: str, profile: dict, *, document_id=None, pipeline_run_id=None,
     source_text: str | None = None, content_type: str = "pdf",
 ) -> dict:
     config = extraction_config(profile)
     pages = await asyncio.to_thread(_read_report_pages, storage_path, content_type, source_text)
-    context = {"document_id": document_id, "pipeline_run_id": pipeline_run_id}
-    report = await _ask(FinancialManagerReport, EXTRACT_REPORT, pages, config,
-                        task="financial_manager_report_fields", allow_partial_fields=True, retry_empty=True, **context)
-    if report is not None:
-        await _retry_required(report, pages, profile, **context)
-        await _retry_money(report, pages, config, **context)
-    transcribed = {}
-    scanned = [page for page in pages if page.native_text is None]
-    for start in range(0, len(scanned), TRANSCRIPTION_BATCH_SIZE):
-        batch = scanned[start:start + TRANSCRIPTION_BATCH_SIZE]
-        parsed = await _ask(Transcription, TRANSCRIBE_PAGES, batch, config,
-                            task="financial_manager_report_transcription", retry_empty=True, **context)
-        if parsed:
-            transcribed.update({page.page: page for page in parsed.pages})
-    pages_text, incomplete = [], []
-    for page in pages:
-        text, complete = _page_text(page, transcribed.get(page.number))
-        pages_text.append(f"[Страница {page.number}]\n{text}")
-        if not complete:
-            incomplete.append(page.number)
-    fields = build_fields(report, len(pages), profile)
+    fields, text_pages, incomplete = await _extract_report(
+        pages, profile, config, document_id=document_id, pipeline_run_id=pipeline_run_id,
+    )
     fields["report_text_complete"] = {"value": not incomplete, "source": "document"}
     if incomplete:
-        page_list = ", ".join(map(str, incomplete))
+        page_list = ", ".join(str(page.number) for page in incomplete)
         issue = f"Полный текст не получен для страниц: {page_list}."
         fields["report_text_complete"].update(reasoning=issue, validation_issue=issue)
-    fields["_raw_text"] = source_text if source_text is not None else "\n\f\n".join(pages_text)
+    fields["_raw_text"] = source_text if source_text is not None else _numbered_text(text_pages)
     return fields
 
 

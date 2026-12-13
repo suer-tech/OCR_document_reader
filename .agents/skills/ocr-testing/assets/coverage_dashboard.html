@@ -6,73 +6,171 @@
 <title>Покрытие тестами</title>
 <style>
 :root {
-    color-scheme: light;
-    --ink: #152844; --muted: #475977; --line: #d5deea; --blue: #205ad1;
+    color-scheme: dark;
+    --canvas: #080e1b; --panel: #111b2e; --raised: #182743; --input: #0c1526;
+    --ink: #f1f5ff; --muted: #adc0df; --line: #304362; --blue: #a3bdff;
+    --aqua: #73e7cf; --violet: #c4adff; --amber: #ffd080; --rose: #ff9daa;
     font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
-    background: #eef3fa; color: var(--ink);
+    background: var(--canvas); color: var(--ink);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; }
-main { width: min(1120px, 100%); margin: auto; padding: 36px 28px 56px; }
-h1 { margin: 0; font-size: clamp(2rem, 5vw, 3.25rem); letter-spacing: -.025em; }
-h2 { margin: 0 0 12px; font-size: 1.5rem; }
+html:focus-within { scroll-padding-block: 16px; }
+body {
+    margin: 0; background: radial-gradient(ellipse 68rem 36rem at 70% 0, #18264a, transparent 80%);
+}
+main { width: min(1176px, 100%); margin: auto; padding: 42px 28px 56px; }
+h1 { margin: 9px 0 0; font-size: clamp(2.1rem, 6vw, 4rem); line-height: 1.08; letter-spacing: -.045em; }
+h2 { margin: 0 0 12px; font-size: clamp(1.35rem, 3vw, 1.7rem); letter-spacing: -.02em; }
 p { margin: 6px 0; }
 a { color: var(--blue); text-underline-offset: 3px; }
 button, input, select { font: inherit; }
 :focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
 .scope, small, .empty { color: var(--muted); }
-.run { display: inline-block; margin-top: 14px; font-weight: 700; }
-.ok { color: #087369; }
-.failed { color: #a53d29; }
-.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 21px 0 17px; }
-.cards article { display: grid; gap: 2px; padding: 18px 22px; background: white; border-radius: 16px; }
-.cards strong { font-size: clamp(1.8rem, 5vw, 2.65rem); line-height: 1.25; font-variant-numeric: tabular-nums; }
-.cards span, .cards small { color: var(--muted); }
-.links, .controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; }
-.help { margin: 22px 0 26px; padding: 14px 17px; border: 1px solid var(--line); border-radius: 12px; }
-summary { cursor: pointer; }
-.controls { padding: 0 0 12px; }
-.controls label { color: var(--muted); }
-.controls input:not([type=checkbox]), .controls select {
-    width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink);
+.scope, .selectors, code { overflow-wrap: anywhere; }
+.hero {
+    position: relative; isolation: isolate; padding: clamp(19px, 4vw, 40px);
+    border: 1px solid #405680; border-radius: 24px; overflow: hidden;
+    background: linear-gradient(135deg, #14243e 0%, #111a30 61%, #231d41);
+    box-shadow: 0 26px 74px #03071180; animation: arrive .44s ease-out both;
 }
+.hero::before {
+    content: ""; position: absolute; z-index: -1; inset: 0; pointer-events: none;
+    background:
+        linear-gradient(90deg, transparent 31px, #a0bfff25 32px) 0 0 / 32px 32px,
+        linear-gradient(transparent 31px, #a0bfff25 32px) 0 0 / 32px 32px;
+    mask-image: linear-gradient(115deg, transparent 25%, #000 100%);
+}
+.run, .scenario-status {
+    display: inline-flex; align-items: center; gap: .5em; padding: .28em .72em;
+    border: 1px solid currentColor; border-radius: 30px; background: var(--input);
+    color: var(--status); font-size: .85rem; font-weight: 700;
+}
+.run::before, .scenario-status::before {
+    content: ""; width: .5em; height: .5em; border-radius: 50%; background: currentColor; flex: none;
+}
+.ok, [data-status=covered], [data-filter=covered] { --status: var(--aqua); }
+[data-status=partial], [data-filter=partial] { --status: var(--amber); }
+.failed, [data-status=uncovered], [data-filter=uncovered] { --status: var(--rose); }
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 24px 0 19px; }
+.cards article {
+    display: grid; gap: 3px; padding: 16px 20px; border: 1px solid var(--line); border-radius: 16px;
+    background: #0b1425e8; --metric: var(--aqua); animation: arrive .39s .08s both;
+}
+.cards article::before {
+    content: ""; width: 26px; height: 3px; margin: 0 0 3px; border-radius: 4px; background: var(--metric);
+}
+.cards article:nth-child(2) { --metric: var(--blue); animation-delay: .15s; }
+.cards article:nth-child(3) { --metric: var(--violet); animation-delay: .22s; }
+.cards article.failed { --metric: var(--rose); }
+.cards strong { color: var(--metric); font-size: clamp(1.8rem, 5vw, 2.65rem); line-height: 1.25; font-variant-numeric: tabular-nums; }
+.cards span, .cards small { color: var(--muted); overflow-wrap: anywhere; }
+.links, .controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; }
+.links a { font-size: .9rem; font-weight: 600; }
+.help {
+    margin: 22px 0 28px; padding: 13px 17px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--panel);
+}
+summary { cursor: pointer; }
+.scenarios { margin: 30px 0; }
+.scenario-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 15px; }
+.scenario-filters button {
+    padding: 6px 12px; border: 1px solid var(--line); border-radius: 24px;
+    background: var(--input); color: var(--ink); font-size: .89rem; cursor: pointer;
+}
+.scenario-filters button span { margin-left: .28em; color: var(--status, var(--blue)); font-weight: 700; }
+.scenario-filters button:hover, .scenario-filters button[aria-pressed=true] {
+    background: var(--raised); border-color: var(--blue);
+}
+.scenario-list { display: grid; gap: 10px; }
+.scenario {
+    padding: 16px 19px; border: 1px solid var(--line); border-left: 3px solid var(--status);
+    border-radius: 14px; background: var(--panel);
+}
+.scenario[data-status=uncovered] { background: #211d32; }
+.scenario:hover { border-color: #52698e; border-left-color: var(--status); }
+.scenario:nth-of-type(-n+5) { animation: arrive .35s .1s both; }
+.scenario:nth-of-type(2) { animation-delay: .15s; }
+.scenario:nth-of-type(3) { animation-delay: .2s; }
+.scenario:nth-of-type(4) { animation-delay: .25s; }
+.scenario:nth-of-type(5) { animation-delay: .3s; }
+.scenario-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px 16px; }
+.scenario h3 { margin: 0; font-size: 1.08rem; }
+.scenario ol { display: grid; gap: 5px; margin: 11px 0 13px; padding-left: 23px; color: var(--muted); }
+.scenario ol li::marker { color: var(--status); font-weight: 700; }
+.scenario details { padding-top: 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.scenario summary { color: var(--blue); font-size: .9rem; }
+.controls { padding-bottom: 12px; }
+.controls label { color: var(--muted); min-width: 0; font-size: .9rem; }
+.controls input:not([type=checkbox]), .controls select {
+    width: 100%; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--input); color: var(--ink);
+}
+.controls input[type=checkbox] { accent-color: var(--blue); }
 .search { flex: 1 1 210px; }
-.panel { background: white; border-radius: 15px; overflow: hidden; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 15px; }
 .file-head, .file {
     display: grid; grid-template-columns: minmax(0, 1fr) 125px 125px 90px; align-items: center; gap: 12px;
     padding: 12px 16px; font-variant-numeric: tabular-nums;
 }
-.file-head { background: #e2eaf7; font-weight: 700; }
-#files details { border-top: 1px solid var(--line); }
-.file ::marker { content: ""; }
+.file-head { background: var(--raised); border-radius: 14px 14px 0 0; font-weight: 700; }
+#files > details { border-top: 1px solid var(--line); }
 .file::-webkit-details-marker { display: none; }
 .file > span { min-width: 0; overflow-wrap: anywhere; }
 .file span:first-child strong::before { content: "› "; color: var(--blue); }
 details[open] .file span:first-child strong::before { content: "⌄ "; }
 .file small { display: block; font-size: .8rem; }
 .file progress { display: block; width: 86%; height: 5px; margin-top: 4px; accent-color: var(--blue); }
-.file:hover { background: #f5f8fe; }
-.detail { background: #f5f8fe; padding: 4px 16px 16px; }
-.gaps { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 6px 0; padding: 0; list-style: none; }
+.file span:nth-child(3) progress { accent-color: var(--violet); }
+.file:hover, .file:focus-visible { background: var(--raised); }
+.detail { background: var(--input); padding: 4px 16px 16px; }
+.file, .scenario, .scenario-filters button { transition: background-color .2s, border-color .2s; }
+.detail, .branch-groups, .scenario details[open] > ul, .scenario details[open] > p {
+    animation: unfold .23s ease-out both;
+}
+.positions { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 6px 0; padding: 0; list-style: none; }
+.branch-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+.branch-group { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.branch-group h3 { margin: 0 0 6px; font-size: 1rem; }
+.branch-group li { font-variant-numeric: tabular-nums; }
+.branch-evidence { margin: 10px 0; }
 .empty { padding: 14px 16px; }
-.selectors { overflow-wrap: anywhere; }
+@keyframes arrive {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@keyframes unfold {
+    from { opacity: .35; transform: translateY(-3px); }
+    to { opacity: 1; transform: translateY(0); }
+}
 @media (max-width: 660px) {
     main { padding: 22px 14px 38px; }
-    .cards { gap: 7px; }
+    .cards { gap: 7px; margin-top: 17px; }
     .cards article { padding: 10px; }
     .cards span, .cards small { font-size: .8rem; }
+    .cards strong { font-size: clamp(1rem, 4.5vw, 2rem); }
     .file-head, .file { grid-template-columns: minmax(0, 1fr) 56px 56px 42px; gap: 7px; padding: 9px 8px; font-size: .84rem; }
     .file small { font-size: .71rem; }
+    .branch-groups { grid-template-columns: 1fr; }
+}
+@media (max-width: 385px) {
+    .hero { padding: 15px; }
+    .cards { grid-template-columns: 1fr; }
+    .cards article { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+    .cards article::before { grid-column: 1 / -1; margin: 0 0 1px; }
+    .cards span { grid-column: 1 / -1; }
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 </style>
 </head>
 <body>
 <main>
-    <header>
+    <header class="hero">
+        <span class="run $state">$result</span>
         <h1>Покрытие тестами</h1>
         <p class="scope">$scope</p>
-        <span class="run $state">$result</span>
         <div class="cards">$cards</div>
         <nav class="links" aria-label="Материалы прогона">
             <a href="infographic.png">Инфографика PNG</a>
@@ -82,10 +180,17 @@ details[open] .file span:first-child strong::before { content: "⌄ "; }
     <details class="help">
         <summary>Как читать показатели</summary>
         <p><strong>Строки</strong> показывают, сколько исполняемых строк запустили тесты.</p>
-        <p><strong>Ветви</strong> показывают, сколько возможных переходов выполнилось. У обычного <code>if</code> есть переход при истинном условии и при ложном.</p>
+        <p><strong>Сценарий покрыт</strong>, если один прошедший тест выполнил все указанные для него переходы. При частичном покрытии тесты прошли, но полного пути в одном тесте нет. Статусы относятся к этому прогону.</p>
+        <p><strong>Ветви</strong> показывают долю выполненных переходов в коде. Номера строк доступны в технических деталях файлов.</p>
         <p><strong>Пропуски</strong> складывают невыполненные строки и переходы. Посмотрите, какой сценарий нужен, чтобы до них дойти. Число упавших тестов указано в верхней карточке отдельно.</p>
         <p>В полном отчёте coverage.py процент Total объединяет строки и переходы. Точность извлечения полей измеряется сравнением с разметкой документов.</p>
     </details>
+    <section class="scenarios" aria-labelledby="scenarios-title">
+        <h2 id="scenarios-title">Сценарии поведения</h2>
+        $scenario_filters
+        <div class="scenario-list" id="scenario-list">$scenarios</div>
+        <p class="empty" id="empty-scenarios" role="status" hidden>Сценариев с этим статусом нет.</p>
+    </section>
     <section aria-labelledby="files-title">
         <h2 id="files-title">Файлы</h2>
         <div class="controls">
@@ -114,6 +219,22 @@ details[open] .file span:first-child strong::before { content: "⌄ "; }
     </details>
 </main>
 <script>
+const scenarioFilters = document.getElementById("scenario-filters");
+if (scenarioFilters) {
+    const filters = Array.from(scenarioFilters.querySelectorAll("button"));
+    const scenarios = Array.from(document.querySelectorAll("#scenario-list article"));
+    const emptyScenarios = document.getElementById("empty-scenarios");
+    scenarioFilters.addEventListener("click", (event) => {
+        const button = event.target.closest("button");
+        if (!button) return;
+        const status = button.dataset.filter;
+        for (const filter of filters) filter.setAttribute("aria-pressed", String(filter === button));
+        for (const scenario of scenarios) scenario.hidden = status !== "all" && scenario.dataset.status !== status;
+        emptyScenarios.hidden = scenarios.some((scenario) => !scenario.hidden);
+    });
+    scenarioFilters.hidden = false;
+}
+
 const list = document.getElementById("files");
 const scope = document.getElementById("scope");
 const search = document.getElementById("search");

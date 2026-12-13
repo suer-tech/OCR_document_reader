@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ревью кода OCR"
+  short_description: "Ревью diff, сценариев отказа и покрытия OCR"
+  default_prompt: "Используй $ocr-code-review для ревью подготовленного diff OCR и оценки покрытия по отчёту кодинг-агента."

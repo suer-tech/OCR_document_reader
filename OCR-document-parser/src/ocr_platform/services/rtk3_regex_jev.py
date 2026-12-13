@@ -19,7 +19,7 @@ from ocr_platform.services import rtk3_requisites as req
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
 from ocr_platform.services.field_retries import preserves_values
 from ocr_platform.services.rtk3_evidence import (
-    QUEUES, VERSION, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
+    QUEUES, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
     build_fields, commission_item, compact, excluded_component, fee_in_prior_order, included_contract_cost, is_duty_only,
     normalize_case,
     notarial_collection_cost, ordinary_admission_without_pledge, previous_cost, principal_from_award,
@@ -350,12 +350,6 @@ def _scalar_fields(
                 if name not in verified:
                     result[name]["value"] = None
                     result[name]["validation_issue"] = "Номера основного дела и спора не согласуются."
-    if result.get("debtor_inn", {}).get("value") and (
-            result["debtor_inn"]["value"] == result.get("creditor_inn", {}).get("value")):
-        for name in ("debtor_inn", "creditor_inn"):
-            if name not in verified or all(key in verified for key in ("debtor_inn", "creditor_inn")):
-                result[name]["value"] = None
-                result[name]["validation_issue"] = "Один ИНН указан у двух разных участников."
     return result
 
 
@@ -442,13 +436,20 @@ def _registry_company_name(name: str) -> str:
     name = re.sub(r"^индивидуальн\w*\s+предпринимател\w*\b", "ИП", name, flags=re.I)
     name = req.normalize_creditor(_NAME_DASH.sub("-", name))
     name = re.sub(r"^НАО\b", "АО", name, flags=re.I)
-    return compact(re.sub(r'[«»"“”„]', " ", name))
+    return req.registry_name_key(name)
 
 
 def registered_company_inn(subject: str, act_date: str | None) -> str | None:
     identity = _registry_company_name(subject)
-    registrations = []
     entrepreneur = identity.startswith("ип ")
+    # This lookup accepts only an identified sole trader or a legal entity.
+    # Never submit a private person's name just to discard the result.
+    if entrepreneur and not req.entrepreneur_person(subject):
+        return None
+    if not entrepreneur and (req.private_or_mixed_subject(subject)
+                             or not re.match(r"^(?:ооо|пао|ао|пко|фгку|фгбу|банк)\s+", identity)):
+        return None
+    registrations = []
     for suggestion in _registry_suggestions(_NAME_DASH.sub("-", subject)):
         data = suggestion.get("data")
         if not isinstance(data, dict):
@@ -478,6 +479,10 @@ async def _enrich_creditor_inn(fields: dict, text: str, tax_subject: str | None,
         return None
     creditor = fields.get("creditor", {}).get("value") or (candidate.value if candidate else None)
     if not creditor:
+        return None
+    quote = fields["creditor"].get("reasoning", "") if fields.get("creditor", {}).get("value") else candidate.quote
+    # Apply the same source check to a fallback candidate as to a model fact.
+    if not req.tax_identity(creditor) and not req.creditor_value(creditor, quote, text).value:
         return None
     subject, lookup = creditor, registered_company_inn
     if req.tax_identity(creditor):
@@ -866,6 +871,21 @@ def _itemized_principal(patch: Components | None, claim: Claim, text: str) -> bo
     return True
 
 
+def _confirmed_no_principal(patch: Components, claim: ClaimEvidence, row: dict, anchor: str, text: str) -> bool:
+    """A full empty retry can certify zero only if other proven items exhaust this award."""
+    act = AwardSource(text)
+    if (not patch.complete or not quoted(patch.quote, anchor) or not quoted(patch.quote, text)
+            or not amount_supported(claim.included_total.value, patch.quote, anchor, act=act,
+                                    ranges=act.queue_ranges(claim.decision_quote, row["priority_queue"]))
+            or any(item.kind in CATEGORY_FIELDS["principal_debt"] or not quoted(item.quote, patch.quote)
+                   for item in claim.components)):
+        return False
+    printed = money(claim.included_total.value)
+    sanctions, fee = money(row["financial_sanctions"]), money(row["pau_only_amount"])
+    return bool(printed and sanctions is not None
+                and principal_from_award(printed, claim.total_scope, sanctions, fee or Decimal(0)) == 0)
+
+
 def _fits_award(row: dict, total: CourtTotal | None, text: str) -> bool:
     principal = money(row["principal_debt"])
     if principal is None:
@@ -885,11 +905,12 @@ def _fits_award(row: dict, total: CourtTotal | None, text: str) -> bool:
     return sanctions is None or fee is None or printed in (net, net + fee)
 
 
-async def _clarify_money(text, profile, context, response, fields, claims):
+async def _clarify_money(text, profile, context, response, fields, claims, confirmed_absence):
     rows = claims["claims"]["value"]
     evidence = response.get("claims") or []
     if len(evidence) != len(rows):
         return claims
+    act = AwardSource(text)
     questions = {}
     targets = {}
     prompts = {
@@ -902,11 +923,13 @@ async def _clarify_money(text, profile, context, response, fields, claims):
     for index, (claim, row) in enumerate(zip(evidence, rows)):
         if not quoted(claim.decision_quote, text) or not quoted(claim.priority_queue.quote, claim.decision_quote):
             continue
+        ranges = act.queue_ranges(claim.decision_quote, row["priority_queue"])
         for field, question in prompts.items():
             if field == "included_total":
                 stated = claim.included_total
                 if not stated.value or (money(stated.value) is not None and quoted(stated.quote, claim.decision_quote)
-                                         and amount_supported(stated.value, stated.quote)):
+                                         and amount_supported(stated.value, stated.quote, claim.decision_quote,
+                                                              act=act, ranges=ranges)):
                     continue
             elif row[field] is not None or (claim.components_complete and all(row[name] is None for name in CATEGORY_FIELDS)):
                 continue
@@ -920,15 +943,15 @@ async def _clarify_money(text, profile, context, response, fields, claims):
              for key, (_, field) in targets.items()}
     answers = await _gemini(text, profile["models"]["llm_extraction"], context, types, [], {},
                             money_questions=questions)
-    confirmed_absence = set()
     for key, (index, field) in targets.items():
         patch = answers.get(key)
         current = evidence[index]
         anchor = current.breakdown_quote if len(req.contract_numbers(current.decision_quote)) > 1 else current.decision_quote
         if not patch or not quoted(patch.quote, anchor) or not quoted(patch.quote, text):
             continue
+        ranges = act.queue_ranges(current.decision_quote, rows[index]["priority_queue"])
         if field == "included_total":
-            if not amount_supported(patch.amount, patch.quote) or money(patch.amount) is None:
+            if not amount_supported(patch.amount, patch.quote, anchor, act=act, ranges=ranges) or money(patch.amount) is None:
                 continue
             updated = list(evidence)
             updated[index] = current.model_copy(update={"included_total": Fact(value=patch.amount, quote=patch.quote),
@@ -942,7 +965,8 @@ async def _clarify_money(text, profile, context, response, fields, claims):
             continue
         expected = "sanctions" if field == "financial_sanctions" else "separate_duty"
         absent = set(confirmed_absence)
-        if any(not quoted(item.quote, anchor) or not amount_supported(item.amount, item.quote) for item in patch.items):
+        if any(not quoted(item.quote, anchor) or not amount_supported(item.amount, item.quote, anchor, act=act, ranges=ranges)
+               for item in patch.items):
             continue
         if patch.relation == expected:
             if not patch.items or any(item.kind not in CATEGORY_FIELDS[field] for item in patch.items):
@@ -1058,8 +1082,13 @@ async def extract_fields(
                                [], {}, creditor_subject=unresolved)
         fact = answer.get("creditor_inn")
         value = _model_fact("creditor_inn", fact, text, unresolved, unresolved)
-        if value and value != fields.get("debtor_inn", {}).get("value"):
+        if value:
             fields["creditor_inn"] = _field(value, quote=fact.quote)
+    debtor_inn = fields.get("debtor_inn", {}).get("value")
+    if debtor_inn and debtor_inn == fields.get("creditor_inn", {}).get("value"):
+        fields["creditor_inn"] = _field(
+            issue="Один ИНН указан у двух разных участников.", route=fields["creditor_inn"]["extraction_route"],
+        )
 
     claims = _model_claims(text, profile, response, fields)
     claims = await _clarify_evidence(text, profile, context, response, fields, claims)
@@ -1067,6 +1096,7 @@ async def extract_fields(
     # Keep the original row indices. A full-schema answer can contain discarded or merged rows.
     evidence = response.get("claims") or []
     anchors = [Claim(c.breakdown_quote or c.decision_quote, {}, None) for c in evidence]
+    confirmed_absence: set[tuple[int, str]] = set()
     missing = [i for i, row in enumerate(rows) if row["principal_debt"] is None]
     if missing and len(anchors) == len(rows):
         retry_types = {_claim_key(i, "principal_debt"): (Components | None, ...) for i in missing}
@@ -1075,10 +1105,13 @@ async def extract_fields(
         for i in missing:
             key = _claim_key(i, "principal_debt")
             patch = patches.get(key)
-            if not _itemized_principal(patch, anchors[i], text):
+            current = response["claims"][i]
+            absent = set(confirmed_absence)
+            if patch and not patch.items and _confirmed_no_principal(patch, current, rows[i], anchors[i].quote, text):
+                absent.add((i, "principal_debt"))
+            elif not _itemized_principal(patch, anchors[i], text):
                 continue
             updated = dict(response)
-            current = response["claims"][i]
             total = (CourtTotal(amount=current.included_total.value, quote=current.included_total.quote,
                                scope=current.total_scope) if current.included_total.value else None)
             kept = [c for c in current.components if c.kind not in CATEGORY_FIELDS["principal_debt"]]
@@ -1087,15 +1120,17 @@ async def extract_fields(
                 "components": [*kept, *patch.items], "principal_by_remainder": False,
                 "complete_categories": list(dict.fromkeys([*current.complete_categories, "principal_debt"])),
             })
-            candidate = _model_claims(text, profile, updated, fields)
-            if (all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items())
+            candidate = _model_claims(text, profile, updated, fields, confirmed_absence=absent)
+            if (len(candidate["claims"]["value"]) == len(rows)
+                    and all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items())
                     and _fits_award(candidate["claims"]["value"][i], total, anchors[i].quote)):
-                response, claims = updated, candidate
-    claims = await _clarify_money(text, profile, context, response, fields, claims)
+                response, claims, confirmed_absence = updated, candidate, absent
+    claims = await _clarify_money(text, profile, context, response, fields, claims, confirmed_absence)
     printed = response.get("document_included_total")
     final_rows = claims["claims"]["value"]
     if (printed and len(final_rows) > 1 and response.get("claims_complete") is True
-            and printed.scope != "unknown" and quoted(printed.quote, text) and amount_supported(printed.amount, printed.quote)):
+            and printed.scope != "unknown" and quoted(printed.quote, text)
+            and amount_supported(printed.amount, printed.quote, text, act=AwardSource(text))):
         column = "total_amount" if printed.scope == "with_duty" else "claimed_amount"
         values = [money(row[column]) for row in final_rows]
         if all(n is not None for n in values):

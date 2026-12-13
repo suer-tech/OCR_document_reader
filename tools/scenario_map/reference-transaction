@@ -1,0 +1,15 @@
+#!/bin/sh
+# Only a committed change to the GitHub main tracking reference affects this atlas.
+test "$1" = committed || exit 0
+while read -r old new ref
+do
+    test "$ref" = refs/remotes/origin/main || continue
+    test "$old" != "$new" || continue
+    case "$new" in *[!0]*) ;; *) continue ;; esac
+    common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+    root=$(dirname "$common")
+    unset $(git rev-parse --local-env-vars)
+    PYTHONUTF8=1 "$LOCALAPPDATA/OCRScenarioAtlas/venv/Scripts/python.exe" "$root/tools/scenario_map/sync.py"
+    exit $?
+done
+exit 0
