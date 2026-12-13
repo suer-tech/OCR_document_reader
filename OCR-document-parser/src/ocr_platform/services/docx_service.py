@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Iterator
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 MAX_EXPANDED_BYTES = 32 * 1024 * 1024
+REMOVED = {W + "del", W + "moveFrom"}
+CELL_WHITESPACE = str.maketrans("\t\r\n", "   ")
+
+
+def _row_cells(node: ET.Element) -> Iterator[ET.Element]:
+    """Descend through cell wrappers, stopping at each cell so nested tables stay inside it."""
+    for child in node:
+        if child.tag == W + "tc":
+            yield child
+        elif child.tag not in REMOVED and child.tag not in {W + "tbl", W + "tr"}:
+            yield from _row_cells(child)
 
 
 def extract_docx_text(content: bytes, *, preserve_table_rows: bool = False) -> str:
@@ -31,7 +43,7 @@ def extract_docx_text(content: bytes, *, preserve_table_rows: bool = False) -> s
         raise ValueError("DOCX document has no body")
 
     def visible(node):
-        if node.tag in {W + "del", W + "moveFrom"}:
+        if node.tag in REMOVED:
             return ""
         if node.tag == W + "t":
             return node.text or ""
@@ -39,23 +51,32 @@ def extract_docx_text(content: bytes, *, preserve_table_rows: bool = False) -> s
             return " "
         return "".join(visible(child) for child in node)
 
-    def paragraphs(node):
-        if node.tag in {W + "del", W + "moveFrom"}:
+    def paragraphs(node, *, in_cell=False):
+        if node.tag in REMOVED:
             return
         if node.tag == W + "p":
             yield visible(node)
             return
         if preserve_table_rows and node.tag == W + "tr":
-            yield "\t".join(" ".join(paragraphs(cell)).strip() for cell in node.findall(W + "tc"))
+            cells = [
+                " ".join(paragraphs(cell, in_cell=True)).translate(CELL_WHITESPACE).strip()
+                for cell in _row_cells(node)
+            ]
+            if not in_cell:
+                yield "\t".join(cells)
+            elif any(cells):
+                # Do not let a nested table add columns to the containing row.
+                yield "[" + " | ".join(cells) + "]"
             return
         for child in node:
-            yield from paragraphs(child)
+            yield from paragraphs(child, in_cell=in_cell)
 
     # Paragraphs inside table cells remain in their original reading order.
-    text = "\n".join(paragraphs(body)).strip()
-    if not text:
+    text = "\n".join(paragraphs(body))
+    if not text.strip():
         raise ValueError("DOCX has no readable text; export image-only documents to PDF")
-    return text
+    # Boundary tabs encode empty columns in the first or last row.
+    return text.strip(" \r\n") if preserve_table_rows else text.strip()
 
 
 def read_docx_text(file_path: str, *, preserve_table_rows: bool = False) -> str:

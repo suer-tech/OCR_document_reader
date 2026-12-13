@@ -299,25 +299,170 @@ def principal_from_award(printed: Decimal | None, scope: str,
     return balance if balance >= 0 else None
 
 
-def amount_supported(value: str | None, quote: str) -> bool:
+def _money_text(text: str) -> str:
+    return re.sub(r"\s+", "", text).casefold().replace(",", ".")
+
+
+_CLAUSE_BREAK = re.compile(
+    # A refusal limited to the remainder is a separate disposition even
+    # without a full stop. Keep the verb with the denied part in either order.
+    r"(?i:(?<!\bотказать)\s+(?=(?:отказать\s+)?(?:в\s+(?:остальном|(?:остальной|оставшейся)\s+части)|"
+    r"(?:во\s+включении|в\s+(?:удовлетворении|признании))\s+(?:остальн|оставш)\w*)\b))"
+    r"|(?<=[;!?])\s+|(?<=\.)\s+(?=(?:\d+[.)]\s*)?(?:[А-ЯЁ]|"
+    r"(?:включить|признать|учесть|взыскать|требован\w*|заявлен\w*)\b|"
+    r"(?:по|во|в)\s+(?:требованию|включении|удовлетворении|остальной\s+части|части)\b))"
+    # "100 руб. в реестр" and "100 руб. по договору" continue the same clause.
+    r"|(?<=\.)(?<!(?i:\bруб\.))(?<!(?i:\bкоп\.))(?<!(?i:\b[рк]\.))\s+(?=(?:по|во|в)\b)"
+    r"|(?i:(?:(?<=,)|(?<=\b[аи])|(?<=\bно)|(?<=\bтакже))\s+(?=(?:отказать\s+)?(?:во\s+включении|"
+    r"в\s+(?:остальной\s+части|части|удовлетворении|признании))\b))"
+)
+_REFUSAL = re.compile(r"\b(?:отказать|не\s+включать|не\s*обоснованн\w*)\b", re.I)
+_REQUEST = re.compile(r"\b(?:в\s+удовлетворении|во\s+включении|в\s+признании)\b", re.I)
+_CURRENCY_END = re.compile(r"\b(?:руб|коп|р|к)\.$", re.I)
+_ORDER_VERB = re.compile(r"\b(?:включить|признать|учесть|взыскать)\b")
+
+
+def _admitted_text(text: str) -> str:
+    # A refusal can be worded in either order (verb first or last). Keep the
+    # original offsets so that a clipped quote still inherits the outcome.
+    clauses = _CLAUSE_BREAK.split(re.sub(r"\s+", " ", text).strip())
+    request = None
+    for i, part in enumerate(clauses):
+        if _REQUEST.search(part):
+            request = i
+        if _REFUSAL.search(part):
+            for index in range(request if request is not None else i, i + 1):
+                clauses[index] = re.sub(r"\S", "_", clauses[index])
+            request = None
+        elif not _CURRENCY_END.search(part):
+            # A dot in "руб." is not the end of a pending application.
+            request = None
+    return " ".join(clauses).casefold()
+
+
+def _queue_markers(decision: str) -> list[tuple[re.Match, str]]:
+    from ocr_platform.services.rtk3_regex_candidates import QUEUE, queue_candidates
+
+    # Resolve precedence on the entire decision before locating the supporting spans.
+    effective = {fact.value for fact in queue_candidates(decision)}
+    markers = []
+    for match in QUEUE.finditer(decision):
+        # "очередь 1 000 руб." is not an ordinal in reverse order.
+        if match["reverse"] and AMOUNTS.match(decision, match.start("reverse")):
+            continue
+        markers.extend((match, fact.value) for fact in queue_candidates(match[0]) if fact.value in effective)
+    return markers
+
+
+class AwardSource:
+    """Keep offsets in the original act even for a shorter, model-selected quotation."""
+
+    def __init__(self, text: str):
+        text = remove_currency_page_marker(text)
+        self.text = compact(text)
+        # A quote may include the operative heading, but not a request from the reasons.
+        boundary = max((marker.start() for marker in OPERATIVE.finditer(text)), default=0)
+        self.operative = len(compact(text[:boundary]))
+        self.operative_money = len(_money_text(text[:boundary]))
+        # Mask only the refused passage, preserving the offsets and surrounding awards.
+        self.admitted = _admitted_text(text)
+        self.money = _money_text(self.text)
+        self.admitted_money = _money_text(self.admitted)
+        # A court may repeat the amount in both halves of a single command
+        # "признать ... обоснованным и включить ...". Bind both verbs even if
+        # the model returned only the second half for one of its rows.
+        self.linked_verbs: dict[int, int] = {}
+        previous = None
+        for verb in _ORDER_VERB.finditer(self.admitted, self.operative):
+            if previous and previous[0] == "признать" and verb[0] in {"включить", "учесть"}:
+                bridge = self.admitted[previous.end():verb.start()]
+                if not re.search(r"[;!?]|\.\s*$|(?<!\bруб)(?<!\bкоп)(?<!\b[рк])\.\s", bridge):
+                    self.linked_verbs[verb.start()] = previous.start()
+            previous = verb
+
+    def order(self, quote: str) -> tuple[int, str]:
+        excerpt = compact(quote)
+        start = self.text.find(excerpt, self.operative)
+        # A request copied from the reasons is not an admission. Only a
+        # breakdown linked to a confirmed order may precede the marker.
+        if start < 0:
+            return start, ""
+        decision = self.admitted[start:start + len(excerpt)]
+        command = _ORDER_VERB.search(decision)
+        position = start + (command.start() if command else 0)
+        return self.linked_verbs.get(position, position), decision
+
+    def queue_ranges(self, quote: str, queue: str | None) -> list[tuple[int, int]] | None:
+        """Bind each amount to its own queue when one order covers several."""
+        _, decision = self.order(quote)
+        markers = _queue_markers(decision)
+        if len({value for _, value in markers}) < 2:
+            return None
+        # Common forms: "во вторую 100, в третью 25" or "100 во вторую, 25 в третью".
+        before = AMOUNTS.search(decision[:markers[0][0].start()])
+        after = AMOUNTS.search(decision[markers[-1][0].end():])
+        if bool(before) == bool(after):
+            return []  # No unambiguous allocation.
+        start = self.money.find(_money_text(quote), self.operative_money)
+        ranges = []
+        for i, (marker, value) in enumerate(markers):
+            if value != queue:
+                continue
+            if before:
+                left, right = markers[i - 1][0].end() if i else 0, marker.start()
+            else:
+                left = marker.end()
+                right = markers[i + 1][0].start() if i + 1 < len(markers) else len(decision)
+            ranges.append((start + len(_money_text(decision[:left])), start + len(_money_text(decision[:right]))))
+        return ranges
+
+
+def _amount_position(value: str | None, quote: str, context: str | None = None, *,
+                     act: AwardSource | None = None, ranges: list[tuple[int, int]] | None = None) -> int | None:
+    """Return the offset of the complete printed amount in the normalized source."""
     if not value:
-        return False
-    # Require the literal monetary token, not just a numerically matching
-    # unrelated case number or date elsewhere in the document.
-    def normalize(s):
-        return re.sub(r"\s+", "", s).casefold().replace(",", ".")
-    token, source = normalize(value), normalize(quote)
-    if not token:
-        return False
+        return None
+    token, citation = _money_text(value), _money_text(quote)
+    if not token or not citation:
+        return None
+    # Locate the citation within its order first. The model may have clipped
+    # both excerpts after "руб.", leaving the kopecks just outside the order.
+    passage = _money_text(context) if context is not None else citation
+    source = act.money if act else passage
+    base = source.find(passage, act.operative_money) if act else 0
+    if base < 0:  # A separate, anchored breakdown can precede the order.
+        base = source.find(passage)
+    if base < 0:
+        return None
     currency_ended = re.search(r"[а-яё]\.?$", token) is not None
-    for match in re.finditer(re.escape(token), source):
-        if match.start() and source[match.start() - 1].isdigit():
-            continue
-        tail = source[match.end():]
-        if tail and tail[0].isdigit() and (not currency_ended or re.match(r"\d{1,2}(?:коп|к\.)", tail)):
-            continue
-        return True
-    return False
+    offset = passage.find(citation)
+    while offset >= 0:
+        for match in re.finditer(re.escape(token), citation):
+            start = base + offset + match.start()
+            if act and act.admitted_money[start] == "_":
+                continue
+            if ranges is not None and not any(left <= start < right for left, right in ranges):
+                continue
+            if re.search(r"\d\.?$", source[max(0, start - 2):start]):
+                continue
+            tail = source[base + offset + match.end():]
+            if not currency_ended and re.match(r"\.?\d|коп|к\.", tail):
+                continue
+            if not currency_ended and not re.match(r"(?:\([а-яё-]{3,200}\))?(?:руб|р\.|₽)", tail):
+                # Naked contract numbers, rates and dates are not currency.
+                if ("." not in token or re.match(r"процент\w*годовых", tail)
+                        or not re.match(r"\.?[-–—]?(?:основн\w*долг|процент|неустойк|пени|изних|изкоторых)", tail)):
+                    continue
+            if re.match(r"(?:\([а-яё-]{3,200}\))?(?:(?:руб)?(?:лей|ля|ль)|руб|р)?\.?\d{1,2}(?:коп|к\.)", tail):
+                continue
+            return start
+        offset = passage.find(citation, offset + len(citation))
+    return None
+
+
+def amount_supported(value: str | None, quote: str, context: str | None = None, *,
+                     act: AwardSource | None = None, ranges: list[tuple[int, int]] | None = None) -> bool:
+    return _amount_position(value, quote, context, act=act, ranges=ranges) is not None
 
 
 def single_contract_salary_evidence(quote: str, grounds: Fact | None, text: str) -> bool:
@@ -360,18 +505,41 @@ def nonwage_application(quote: str, order: str, text: str, creditor: str | None)
                 and quoted(quote, header[applications[0].end():]))
 
 
-def shared_queue_order(claim: ClaimEvidence, text: str) -> bool:
+def queue_supported(claim: ClaimEvidence, text: str, decision: str, *, allow_shared: bool) -> bool:
     from ocr_platform.services.rtk3_regex_candidates import operative_part, queue_candidates
 
     quote = claim.priority_queue.quote
-    if (not quoted(quote, operative_part(text)) or not quoted(claim.decision_quote, quote)
+    if quoted(quote, claim.decision_quote):
+        start = compact(claim.decision_quote).find(compact(quote))
+        quote = decision[start:start + len(compact(quote))]
+        if not quote.strip("_ "):
+            return False
+        queues = {value for marker, value in _queue_markers(decision)
+                  if start <= marker.start() and marker.end() <= start + len(quote)}
+        if claim.priority_queue.value == "Иное":
+            return bool(not queue_candidates(decision) and re.search(
+                r"\b(?:отдельно|вне\s+очереди|в\s+особом\s+порядке|(?:пункт\w*|п\.)\s*3\s*(?:стать\w*|ст\.)\s*137)\b",
+                quote, re.I,
+            ))
+        return queues == {claim.priority_queue.value}
+    if (not allow_shared or not quoted(quote, operative_part(text)) or not quoted(claim.decision_quote, quote)
             or not requisites.contract_numbers(claim.decision_quote)
             or len(requisites.contract_numbers(quote)) < 2):
         return False
+    quote = _admitted_text(quote)
     commands = re.findall(r"\b(?:включить|признать|установить|учесть|отказать|отложить|взыскать|выделить)\b", quote, re.I)
     return bool(len(commands) == 1 and commands[0].casefold() == "включить"
                 and re.search(r"\b(?:в\s+общем\s+размере|в\s+общей\s+сумме|по\s+обоим\s+договорам)\b", quote, re.I)
                 and {fact.value for fact in queue_candidates(quote)} == {claim.priority_queue.value})
+
+
+def admitted_order(quote: str) -> bool:
+    """A refusal can mention inclusion, or even start with «Признать»."""
+    decision = compact(quote)
+    if re.search(r"\bне\s*(?:обоснован|включ|подлеж\w*\s+(?:включению|удовлетворению))", decision):
+        return False
+    return bool(re.search(r"\b(?:включить|учесть|включ[её]н(?:[оыа]|н\w*)?|подлеж\w*\s+включению)\b", decision)
+                or re.search(r"\bпризнать\b.*\b(?:обоснован|установлен|подлежащ)", decision))
 
 
 def itemized_debt_excludes_salary(quote: str, components: list[Component]) -> bool:
@@ -687,7 +855,9 @@ def build_fields(
     incomplete_layout = False
     if not evidence.claims_complete or evidence.uncertainty:
         problems.append(evidence.uncertainty or "Не подтверждена полнота требований.")
-    seen = set()
+    seen_amounts: set[int] = set()
+    seen_orders: dict[int, list[tuple[str | None, str | None]]] = {}
+    act = AwardSource(text)
     for claim_index, claim in enumerate(evidence.claims):
         contracts = requisites.contract_numbers(claim.decision_quote)
         scoped_breakdown = len(contracts) > 1
@@ -705,39 +875,52 @@ def build_fields(
             f"{claim.priority_queue.value}: " + "; ".join(
                 f"{c.kind} {c.amount}: {c.quote}" for c in claim.components))
         errors = []
-        if not quoted(claim.decision_quote, text):
+        position, decision = act.order(claim.decision_quote)
+        if not decision:
             errors.append("Не подтверждён фрагмент окончательного решения.")
         duty_award = (all(c.kind == "duty" for c in claim.components) and bool(claim.components)
-                      and re.search(r"взыскать", claim.decision_quote, re.I)
-                      and re.search(r"(?:пункт\w*\s*3\s*стать\w*|п\.\s*3\s*ст\.)\s*137", claim.decision_quote, re.I))
-        if not (re.search(r"включ|признать|учесть", claim.decision_quote, re.IGNORECASE)
+                      and re.search(r"взыскать", decision, re.I)
+                      and re.search(r"(?:пункт\w*\s*3\s*стать\w*|п\.\s*3\s*ст\.)\s*137", decision, re.I))
+        if not (admitted_order(decision)
                 or duty_award or inherited_order(claim.decision_quote, text)):
             errors.append("Цитата не содержит команды суда о требовании.")
         queue = claim.priority_queue.value
         queue_issues = errors if recover_from_source else problems
-        if queue not in QUEUES or not (quoted(claim.priority_queue.quote, claim.decision_quote)
-                                      or not recover_from_source and shared_queue_order(claim, text)):
-            queue_issues.append("Не установлена очередь требования.")
+        if queue not in QUEUES or not queue_supported(claim, text, decision, allow_shared=not recover_from_source):
+            queue_issues.append("Цитата не подтверждает требование за реестром." if queue == "За реестром"
+                                else "Не установлена очередь требования.")
             queue = None
-        if queue == "За реестром" and not re.search(
-                r"за\s+реестр|после\s+(?:полного\s+)?удовлетворения\s+требований\s+кредиторов.{0,100}(?:включ[её]н|реестр)",
-                compact(claim.priority_queue.quote), re.I):
-            queue_issues.append("Отдельный учёт санкций не подтверждает требование за реестром.")
-            queue = None
+        # Remainder-only claims have no components to deduplicate. A single
+        # order can still cover distinct contracts or explicit priority queues.
+        prior_claims = seen_orders.setdefault(position, [])
+        contract = number.casefold() if number else None
+        ranges = act.queue_ranges(claim.decision_quote, queue)
+        stated = claim.included_total
+        total_context = claim.decision_quote
+        if scoped_breakdown and quoted(claim.breakdown_quote, total_context) and quoted(stated.quote, claim.breakdown_quote):
+            total_context = claim.breakdown_quote
+        total_position = _amount_position(stated.value, stated.quote, total_context, act=act, ranges=ranges)
+        if total_position in seen_amounts or any(
+                (not contract or not other or contract == other) and (not queue or not priority or queue == priority)
+                for other, priority in prior_claims):
+            problems.append("Повтор требования по тому же распоряжению суда.")
+            incomplete_layout = True
+            continue
+        prior_claims.append((contract, queue))
         complete = claim.components_complete and (bool(claim.components) or claim.principal_by_remainder)
         if not complete:
             problems.append("Не подтверждена полнота денежных компонентов.")
         breakdown = claim.breakdown_quote
         if (breakdown and not scoped_breakdown and claim.components
                 and all(quoted(item.quote, claim.decision_quote) for item in claim.components)
-                and (not claim.included_total.value or not amount_supported(claim.included_total.value, breakdown))):
+                and (not claim.included_total.value or not amount_supported(claim.included_total.value, breakdown, act=act))):
             breakdown = ""
         if breakdown:
             # Earlier reasons may explain an admitted gross sum, but cannot
             # replace the court's final disposition. Require independent totals
             # in both passages and exact arithmetic below.
             if (not quoted(breakdown, text) or not claim.included_total.value
-                    or not amount_supported(claim.included_total.value, breakdown)
+                    or not amount_supported(claim.included_total.value, breakdown, act=act)
                     or excluded_component(breakdown, text)):
                 if scoped_breakdown:
                     errors.append("Разбивка не связана с итоговой включённой суммой.")
@@ -762,10 +945,11 @@ def build_fields(
                 component = component.model_copy(update={"kind": "sanction"})
             category = next(name for name, kinds in CATEGORY_FIELDS.items() if component.kind in kinds)
             amount = rtk3_money(component.amount)
-            key = ((number or "").casefold(), compact(component.quote), amount)
-            if (amount is None or not (quoted(component.quote, claim.decision_quote)
-                                      or (breakdown and quoted(component.quote, breakdown)))
-                    or not amount_supported(component.amount, component.quote) or key in seen):
+            context = claim.decision_quote
+            if breakdown and (scoped_breakdown or not quoted(component.quote, context)):
+                context = breakdown
+            origin = _amount_position(component.amount, component.quote, context, act=act, ranges=ranges)
+            if amount is None or not quoted(component.quote, context) or origin is None or origin in seen_amounts:
                 invalid_categories.add(category)
                 problems.append("Неподтверждённый, повторный или некорректный денежный компонент.")
                 continue
@@ -806,14 +990,17 @@ def build_fields(
                 problems.extend(component_errors)
                 invalid_categories.add(category)
                 continue
-            seen.add(key)
+            seen_amounts.add(origin)
             amounts[component.kind] += amount
             supported_kinds.add(component.kind)
         principal = amounts["principal"] + amounts["interest"] + amounts["prior_cost"] + amounts["contract_cost"]
-        stated = claim.included_total
         explicit = rtk3_money(stated.value)
         invalid_total = bool(stated.value and (explicit is None or not quoted(stated.quote, claim.decision_quote)
-                                               or not amount_supported(stated.value, stated.quote)))
+                                               or total_position is None))
+        # A single-component award may use one printed amount for its own
+        # component and total, but a second row must have independent evidence.
+        if total_position is not None and not invalid_total:
+            seen_amounts.add(total_position)
         if invalid_total:
             problems.append("Явный итог требования не подтверждён окончательным решением.")
         if claim.principal_by_remainder and complete:

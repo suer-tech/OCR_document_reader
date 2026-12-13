@@ -1,0 +1,16 @@
+<div class="atlas-toolbar">
+  <button type="button" id="routeHome">Обзор</button>
+  <select id="flowPick" aria-label="Маршруты этапов"></select>
+  <select id="profilePick" aria-label="Маршруты профилей"></select>
+  <button type="button" id="codeToggle" aria-expanded="false">Развилки кода</button>
+  <button type="button" id="examplesToggle" aria-expanded="false" hidden>Записи тестов</button>
+</div>
+<section class="route-sheet" aria-labelledby="routeTitle">
+  <div class="sheet-head"><h2 id="routeTitle"></h2>
+    <div class="scale-controls"><button id="zoomOut" aria-label="Уменьшить диаграмму">−</button><button id="zoomReset" aria-label="Исходный масштаб">100%</button><button id="zoomIn" aria-label="Увеличить диаграмму">+</button></div>
+  </div>
+  <div class="route-legend"><span>→ Переход</span><span class="decision-key">◇ Выбор</span><span class="retry-key">⇢ Повтор</span><span class="error-key">⛔ Сбой</span></div>
+  <!--player.html-->
+  <div class="route-viewport" id="routeViewport" tabindex="0" aria-label="Диаграмма маршрута"></div>
+  <div id="routeInfo" class="route-info" hidden></div>
+</section>

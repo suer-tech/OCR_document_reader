@@ -61,6 +61,8 @@ Thumbs.db
 !README.md
 !AGENTS.md
 !/.agents/skills/ocr-testing/SKILL.md
+!/.agents/skills/ocr-code-review/SKILL.md
+!/.agents/skills/ocr-code-review/references/candidate.md
 !ARCHITECTURE.md
 !PLANS.md
 !QUALITY_SCORE.md

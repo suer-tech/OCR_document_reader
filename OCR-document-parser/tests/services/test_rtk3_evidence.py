@@ -24,6 +24,13 @@ def fact(value, quote):
     return {"value": value, "quote": quote}
 
 
+@pytest.mark.parametrize("value,quote", [
+    (None, "100 руб."), ("100", " "), ("100 руб", "100 рублей 99 коп."), ("100", "100 (сто) рублей 99 коп."),
+], ids=["missing", "blank-quote", "short-unit", "spelled-out"])
+def test_amount_needs_a_complete_monetary_expression(value, quote):
+    assert not service.amount_supported(value, quote)
+
+
 def fixture(components=None, total="227 065,76", duty="8 177"):
     components = components or [
         ("principal", "174 991,84", "174 991,84 руб. основного долга"),

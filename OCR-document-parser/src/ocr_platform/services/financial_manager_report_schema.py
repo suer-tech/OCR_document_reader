@@ -123,3 +123,9 @@ class PageText(ReportModel):
 
 class Transcription(ReportModel):
     pages: list[PageText]
+
+
+class ScannedReport(FinancialManagerReport):
+    """Keep the original report keys and return page text in the same model response."""
+
+    pages: list[PageText]

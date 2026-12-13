@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from time import perf_counter
-from typing import Any
+from typing import Any, ParamSpec
 
 import httpx
 from langfuse import observe
 from langfuse._client.get_client import get_client as _get_langfuse_client
 
+from ocr_platform.config.financial_manager_report_profile import PROFILE_ID as REPORT_PROFILE_ID
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.observability.metrics import (
@@ -164,7 +167,33 @@ def decision_probabilities(
     return probabilities
 
 
-@observe(as_type="generation", capture_input=True, capture_output=True)
+_P = ParamSpec("_P")
+
+
+def _observe_generation(
+    func: Callable[_P, LlmJsonResult | None],
+) -> Callable[_P, LlmJsonResult | None]:
+    standard = observe(as_type="generation", capture_input=True, capture_output=True)(func)
+
+    @observe(as_type="generation", capture_input=False, capture_output=False)
+    @wraps(func)
+    def report(*args: _P.args, **kwargs: _P.kwargs) -> LlmJsonResult | None:
+        try:
+            return func(*args, **kwargs)
+        except Exception as exc:
+            # Langfuse records escaping exception messages even when payload capture is off.
+            raise RuntimeError(type(exc).__name__) from None
+
+    @wraps(func)
+    def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> LlmJsonResult | None:
+        if kwargs.get("profile_id") == REPORT_PROFILE_ID:
+            return report(*args, **kwargs)
+        return standard(*args, **kwargs)
+
+    return dispatch
+
+
+@_observe_generation
 def call_llm_json_with_fallback(
     *,
     task_name: str,
@@ -381,8 +410,10 @@ def call_llm_json_with_fallback(
                     avg_total_tokens=avg_total_tokens,
                 )
             except Exception as exc:
+                code = exc.code if isinstance(exc, LlmResponseFailure) else type(exc).__name__
+                error = code if normalized_profile_id == REPORT_PROFILE_ID else str(exc)
                 if failure_details is not None:
-                    failure_details.update(code=exc.code if isinstance(exc, LlmResponseFailure) else type(exc).__name__,
+                    failure_details.update(code=code,
                                            terminal=isinstance(exc, LlmResponseFailure) and exc.terminal,
                                            model=model_name)
                 attempt_latency_ms = round((perf_counter() - attempt_started) * 1000, 2)
@@ -390,7 +421,7 @@ def call_llm_json_with_fallback(
                     {
                         "model": model_name,
                         "status": "error",
-                        "error": str(exc),
+                        "error": error,
                         "latency_ms": attempt_latency_ms,
                     }
                 )
@@ -403,7 +434,7 @@ def call_llm_json_with_fallback(
                     profile_id=normalized_profile_id,
                     model=model_name,
                     attempt_latency_ms=attempt_latency_ms,
-                    error=str(exc),
+                    error=error,
                 )
                 if isinstance(exc, LlmResponseFailure) and exc.terminal:
                     break
@@ -464,6 +495,10 @@ def _log_llm_call_to_mlflow(
 ) -> None:
     try:
         with mlflow_run(task_name):
+            private = profile_id == REPORT_PROFILE_ID
+            if private:
+                # Caller-provided metadata may include free-form document content.
+                tags, params = {}, {}
             mlflow_set_tag("component", "llm_gateway")
             mlflow_set_tag("provider", provider)
             mlflow_set_tag("request_type", request_type)
@@ -509,6 +544,8 @@ def _log_llm_call_to_mlflow(
             if avg_total_tokens is not None:
                 mlflow_log_metric("llm_avg_total_tokens_for_group", avg_total_tokens)
 
+            if private:
+                return
             mlflow_log_text(system_prompt, "prompts/system_prompt.txt")
             mlflow_log_text(_truncate_text(user_content), "prompts/user_prompt.txt")
             mlflow_log_text(

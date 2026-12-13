@@ -24,6 +24,21 @@ from ocr_platform.services.financial_manager_report_schema import FinancialManag
 from ocr_platform.services.ocr_service import extract_text_at_ingest
 
 MODEL = load_profile(service.PROFILE_ID)["models"]["llm_extraction"]["model"]
+REPORT_HEADER = ("Дело А01-42/2026 Должник Тестов Тест Тестович Реализация имущества "
+                 "Дата отчёта 19.11.2026 Опись имущества должника проведена 26.08.2026")
+INVENTORY_AMOUNTS = "Имущество 300 000,00 290 000,00"
+REGISTER_AMOUNTS = "Реестр 54000,00 45000,00\n1977,00 0,00"
+OTHER_AMOUNTS = ("Продажи 273113,00 270000,00\nТребования 11905,45 50,00\n20,00 18,00 56065,00\n"
+                 "Итого 54000,00 45000,00 0,00\nПлатежи 25100,00 7608,38")
+REPORT_TEXT = "\n".join((REPORT_HEADER, INVENTORY_AMOUNTS, REGISTER_AMOUNTS, OTHER_AMOUNTS))
+
+
+def requested_fields(request):
+    return set(json.loads(request["system_prompt"].rsplit("\nJSON Schema ответа:\n", 1)[1])["properties"])
+
+
+def mandatory_fields(profile):
+    return {key for key, spec in profile["fields"].items() if spec["required"] and key != "report_text_complete"}
 
 
 def src(page, quote, *, table=None, row=None, column=None):
@@ -55,7 +70,7 @@ def model_report(*, procedure="РИ", page=2):
              exclusion_text=cell("Суд утвердил мировое соглашение.", "Суд утвердил мировое соглашение.",
                                  1, prop, "1", "Основания исключения"),
              exclusion_basis=fact("Определение суда", src(1, "Определение суда"))),
-        dict(name=fact("Автомобиль", src(1, "Автомобиль")),
+        dict(name=cell("Автомобиль", "Автомобиль", 1, prop, "2", "Имущество"),
              manager_valuation=cell("300000.00", "300 000,00", 1, prop, "2", "Оценка управляющего"),
              appraiser_valuation=cell("290000.00", "290 000,00", 1, prop, "2", "Оценка оценщика"),
              sole_home=fact(reason="not_applicable"), secured_by_pledge=fact(),
@@ -63,7 +78,7 @@ def model_report(*, procedure="РИ", page=2):
     ]
     returns = "Торги не состоялись. Имущество возвращено должнику."
     sales_rows = [
-        dict(name=fact("Автомобиль", src(page, "Автомобиль")),
+        dict(name=cell("Автомобиль", "Автомобиль", page, sales, "1", "Имущество"),
              sale_method=fact("Торги", src(page, "Торги")), sale_result=fact("Реализовано", src(page, "Реализовано")),
              contract_price=cell("273113.00", "273 113,00", page, sales, "1", "Стоимость имущества по договору"),
              paid_amount=cell("270000.00", "270 000,00", page, sales, "1", "Оплачено"),
@@ -130,6 +145,17 @@ def pdf_bytes(page_modes):
             page = doc.new_page(width=220, height=300)
             if mode == "native":
                 page.insert_text((20, 30), f"NATIVE PAGE {number}")
+                text = (REPORT_HEADER + " ИНН должника 012345678901" if number == 1 else "Продаж не было")
+                amounts = (INVENTORY_AMOUNTS + "\n" + REGISTER_AMOUNTS + "\n" if number == 1 else "") + OTHER_AMOUNTS
+                page.insert_text((10, 168), amounts, fontname="china-s", fontsize=6)
+                page.insert_textbox(pymupdf.Rect(10, 45, 210, 290), text, fontsize=8, fontname="china-s")
+            elif mode == "numbered_scan":
+                with pymupdf.open() as image_doc:
+                    table = image_doc.new_page(width=220, height=35)
+                    table.insert_text((8, 15), "SCANNED PAGE 2")
+                    table.insert_text((8, 30), "273113,00     270000,00")
+                    page.insert_image(pymupdf.Rect(0, 0, 220, 35), pixmap=table.get_pixmap())
+                page.insert_text((100, 292), str(number))
             elif mode != "blank":
                 with pymupdf.open() as image_doc:
                     src_page = image_doc.new_page(width=220, height=300)
@@ -173,6 +199,7 @@ def local_api(monkeypatch, tmp_path):
     pytest.param("upload", ["native", "native"], "РИ", [], id="native-ri"),
     pytest.param("ingest", ["scan", "scan"], "РД", [1, 2], id="scans-rd"),
     pytest.param("upload", ["native", "mixed_layer"], "РИ", [2], id="mixed-ri"),
+    pytest.param("upload", ["native", "numbered_scan"], "РИ", [2], id="numbered-scan"),
 ])
 def test_report_pdf_through_api_worker_and_webhook(local_api, monkeypatch, kind, modes, procedure, scanned):
     client, worker, broker, webhook = local_api
@@ -183,13 +210,25 @@ def test_report_pdf_through_api_worker_and_webhook(local_api, monkeypatch, kind,
         assert kwargs["models"] == [MODEL] and kwargs["provider"] == "router_ai"
         assert kwargs["response_schema"] == {"type": "json_object"}
         assert "JSON Schema ответа:" in kwargs["system_prompt"]
-        assert all(part["image_url"]["url"].startswith("data:image/jpeg;base64,") for part in kwargs["image_parts"])
+        images = kwargs["image_parts"] or []
+        assert all(part["image_url"]["url"].startswith("data:image/jpeg;base64,") for part in images)
+        transcription = [
+            {"page": number, "status": "readable", "text": f"SCANNED PAGE {number}\n" + (
+                REPORT_TEXT.replace("Реализация имущества", "Реструктуризация долгов") if number == 1 else OTHER_AMOUNTS)}
+            for number in scanned
+        ]
         if kwargs["task_name"].endswith("_transcription"):
-            assert len(kwargs["image_parts"]) == len(scanned)
-            return SimpleNamespace(parsed={"pages": [
-                {"page": number, "status": "readable", "text": f"SCANNED PAGE {number}"} for number in scanned
-            ]})
-        assert len(kwargs["image_parts"]) == len(modes)
+            assert scanned == [2] and len(images) == 1
+            assert kwargs["user_content"].endswith(": 2.")
+            return SimpleNamespace(parsed={"pages": transcription})
+        if len(scanned) == len(modes):
+            assert len(images) == 2
+            assert {"pages", "property_inventory"} <= requested_fields(kwargs)
+            return SimpleNamespace(parsed={**model_report(procedure=procedure), "pages": transcription})
+        assert not images
+        text = kwargs["user_content"]
+        second = "SCANNED PAGE 2" if scanned else "NATIVE PAGE 2"
+        assert text.index("[Страница 1]\nNATIVE PAGE 1") < text.index("[Страница 2]\n" + second)
         return SimpleNamespace(parsed=model_report(procedure=procedure))
 
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
@@ -215,7 +254,10 @@ def test_report_pdf_through_api_worker_and_webhook(local_api, monkeypatch, kind,
     for n in (1, 2):
         assert f"[Страница {n}]\n{'SCANNED' if n in scanned else 'NATIVE'} PAGE {n}" in result["raw_text"]
     assert result["raw_text"].index("[Страница 1]") < result["raw_text"].index("[Страница 2]")
-    assert len(calls) == 1 + bool(scanned)
+    tasks = ["financial_manager_report_fields"]
+    if scanned == [2]:
+        tasks.insert(0, "financial_manager_report_transcription")
+    assert [call["task_name"] for call in calls] == tasks
     fields = result["fields"]
     assert fields["case_number"]["evidence"]["page"] == 1
     assert fields["debtor_full_name"]["value"] == "Тестов Тест Тестович"
@@ -256,7 +298,7 @@ def test_report_pdf_through_api_worker_and_webhook(local_api, monkeypatch, kind,
 @pytest.mark.parametrize("content_type", ["docx", "doc", "text", "image"])
 def test_report_accepts_supported_formats_through_api_worker_and_webhook(local_api, monkeypatch, kind, content_type):
     client, worker, broker, webhook = local_api
-    text = "Отчёт финансового управляющего. Дело А01-42/2026"
+    text = "Отчёт финансового управляющего. " + REPORT_TEXT.replace("\n", " ")
     if content_type == "docx":
         title = text
         text = title + "\nПогашено\tОстаток\n25 100,00\t7 608,38"
@@ -286,12 +328,11 @@ def test_report_accepts_supported_formats_through_api_worker_and_webhook(local_a
         filename, content = "report.txt", text.encode()
 
     def gateway(**kwargs):
-        if kwargs["task_name"] == "financial_manager_report_transcription":
-            assert content_type == "image"
-            return SimpleNamespace(parsed={"pages": [{"page": 1, "status": "readable", "text": text}]})
         assert kwargs["task_name"] == "financial_manager_report_fields"
         if content_type == "image":
             assert len(kwargs["image_parts"]) == 1
+            return SimpleNamespace(parsed={**model_report(page=1),
+                                           "pages": [{"page": 1, "text": text, "status": "readable"}]})
         else:
             assert kwargs["image_parts"] is None and text in kwargs["user_content"]
         return SimpleNamespace(parsed=model_report(page=1))
@@ -318,7 +359,7 @@ def test_report_accepts_supported_formats_through_api_worker_and_webhook(local_a
     assert result["fields"]["report_text_complete"]["value"] is True
     assert result["fields"] == webhook.await_args.args[1]["fields"]
     assert result["raw_text"] == ("[Страница 1]\n" + text if content_type == "image" else text)
-    assert llm.call_count == (2 if content_type == "image" else 1)
+    assert llm.call_count == 1
     if content_type == "doc":
         assert [call.args[0] for call in reader.call_args_list] == [content, content]
 
@@ -392,9 +433,9 @@ def test_uncertain_money_is_recovered_through_api_without_replacing_other_cells(
         if len(calls) == 1:
             return SimpleNamespace(parsed=document)
         assert kwargs["task_name"] == "financial_manager_report_money_retry"
-        location, targets_json = kwargs["user_content"].split("\n", 1)
-        assert location.endswith(": 2.")
-        assert len(kwargs["image_parts"]) == 1
+        _, targets_json, text = kwargs["user_content"].split("\n", 2)
+        assert "[Страница 2]" in text and "NATIVE PAGE 1" not in text
+        assert kwargs["image_parts"] is None
         targets = json.loads(targets_json)
         assert {(target["section"], target["field"]) for target in targets} == {
             ("current_payments", "paid_amount"), ("current_payments", "unpaid_balance"),
@@ -439,7 +480,7 @@ def test_money_retry_keeps_original_reasons_when_still_unconfirmed(tmp_path, mon
     def gateway(**kwargs):
         if kwargs["task_name"].endswith("_fields"):
             return SimpleNamespace(parsed=document)
-        targets = json.loads(kwargs["user_content"].split("\n", 1)[1])
+        targets = json.loads(kwargs["user_content"].splitlines()[1])
         target_ids = {target["field"]: target["target_id"] for target in targets}
         first = {"target_id": target_ids["paid_amount"], "fact": wrong}
         second = {"target_id": target_ids["unpaid_balance"], "fact": wrong}
@@ -491,9 +532,10 @@ def test_money_retry_uses_context_from_the_same_row_in_all_report_sections(tmp_p
     def gateway(**kwargs):
         if kwargs["task_name"].endswith("_fields"):
             return SimpleNamespace(parsed=document)
-        targets = json.loads(kwargs["user_content"].split("\n", 1)[1])
+        targets = json.loads(kwargs["user_content"].splitlines()[1])
         assert {(target["section"], target["field"]) for target in targets} == set(expected)
-        assert len(kwargs["image_parts"]) == 2
+        assert kwargs["image_parts"] is None
+        assert "NATIVE PAGE 1" in kwargs["user_content"] and "NATIVE PAGE 2" in kwargs["user_content"]
         answers = []
         for target in targets:
             result = expected[target["section"], target["field"]]
@@ -540,7 +582,7 @@ def test_transcription_failure_does_not_drop_text_page_or_structured_data(tmp_pa
         if kwargs["task_name"].endswith("_fields"):
             return SimpleNamespace(parsed=model_report())
         if calls.count("financial_manager_report_transcription") == 1:
-            return SimpleNamespace(parsed={"pages": [{"page": 2, "text": "a", "status": "readable"}]})
+            return SimpleNamespace(parsed={"pages": [{"page": 2, "text": "PART", "status": "partial"}]})
         return SimpleNamespace(parsed={"pages": [
             {"page": 3, "text": None, "status": "unreadable"}, {"page": 2, "text": "PART", "status": "partial"},
         ]})
@@ -566,8 +608,10 @@ def test_gateway_failure_leaves_fields_unknown_but_returns_native_text(tmp_path,
     assert fields["case_number"]["value"] is None and fields["creditor_register"]["value"] is None
     assert fields["report_text_complete"]["value"] is True and "NATIVE PAGE 1" in fields["_raw_text"]
     assert service.field_issues(fields, profile)
-    assert gateway.call_count == 2
-    assert {call.kwargs["task_name"] for call in gateway.call_args_list} == {"financial_manager_report_fields"}
+    assert gateway.call_count == 3
+    assert [call.kwargs["task_name"] for call in gateway.call_args_list] == [
+        "financial_manager_report_fields", "financial_manager_report_required_retry", "financial_manager_report_required_retry",
+    ]
 
 
 @pytest.mark.parametrize("initial", ["no_response", "empty_object", "non_object"])
@@ -580,7 +624,10 @@ def test_gateway_recovers_required_fields_after_empty_response(tmp_path, monkeyp
     profile = load_profile(service.PROFILE_ID)
     fields = asyncio.run(service.extract_fields(str(path), profile))
     assert gateway.call_count == 2
-    assert [call.kwargs["task_name"] for call in gateway.call_args_list] == ["financial_manager_report_fields"] * 2
+    assert [call.kwargs["task_name"] for call in gateway.call_args_list] == [
+        "financial_manager_report_fields", "financial_manager_report_required_retry",
+    ]
+    assert requested_fields(gateway.call_args.kwargs) == mandatory_fields(profile)
     assert all(call.kwargs["models"] == [MODEL] for call in gateway.call_args_list)
     assert fields["case_number"]["value"] == "А01-42/2026"
     assert fields["current_payments"]["value"]["status"] == "listed"
@@ -610,7 +657,7 @@ def test_missing_required_values_recovered_selectively_through_api(local_api, mo
         schema = json.loads(kwargs["system_prompt"].rsplit("\nJSON Schema ответа:\n", 1)[1])
         assert set(schema["properties"]) == missing
         assert kwargs["models"] == [MODEL] and kwargs["provider"] == "router_ai"
-        assert len(kwargs["image_parts"]) == 2
+        assert not kwargs["image_parts"] and "NATIVE PAGE 2" in kwargs["user_content"]
         return SimpleNamespace(parsed={
             **{key: full[key] for key in missing},
             "debtor_full_name": fact("Другое имя", src(1, "Другое имя")),
@@ -657,13 +704,12 @@ def test_selective_required_retry_reports_remaining_gaps(tmp_path, monkeypatch, 
         reply = SimpleNamespace(parsed={"debtor_full_name": fact("Тестов", src(3, "Тестов"))})
     else:
         reply = None
-    gateway = Mock(side_effect=[SimpleNamespace(parsed=original), reply])
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=original), reply, None])
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     profile = load_profile(service.PROFILE_ID)
     fields = asyncio.run(service.extract_fields(str(path), profile))
-    assert gateway.call_count == 2
-    schema = json.loads(gateway.call_args.kwargs["system_prompt"].rsplit("\nJSON Schema ответа:\n", 1)[1])
-    assert set(schema["properties"]) == {"debtor_full_name", "property_sales", "current_payments"}
+    assert gateway.call_count == (2 if returned == "complete" else 3)
+    assert requested_fields(gateway.call_args_list[1].kwargs) == {"debtor_full_name", "property_sales", "current_payments"}
     assert fields["case_number"]["value"] == "А01-42/2026"
     if returned == "complete":
         assert fields["debtor_full_name"]["value"] == "Тестов Тест Тестович"
@@ -676,6 +722,7 @@ def test_selective_required_retry_reports_remaining_gaps(tmp_path, monkeypatch, 
     expected = {"debtor_full_name", "current_payments"}
     if returned != "partial":
         expected.add("property_sales")
+    assert requested_fields(gateway.call_args.kwargs) == expected
     assert {issue.field_name for issue in service.field_issues(fields, profile)} == expected
     assert "NATIVE PAGE 1" in fields["_raw_text"]
 
@@ -685,9 +732,9 @@ def test_blank_page_and_printed_inn_are_preserved(tmp_path, monkeypatch):
     path.write_bytes(pdf_bytes(["native", "blank"]))
     document = model_report()
     document["debtor_inn"] = fact("012345678901", src(1, "ИНН должника 012345678901"))
-    gateway = Mock(side_effect=[SimpleNamespace(parsed=document), SimpleNamespace(parsed={
+    gateway = Mock(side_effect=[SimpleNamespace(parsed={
         "pages": [{"page": 2, "text": "", "status": "blank"}],
-    })])
+    }), SimpleNamespace(parsed=document)])
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
     assert fields["report_text_complete"]["value"] is True
@@ -708,13 +755,13 @@ def test_pdf_with_no_readable_pages_is_rejected_before_the_model(tmp_path, monke
     gateway.assert_not_called()
 
 
-def test_malformed_extraction_response_is_retried_once_with_argon(tmp_path, monkeypatch):
+def test_malformed_extraction_response_exhausts_targeted_retries(tmp_path, monkeypatch):
     path = tmp_path / "report.pdf"
     path.write_bytes(pdf_bytes(["native"]))
     gateway = Mock(return_value=SimpleNamespace(parsed={"report_date": "19.11.2026"}))
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
-    assert gateway.call_count == 2
+    assert gateway.call_count == 3
     assert all(call.kwargs["models"] == [MODEL] for call in gateway.call_args_list)
     assert fields["case_number"]["value"] is None and fields["case_number"]["validation_issue"]
     assert fields["report_text_complete"]["value"] is True
@@ -739,8 +786,8 @@ def test_report_uses_configured_model_for_extraction_and_transcription(tmp_path,
         "provider": "router_ai", "model": model,
     }})
     gateway = Mock(side_effect=[
+        SimpleNamespace(parsed={"pages": [{"page": 2, "text": "SCANNED PAGE 2\n" + OTHER_AMOUNTS, "status": "readable"}]}),
         SimpleNamespace(parsed=model_report()),
-        SimpleNamespace(parsed={"pages": [{"page": 2, "text": "SCANNED PAGE 2", "status": "readable"}]}),
     ])
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     fields = asyncio.run(service.extract_fields(str(path), profile))
@@ -772,7 +819,7 @@ def test_missing_required_value_and_table_source_remain_visible_to_review():
 def test_transcription_gateway_failure_keeps_failed_page_marker(tmp_path, monkeypatch):
     path = tmp_path / "report.pdf"
     path.write_bytes(pdf_bytes(["native", "scan"]))
-    gateway = Mock(side_effect=[SimpleNamespace(parsed=model_report()), None, None])
+    gateway = Mock(side_effect=[None, None, SimpleNamespace(parsed=model_report())])
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
     assert gateway.call_count == 3
@@ -785,17 +832,821 @@ def test_transcription_recovers_page_after_empty_response(tmp_path, monkeypatch)
     path = tmp_path / "report.pdf"
     path.write_bytes(pdf_bytes(["native", "scan"]))
     gateway = Mock(side_effect=[
-        SimpleNamespace(parsed=model_report()), None,
-        SimpleNamespace(parsed={"pages": [{"page": 2, "text": "SCANNED PAGE 2", "status": "readable"}]}),
+        None,
+        SimpleNamespace(parsed={"pages": [{"page": 2, "text": "SCANNED PAGE 2\n" + OTHER_AMOUNTS, "status": "readable"}]}),
+        SimpleNamespace(parsed=model_report()),
     ])
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     profile = load_profile(service.PROFILE_ID)
     fields = asyncio.run(service.extract_fields(str(path), profile))
     assert [call.kwargs["task_name"] for call in gateway.call_args_list] == [
-        "financial_manager_report_fields", "financial_manager_report_transcription",
-        "financial_manager_report_transcription",
+        "financial_manager_report_transcription", "financial_manager_report_transcription",
+        "financial_manager_report_fields",
     ]
-    assert len(gateway.call_args.kwargs["image_parts"]) == 1
+    assert len(gateway.call_args_list[1].kwargs["image_parts"]) == 1
+    assert gateway.call_args.kwargs["image_parts"] is None
     assert "[Страница 2]\nSCANNED PAGE 2" in fields["_raw_text"]
     assert fields["report_text_complete"]["value"] is True
     assert not service.field_issues(fields, profile)
+
+
+@pytest.mark.parametrize("bad_source", ["contradiction", "fabricated", "partial_number", "wrong_page", "no_quote", "malformed"])
+def test_case_number_requires_value_quote_and_matching_page(local_api, monkeypatch, bad_source):
+    client, worker, _, webhook = local_api
+    document = model_report()
+    number = document["case_number"]
+    number["value"] = "А02-99/2025"
+    if bad_source == "fabricated":
+        number["source"]["quote"] = "Дело А02-99/2025"
+    elif bad_source == "partial_number":
+        number["value"] = "А01-42/20"
+    elif bad_source == "malformed":
+        number.update(value="42", source=src(1, "Дело А01-42/2026"))
+    elif bad_source == "wrong_page":
+        number.update(value="А01-42/2026", source=src(2, "Дело А01-42/2026"))
+    elif bad_source == "no_quote":
+        number["source"] = src(1, None, table="Дела", row="1")
+    gateway = Mock(return_value=SimpleNamespace(parsed=document))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    response = client.post("/documents/upload", data={
+        "source_type": "external", "document_type": service.PROFILE_ID, "idempotency_key": "source",
+        "webhook_url": "https://example.invalid/hook",
+    }, files={"file": ("report.pdf", pdf_bytes(["native", "native"]), "application/pdf")})
+    assert response.status_code == 202
+    asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
+    result = client.get(f"/documents/{response.json()['document_id']}/result").json()
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{"case_number"}] * 2
+    for payload in (result, webhook.await_args.args[1]):
+        assert payload["validation_status"] == "errors" and payload["human_review_required"]
+        assert payload["human_review_reason"] == service.REVIEW_CODE
+        assert payload["fields"]["case_number"]["value"] is None
+        assert payload["fields"]["report_date"]["value"] == "2026-11-19"
+        assert [issue["field_name"] for issue in payload["validation_issues"]] == ["case_number"]
+    assert result["validation_issues"] == webhook.await_args.args[1]["validation_issues"]
+
+
+@pytest.mark.parametrize("field", sorted(mandatory_fields(load_profile(service.PROFILE_ID))))
+@pytest.mark.parametrize("recovered_at", [1, 2, None])
+def test_retry_budget_and_selective_recovery(monkeypatch, field, recovered_at):
+    complete = model_report(page=1)
+    original = {key: value for key, value in complete.items() if key != field}
+    calls = []
+
+    def gateway(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return SimpleNamespace(parsed=original)
+        assert requested_fields(kwargs) == {field}
+        assert REPORT_HEADER in kwargs["user_content"] and not kwargs["image_parts"]
+        if len(calls) - 1 == recovered_at:
+            return SimpleNamespace(parsed={**dict.fromkeys(original), field: complete[field]})
+        return None
+
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    result = asyncio.run(service.extract_fields("report.txt", profile, source_text=REPORT_TEXT))
+    assert len(calls) == 1 + (recovered_at or 2)
+    assert [i.field_name for i in service.field_issues(result, profile)] == ([] if recovered_at else [field])
+    expected = service.build_fields(FinancialManagerReport.model_validate(complete), 1, profile)
+    for name in mandatory_fields(profile):
+        if name == field and not recovered_at:
+            assert result[name]["value"] is None
+        else:
+            assert result[name] == expected[name]
+
+
+def test_retry_narrows_and_keeps_recovered_sources(monkeypatch):
+    complete = model_report(page=1)
+    original = dict(complete, case_number=fact("А99-1/2025", src(1, "Дело А01-42/2026")), report_date=fact())
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed=original),
+        SimpleNamespace(parsed={"report_date": complete["report_date"]}),
+        SimpleNamespace(parsed={"case_number": fact("A01-42/2026", src(1, "Дело А01-42/2026")),
+                                "report_date": fact()}),
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=REPORT_TEXT))
+    assert [requested_fields(c.kwargs) for c in gateway.call_args_list[1:]] == [
+        {"case_number", "report_date"}, {"case_number"},
+    ]
+    assert fields["case_number"]["value"] == "A01-42/2026"
+    assert fields["report_date"]["evidence"]["quote"] == "Дата отчёта 19.11.2026"
+    assert not service.field_issues(fields, profile)
+
+
+@pytest.mark.parametrize("name,wrong", [
+    ("report_date", "2025-11-19"), ("debtor_full_name", "Другой Должник"), ("procedure_type", "РД"),
+    ("report_date", "invented_quote"),
+])
+def test_header_value_must_match_its_quote(monkeypatch, name, wrong):
+    original = model_report(page=1)
+    if wrong == "invented_quote":
+        original[name]["source"]["quote"] = "Документ выдан 19.11.2026"
+    else:
+        original[name]["value"] = wrong
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=original), SimpleNamespace(parsed=model_report(page=1))])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_HEADER))
+    assert gateway.call_count == 2 and requested_fields(gateway.call_args.kwargs) == {name}
+    assert fields[name]["value"] == model_report()[name]["value"]
+
+
+@pytest.mark.parametrize("bad", ["wrong_column", "wrong_row", "conflict", "no_anchor", "unknown_column"])
+def test_retry_never_moves_money_to_another_object_or_column(monkeypatch, bad):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    answer = car["manager_valuation"]
+    if bad == "wrong_column":
+        answer = car["appraiser_valuation"]
+    elif bad == "wrong_row":
+        answer["source"]["row"] = "1"
+    elif bad == "unknown_column":
+        answer["source"]["column"] = "Столбец 9"
+    elif bad == "no_anchor":
+        car["name"] = fact()
+        car["appraiser_valuation"] = fact()
+    car["manager_valuation"] = fact(reason="ambiguous")
+    if bad == "conflict":
+        answer["source"]["row"] = "1"
+        car["manager_valuation"]["source"] = dict(answer["source"])
+    replies = []
+    def gateway(**request):
+        replies.append(request)
+        if request["task_name"].endswith("_fields"):
+            return SimpleNamespace(parsed=report)
+        return SimpleNamespace(parsed={"cells": [{"target_id": 1, "fact": answer}]})
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(
+        "report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_HEADER + "\n300 000,00\t290 000,00"))
+    table = fields["property_inventory"]
+    assert table["value"]["rows"][1]["manager_valuation"] is None
+    assert table["value"]["status"] == "partial" and table["validation_issue"]
+    if bad == "no_anchor":
+        assert len(replies) == 1
+
+
+@pytest.mark.parametrize("kind", ["missing", "malformed", "duplicate", "foreign", "failed", "partial"])
+def test_transcription_retries_only_unread_pages_and_keeps_good_ones(tmp_path, monkeypatch, kind):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(pdf_bytes(["native", "scan", "scan"]))
+    good = {"page": 2, "status": "readable", "text": "READ PAGE 2"}
+    third = {"page": 3, "status": "readable", "text": "READ PAGE 3"}
+    extra = {
+        "missing": [], "malformed": [dict(third, status="invalid")], "duplicate": [third, third],
+        "foreign": [dict(third, page=1)], "failed": [], "partial": [dict(third, status="partial")],
+    }
+    complete = kind not in {"failed", "partial"}
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed={"pages": [good, *extra[kind]]}),
+        SimpleNamespace(parsed={"pages": [third]}) if complete else None,
+        SimpleNamespace(parsed=model_report()),
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
+    first, retry, extract = [c.kwargs for c in gateway.call_args_list]
+    assert len(first["image_parts"]) == 2 and retry["image_parts"] == [first["image_parts"][1]]
+    assert retry["user_content"].endswith(": 3.") and extract["image_parts"] is None
+    assert "READ PAGE 2" in extract["user_content"] and "READ PAGE 2" in fields["_raw_text"]
+    assert fields["report_text_complete"]["value"] is complete
+    if not complete:
+        assert fields["report_text_complete"]["validation_issue"].endswith(": 3.")
+    if kind == "partial" or complete:
+        assert "READ PAGE 3" in fields["_raw_text"]
+
+
+def test_scan_retains_fields_when_page_reply_is_incomplete(tmp_path, monkeypatch):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(pdf_bytes(["scan", "scan"]))
+    first = {"page": 1, "status": "readable", "text": REPORT_TEXT}
+    gateway = Mock(side_effect=[SimpleNamespace(parsed={**model_report(), "pages": [first]}), None])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
+    primary, retry = [c.kwargs for c in gateway.call_args_list]
+    assert {"case_number", "pages"} <= requested_fields(primary)
+    assert requested_fields(retry) == {"pages"} and retry["user_content"].endswith(": 2.")
+    assert fields["case_number"]["value"] == "А01-42/2026"
+    assert REPORT_HEADER in fields["_raw_text"] and fields["report_text_complete"]["value"] is False
+    assert fields["report_text_complete"]["validation_issue"].endswith(": 2.")
+
+
+@pytest.mark.parametrize("recovery", ["first", "second", "exhausted"])
+def test_empty_scan_shares_two_retries_for_text_and_required_fields(tmp_path, monkeypatch, recovery):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(pdf_bytes(["scan"]))
+    profile = load_profile(service.PROFILE_ID)
+    good = SimpleNamespace(parsed={**model_report(page=1), "pages": [
+        {"page": 1, "status": "readable", "text": REPORT_TEXT},
+    ]})
+    gateway = Mock(side_effect=[None, good if recovery == "first" else None, good if recovery == "second" else None])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(str(path), profile))
+    assert gateway.call_count == (2 if recovery == "first" else 3)
+    for call in gateway.call_args_list[1:]:
+        assert requested_fields(call.kwargs) == mandatory_fields(profile) | {"pages"}
+        assert len(call.kwargs["image_parts"]) == 1
+    assert fields["report_text_complete"]["value"] is (recovery != "exhausted")
+    assert fields["case_number"]["value"] == (None if recovery == "exhausted" else "А01-42/2026")
+    assert bool(service.field_issues(fields, profile)) is (recovery == "exhausted")
+
+
+def test_partially_searchable_page_survives_failed_transcription(tmp_path, monkeypatch):
+    path = tmp_path / "mixed.pdf"
+    path.write_bytes(pdf_bytes(["native", "mixed_layer"]))
+    gateway = Mock(side_effect=[None, None, SimpleNamespace(parsed=model_report())])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
+    assert "Searchable caption" in fields["_raw_text"] and "Searchable caption" in gateway.call_args.kwargs["user_content"]
+    assert fields["report_text_complete"]["validation_issue"].endswith(": 2.")
+
+
+@pytest.mark.parametrize("bad", ["primary_column", "unprinted_amount", "number_fragment"])
+def test_contradictory_column_or_invented_retry_quote_is_unconfirmed(monkeypatch, bad):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    answer = car["manager_valuation"]
+    car["manager_valuation"] = car["appraiser_valuation"] if bad == "primary_column" else fact(reason="ambiguous")
+    text = REPORT_HEADER + "\n290 000,00" + ("\n1300 000,00" if bad == "number_fragment" else "")
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=report), SimpleNamespace(parsed={
+        "cells": [{"target_id": 1, "fact": answer}],
+    })])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=text))
+    table = fields["property_inventory"]
+    assert table["value"]["rows"][1]["manager_valuation"] is None
+    assert table["value"]["rows"][1]["appraiser_valuation"] == "290000.00"
+    assert table["value"]["status"] == "partial" and table["validation_issue"]
+
+
+def test_case_number_is_checked_at_the_exact_quote(monkeypatch):
+    report = model_report(page=1)
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    text = REPORT_HEADER.replace("42/2026", "42/2026-1") + "\nСсылка на А01-42/2026"
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=text))
+    assert fields["case_number"]["value"] is None and fields["case_number"]["validation_issue"]
+    assert gateway.call_count == 3
+
+
+@pytest.mark.parametrize("reason", ["ambiguous_row", "invalid_page"])
+def test_money_target_requires_consistent_row_and_page(monkeypatch, reason):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    if reason == "ambiguous_row":
+        car["appraiser_valuation"]["source"]["row"] = "1"
+        car["manager_valuation"] = fact(reason="ambiguous")
+        path, options = "report.txt", {"source_text": REPORT_HEADER}
+    else:
+        car["manager_valuation"].update(value=None, reason="ambiguous")
+        car["manager_valuation"]["source"]["page"] = 2
+        path, options = "report.pdf", {}
+        monkeypatch.setattr(service, "read_pdf", lambda _: [
+            service.ReportPage(1, REPORT_HEADER, None), service.ReportPage(2, "300 000,00", None)])
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(path, load_profile(service.PROFILE_ID), **options))
+    assert gateway.call_count == 1
+    assert fields["property_inventory"]["value"]["rows"][1]["manager_valuation"] is None
+    assert fields["property_inventory"]["value"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("mode", ["partial", "recovered"])
+def test_mixed_layer_preserves_partial_text_and_recovers_if_possible(tmp_path, monkeypatch, mode):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(pdf_bytes(["native", "mixed_layer"]))
+    part = {"page": 2, "text": "CHUNK", "status": "partial"}
+    retry = dict(part, text="CHUNK complete", status="readable") if mode == "recovered" else dict(part, text="", status="blank")
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed={"pages": [part]}), SimpleNamespace(parsed={"pages": [retry]}),
+        SimpleNamespace(parsed=model_report()),
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(str(path), load_profile(service.PROFILE_ID)))
+    assert fields["report_text_complete"]["value"] is (mode == "recovered")
+    assert fields["_raw_text"].count("CHUNK") == 1
+    assert ("CHUNK complete" if mode == "recovered" else "Searchable caption") in fields["_raw_text"]
+
+
+def test_empty_input_and_absent_historical_report(monkeypatch):
+    gateway = Mock()
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    with pytest.raises(ValueError, match="читаемого текста"):
+        asyncio.run(service.extract_fields("file.txt", profile, source_text="  "))
+    gateway.assert_not_called()
+    fields = service.build_fields(None, 1, profile)
+    for name in mandatory_fields(profile):
+        assert fields[name]["value"] is None and fields[name]["validation_issue"]
+
+
+@pytest.mark.parametrize("printed", [
+    "1 300 000,00", "1\u00a0300 000,00", "1\u202f300 000,00", "-300 000,00", "− 300 000,00", "300 000,001",
+], ids=["grouped", "nbsp", "narrow", "negative", "minus", "more_digits"])
+def test_money_retry_requires_an_entire_signed_token(monkeypatch, printed):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    answer = car["manager_valuation"]
+    car["manager_valuation"] = fact(reason="unreadable")
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=report), SimpleNamespace(parsed={
+        "cells": [{"target_id": 1, "fact": answer}],
+    })])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    text = "\n".join((REPORT_HEADER, REGISTER_AMOUNTS, OTHER_AMOUNTS, "290 000,00", printed))
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    assert gateway.call_count == 2
+    table = fields["property_inventory"]["value"]
+    assert table["rows"][1]["manager_valuation"] is None
+    assert table["status"] == "partial"
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == ["property_inventory"]
+
+
+@pytest.mark.parametrize("axis", ["table", "row"])
+def test_primary_money_cannot_conflict_with_its_object(monkeypatch, axis):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    car["manager_valuation"]["source"][axis] = "1" if axis == "row" else "Продажи"
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(
+        "report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_HEADER + "\n1\t300 000,00\t290 000,00"))
+    table = fields["property_inventory"]["value"]
+    assert table["rows"][1]["manager_valuation"] is None
+    assert table["rows"][1]["appraiser_valuation"] == "290000.00"
+    assert table["status"] == "partial" and fields["property_inventory"]["validation_issue"]
+
+
+@pytest.mark.parametrize("printed", ["1\t300 000,00", "1\n300 000,00", "2\t−300 000,00"])
+def test_retry_preserves_cell_boundaries_and_sign(monkeypatch, printed):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    answer = car["manager_valuation"]
+    if "−" in printed:
+        answer["value"] = "-300000.00"
+        answer["source"]["quote"] = "−300 000,00"
+    car["manager_valuation"] = fact(reason="ambiguous")
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=report), SimpleNamespace(parsed={
+        "cells": [{"target_id": 1, "fact": answer}],
+    })])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields(
+        "report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_HEADER + "\n290 000,00\n" + printed))
+    assert gateway.call_count == 2
+    table = fields["property_inventory"]["value"]
+    assert table["status"] == "listed" and table["rows"][1]["manager_valuation"] == answer["value"]
+
+
+@pytest.mark.parametrize("reply", ["OTHER FRAGMENT", "RECOVERED " + REPORT_TEXT, "OTHER [неразборчиво]"],
+                         ids=["conflict", "recovered", "partial"])
+def test_scan_does_not_overwrite_partial_evidence(tmp_path, monkeypatch, reply):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(pdf_bytes(["scan"]))
+    header = {"page": 1, "status": "partial", "text": REPORT_HEADER + " [неразборчиво]"}
+    recovered = REPORT_HEADER in reply
+    retry = dict(header, status="partial" if "неразборчиво" in reply else "readable", text=reply)
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed={**model_report(page=1), "pages": [header]}),
+        SimpleNamespace(parsed={"pages": [retry]}),
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields(str(path), profile))
+    assert gateway.call_count == 2 and requested_fields(gateway.call_args.kwargs) == {"pages"}
+    assert fields["_raw_text"].count(REPORT_HEADER) == 1
+    assert "OTHER" not in fields["_raw_text"]
+    assert fields["case_number"]["value"] == "А01-42/2026"
+    assert fields["case_number"]["evidence"]["quote"] == "Дело А01-42/2026"
+    assert fields["report_text_complete"]["value"] is recovered
+    expected = [] if recovered else ["report_text_complete"]
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == expected
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_report_date_cannot_begin_inside_another_day(monkeypatch, recovered):
+    document = model_report(page=1)
+    document["report_date"] = fact("2026-11-09", src(1, "9.11.2026"))
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed=document), SimpleNamespace(parsed=model_report(page=1)) if recovered else None, None,
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_HEADER))
+    assert gateway.call_count == (2 if recovered else 3)
+    assert requested_fields(gateway.call_args.kwargs) == {"report_date"}
+    assert fields["report_date"]["value"] == ("2026-11-19" if recovered else None)
+    assert ("validation_issue" in fields["report_date"]) is not recovered
+
+
+@pytest.mark.parametrize("name", ["property_inventory", "property_sales", "creditor_register", "current_payments"])
+def test_a_heading_is_not_evidence_for_no_rows(monkeypatch, name):
+    report = model_report(page=1)
+    source = report[name]["source"]
+    report[name] = dict(status="none_declared", source=source, rows=[])
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    text = REPORT_TEXT + "\n" + source["quote"] + "\nИтого\t75 000,00"
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{name}] * 2
+    assert fields[name]["value"]["status"] == "partial"
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == [name]
+
+
+@pytest.mark.parametrize("stage", ["first", "retry"])
+@pytest.mark.parametrize("problem", [
+    "missing_column", "unknown_column", "adjacent", "absent_column", "empty", "wrong_object",
+    "amounts_only", "amounts_only_valid", "spaces", "pipes", "pledge", "mixed", "gap",
+    "correct", "equal", "reordered",
+])
+def test_valuation_must_come_from_printed_row_and_column(monkeypatch, stage, problem):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    manager = car["manager_valuation"]
+    if problem not in {"correct", "reordered", "amounts_only_valid"}:
+        manager["value"] = "290000.00"
+        manager["source"]["quote"] = "290 000,00"
+    if problem == "missing_column":
+        manager["source"]["column"] = None
+    if problem == "unknown_column":
+        manager["source"]["column"] = "Столбец 9"
+    if stage == "retry":
+        car["manager_valuation"] = fact(reason="ambiguous")
+    header = "№\tИмущество\tОценка управляющего\tОценка оценщика"
+    price = {"empty": "—", "equal": "290 000,00"}.get(problem, "300 000,00")
+    row = f"2\tАвтомобиль\t{price}\t290 000,00"
+    if problem == "gap":
+        header += "\n\n  "
+    if problem in {"spaces", "pipes"}:
+        row = row.replace("300 000,00", "300  000,00")
+        if problem == "pipes":
+            row, header = row.replace("\t", " | "), header.replace("\t", " | ")
+    if problem == "pledge":
+        header += "\tДоговор залога"
+        row += "\t№ 7"
+    if problem == "mixed":
+        header += "\tСумма включённых требований"
+        row += "\t140 000,00"
+    if problem == "wrong_object":
+        row = "1\tКвартира\t290 000,00\t—\n" + row
+    if problem == "adjacent":
+        header = "Имущество\tОценка управляющего\tОценка оценщика"
+        row = row.replace("2\t", "2 ")
+    if problem in {"amounts_only", "amounts_only_valid"}:
+        header = "Оценка управляющего\tОценка оценщика"
+        row = "300 000,00\t290 000,00"
+    if problem == "absent_column":
+        header = "№\tИмущество\tОценка оценщика"
+        row = "2\tАвтомобиль\t290 000,00"
+    if problem == "reordered":
+        header = "Имущество\tОценка оценщика\tОценка управляющего"
+        row = "Автомобиль\t290 000,00\t300 000,00"
+    text = REPORT_HEADER + "\n" + header + "\n" + row
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=report), SimpleNamespace(parsed={
+        "cells": [{"target_id": 1, "fact": manager}],
+    })])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    table = fields["property_inventory"]["value"]
+    result = table["rows"][1]
+    assert result["appraiser_valuation"] == "290000.00"
+    if stage == "retry":
+        assert gateway.call_count == 2
+    if problem in {"correct", "equal", "reordered", "amounts_only_valid"}:
+        assert result["manager_valuation"] == manager["value"]
+        assert table["status"] == "listed" and not fields["property_inventory"].get("validation_issue")
+    else:
+        assert result["manager_valuation"] is None
+        assert result["null_reasons"]["manager_valuation"] in {"unsupported_source", "ambiguous"}
+        assert table["status"] == "partial" and fields["property_inventory"]["validation_issue"]
+
+
+@pytest.mark.parametrize("line", [
+    "1\tКвартира\t300 000,00\t290 000,00",
+    "2\tКвартира\t300 000,00\t290 000,00",
+    "3\tАвтомобиль\t300 000,00\t290 000,00",
+], ids=["unrelated", "name", "number"])
+def test_valuation_rejects_another_object_even_when_prices_are_printed(monkeypatch, line):
+    report = model_report(page=1)
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    text = (REPORT_HEADER + "\nСведения\tОценки\n№\tИмущество\tОценка управляющего\tОценка оценщика\n" + line)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    table = fields["property_inventory"]["value"]
+    assert table["rows"][1]["manager_valuation"] is table["rows"][1]["appraiser_valuation"] is None
+    assert table["status"] == "partial" and fields["property_inventory"]["validation_issue"]
+
+
+@pytest.mark.parametrize("swapped", [True, False])
+def test_printed_sales_row_preserves_the_contract_and_payment_columns(monkeypatch, swapped):
+    report = model_report(page=1)
+    if swapped:
+        sale = report["property_sales"]["rows"][0]
+        sale["contract_price"].update(value="270000.00")
+        sale["contract_price"]["source"]["quote"] = "270 000,00"
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    text = (REPORT_TEXT + "\n№\tИмущество\tСтоимость имущества по договору\tОплачено\n"
+            "1\tАвтомобиль\t273 113,00\t270 000,00")
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    table = fields["property_sales"]["value"]
+    assert table["rows"][0]["contract_price"] == (None if swapped else "273113.00")
+    assert table["rows"][0]["paid_amount"] == "270000.00"
+    assert table["status"] == ("partial" if swapped else "listed")
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == (["property_sales"] if swapped else [])
+
+
+@pytest.mark.parametrize(("name", "quote"), [
+    ("property_inventory", "Имущество не выявлено."),
+    ("property_sales", "Продаж нет."),
+    ("creditor_register", "Требования кредиторов отсутствуют."),
+    ("current_payments", "Текущих платежей нет."),
+], ids=["inventory", "sales", "register", "payments"])
+@pytest.mark.parametrize("matched", [False, True])
+def test_empty_declaration_is_bound_to_the_right_section(monkeypatch, name, quote, matched):
+    report = model_report(page=1)
+    if not matched:
+        quote = "Имущество не выявлено." if name == "property_sales" else "Продаж нет."
+    report[name] = dict(status="none_declared", source=src(1, quote), rows=[])
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=REPORT_TEXT + "\n" + quote))
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == ([] if matched else [{name}] * 2)
+    assert fields[name]["value"]["status"] == ("none_declared" if matched else "partial")
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == ([] if matched else [name])
+
+
+def test_register_preserves_distinct_claims_of_the_same_creditor(monkeypatch):
+    report = model_report(page=1)
+    register = report["creditor_register"]
+    register["rows"] = register["rows"][1:3]
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    text = (REPORT_TEXT + "\nКредитор\tВид требования\tСумма включённых требований\tСумма погашённых требований\n"
+            "Тарасенко\tОсновной долг\t1977,00\t0,00\nТарасенко\tЗа реестром\t11905,45\t0,00")
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    table = fields["creditor_register"]["value"]
+    assert table["status"] == "listed" and not service.field_issues(fields, profile)
+    assert [(r["included_amount"], r["paid_amount"], r["outside_register"]) for r in table["rows"]] == [
+        ("1977.00", "0.00", False), ("11905.45", "0.00", True),
+    ]
+
+
+def test_sales_with_identical_names_are_separated_by_row_number(monkeypatch):
+    report = model_report(page=1)
+    sales = report["property_sales"]
+    table = sales["source"]["table"]
+    sales["rows"][1].update(
+        name=cell("Автомобиль", "Автомобиль", 1, table, "2", "Имущество"),
+        contract_price=cell("500000.00", "500 000,00", 1, table, "2", "Стоимость имущества по договору"),
+        paid_amount=cell("400000.00", "400 000,00", 1, table, "2", "Оплачено"),
+    )
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    text = (REPORT_TEXT + "\n№\tИмущество\tСтоимость имущества по договору\tОплачено\n"
+            "1\tАвтомобиль\t273 113,00\t270 000,00\n2\tАвтомобиль\t500 000,00\t400 000,00")
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    result = fields["property_sales"]["value"]
+    assert result["status"] == "listed" and not service.field_issues(fields, profile)
+    assert [(r["contract_price"], r["paid_amount"]) for r in result["rows"]] == [
+        ("273113.00", "270000.00"), ("500000.00", "400000.00"),
+    ]
+
+
+@pytest.mark.parametrize("wrong", ["adjacent", "unknown"])
+def test_correct_retry_can_replace_a_rejected_column(monkeypatch, wrong):
+    report = model_report(page=1)
+    car = report["property_inventory"]["rows"][1]
+    answer = car["manager_valuation"]
+    car["manager_valuation"] = dict(car["appraiser_valuation"])
+    if wrong == "unknown":
+        car["manager_valuation"]["source"] = dict(answer["source"], column="Колонка 5")
+    text = REPORT_TEXT.replace(INVENTORY_AMOUNTS, (
+        "№\tИмущество\tОценка управляющего\tОценка оценщика\n2\tАвтомобиль\t300  000,00\t290 000,00"
+    ))
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=report), SimpleNamespace(parsed={
+        "cells": [{"target_id": 1, "fact": answer}],
+    })])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=text))
+    assert gateway.call_count == 2 and gateway.call_args.kwargs["task_name"].endswith("_money_retry")
+    table = fields["property_inventory"]["value"]
+    result = table["rows"][1]
+    assert result["manager_valuation"] == "300000.00" and result["appraiser_valuation"] == "290000.00"
+    assert result["sources"]["manager_valuation"] == answer["source"]
+    assert table["status"] == "listed" and not service.field_issues(fields, profile)
+
+
+@pytest.mark.parametrize(("mode", "section_name"), [
+    *((mode, section) for mode in ("recovered", "exhausted", "partial")
+      for section in ("property_inventory", "property_sales", "creditor_register", "current_payments")),
+    ("unprinted", "property_inventory"),
+])
+def test_empty_row_is_not_a_confirmed_section(local_api, monkeypatch, section_name, mode):
+    client, worker, _, webhook = local_api
+    document = model_report()
+    original = document.pop(section_name)
+    empty = {k: fact() if isinstance(v, dict) and "value" in v else v for k, v in original["rows"][0].items()}
+    if mode == "unprinted":
+        template = original["rows"][1]["manager_valuation"]["source"]
+        empty["manager_valuation"] = fact("999999.00", dict(template, quote="999 999,00"))
+        mode = "recovered"
+    incomplete = dict(status="listed", source=None, rows=[empty])
+    if mode == "partial":
+        incomplete["rows"].insert(0, original["rows"][0])
+    if mode != "recovered":
+        document[section_name] = incomplete
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed=document),
+        SimpleNamespace(parsed={section_name: incomplete}),
+        SimpleNamespace(parsed={section_name: original if mode == "recovered" else incomplete}),
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    response = client.post("/documents/upload", data={
+        "source_type": "external", "document_type": service.PROFILE_ID, "idempotency_key": "empty-row",
+        "webhook_url": "https://example.invalid/hook",
+    }, files={"file": ("report.pdf", pdf_bytes(["native", "native"]), "application/pdf")})
+    assert response.status_code == 202
+    asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
+    result = client.get(f"/documents/{response.json()['document_id']}/result").json()
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == (
+        [] if mode == "partial" else [{section_name}] * 2
+    )
+    webhook.assert_awaited_once()
+    for payload in (result, webhook.await_args.args[1]):
+        assert payload["fields"]["case_number"]["value"] == "А01-42/2026"
+        assert payload["fields"]["report_date"]["value"] == "2026-11-19"
+        table = payload["fields"][section_name]["value"]
+        assert table["status"] == ("listed" if mode == "recovered" else "partial")
+        if mode != "exhausted":
+            key = "name" if "name" in empty else "creditor_name"
+            assert table["rows"][0][key] == original["rows"][0][key]["value"]
+        if mode == "recovered":
+            assert payload["validation_status"] == "ok" and not payload["human_review_required"]
+            assert len(table["rows"]) == len(original["rows"])
+        else:
+            assert payload["validation_status"] == "errors" and payload["human_review_required"]
+            assert payload["human_review_reason"] == service.REVIEW_CODE
+            assert [i["field_name"] for i in payload["validation_issues"]] == [section_name]
+    assert result["validation_issues"] == webhook.await_args.args[1]["validation_issues"]
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_scan_rechecks_required_fields_after_page_repair(local_api, monkeypatch, recovered):
+    client, worker, _, webhook = local_api
+    partial = REPORT_TEXT.replace("42/2026", "42/2026 [неразборчиво]")
+    repaired = REPORT_TEXT.replace("42/2026", "42/2026-1")
+    quote = "Дело А01-42/2026-1"
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed={**model_report(page=1), "pages": [{"page": 1, "status": "partial", "text": partial}]}),
+        SimpleNamespace(parsed={"pages": [{"page": 1, "status": "readable", "text": repaired}]}),
+        SimpleNamespace(parsed={"case_number": fact("А01-42/2026-1", src(1, quote))}) if recovered else None,
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    response = client.post("/documents/upload", data={
+        "source_type": "external", "document_type": service.PROFILE_ID, "idempotency_key": "repair-case",
+        "webhook_url": "https://example.invalid/hook",
+    }, files={"file": ("report.pdf", pdf_bytes(["scan"]), "application/pdf")})
+    assert response.status_code == 202
+    asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
+    result = client.get(f"/documents/{response.json()['document_id']}/result").json()
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{"pages"}, {"case_number"}]
+    webhook.assert_awaited_once()
+    for payload in (result, webhook.await_args.args[1]):
+        fields = payload["fields"]
+        assert repaired in payload["raw_text"] and fields["report_text_complete"]["value"] is True
+        assert fields["report_date"]["value"] == "2026-11-19"
+        assert fields["case_number"]["value"] == ("А01-42/2026-1" if recovered else None)
+        assert payload["human_review_required"] is not recovered
+        if recovered:
+            assert fields["case_number"]["evidence"]["quote"] == quote
+        else:
+            assert [i["field_name"] for i in payload["validation_issues"]] == ["case_number"]
+            assert payload["human_review_reason"] == service.REVIEW_CODE
+    assert result["validation_issues"] == webhook.await_args.args[1]["validation_issues"]
+
+
+def test_numbered_scan_transcription_failure_is_visible(local_api, monkeypatch):
+    client, worker, _, webhook = local_api
+    gateway = Mock(side_effect=[None, None, SimpleNamespace(parsed=model_report())])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    response = client.post("/documents/upload", data={
+        "source_type": "external", "document_type": service.PROFILE_ID, "idempotency_key": "numbered-scan",
+        "webhook_url": "https://example.invalid/hook",
+    }, files={"file": ("report.pdf", pdf_bytes(["native", "numbered_scan"]), "application/pdf")})
+    assert response.status_code == 202
+    asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
+    result = client.get(f"/documents/{response.json()['document_id']}/result").json()
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[:2]] == [{"pages"}] * 2
+    assert gateway.call_count == 3 and gateway.call_args.kwargs["image_parts"] is None
+    webhook.assert_awaited_once()
+    for payload in (result, webhook.await_args.args[1]):
+        complete = payload["fields"]["report_text_complete"]
+        assert complete["value"] is False
+        assert payload["human_review_required"] and payload["human_review_reason"] == service.REVIEW_CODE
+        assert [i["field_name"] for i in payload["validation_issues"]] == ["report_text_complete"]
+        assert "NATIVE PAGE 1" in payload["raw_text"] and "[Страница 2]\n2\n" in payload["raw_text"]
+    assert result["validation_issues"] == webhook.await_args.args[1]["validation_issues"]
+
+
+@pytest.mark.parametrize("confirmation", ["matches", "mismatch", "corrected", "unreadable"])
+def test_scan_retains_proposed_value_until_its_page_arrives(tmp_path, monkeypatch, confirmation):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(pdf_bytes(["scan"]))
+    report = model_report(page=1)
+    number = report.pop("case_number")
+    if confirmation in {"mismatch", "corrected"}:
+        number = fact("А01-85/2026", src(1, "Дело А01-85/2026"))
+    final = {"pages": [{"page": 1, "status": "readable", "text": REPORT_TEXT}]}
+    if confirmation == "corrected":
+        final["case_number"] = model_report(page=1)["case_number"]
+    gateway = Mock(side_effect=[
+        SimpleNamespace(parsed=report),
+        SimpleNamespace(parsed={"case_number": number}),
+        SimpleNamespace(parsed=final) if confirmation != "unreadable" else None,
+    ])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields(str(path), profile))
+    assert gateway.call_count == 3
+    assert all({"case_number", "pages"} <= requested_fields(call.kwargs) for call in gateway.call_args_list[1:])
+    assert fields["report_text_complete"]["value"] is (confirmation != "unreadable")
+    if confirmation in {"matches", "corrected"}:
+        assert fields["case_number"]["value"] == "А01-42/2026"
+        assert fields["case_number"]["evidence"]["quote"] == "Дело А01-42/2026"
+        assert fields["report_date"]["value"] == "2026-11-19"
+        assert not service.field_issues(fields, profile)
+    else:
+        assert fields["case_number"]["value"] is None
+        assert "case_number" in {i.field_name for i in service.field_issues(fields, profile)}
+
+
+@pytest.mark.parametrize(("name", "quote"), [
+    ("current_payments", "Текущие платежи погашены, задолженности нет."),
+    ("current_payments", "Текущие платежи погашены и задолженности нет."),
+    ("property_sales", "Продажи имущества проведены, претензий нет."),
+    ("property_inventory", "Имущество есть, залог отсутствует."),
+    ("creditor_register", "Требования кредиторов удовлетворены, остатка нет."),
+], ids=["balance", "conjunction", "sales", "pledge", "register"])
+def test_negation_of_another_fact_does_not_make_section_empty(monkeypatch, name, quote):
+    report = model_report(page=1)
+    report[name] = dict(status="none_declared", source=src(1, quote), rows=[])
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=REPORT_TEXT + "\n" + quote))
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{name}] * 2
+    assert fields[name]["value"]["status"] == "partial"
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == [name]
+
+
+@pytest.mark.parametrize(("name", "sentence", "quote"), [
+    ("property_inventory", "Имущество должника — автомобиль. Заложенное имущество отсутствует.",
+     "имущество отсутствует."),
+    ("current_payments", "Оплачена почта. Непогашенные текущие платежи отсутствуют.",
+     "текущие платежи отсутствуют."),
+    ("property_sales", "Продаж нет за июнь, за май продано имущество.", "Продаж нет"),
+    ("creditor_register", "Прочие требования кредиторов отсутствуют.", "требования кредиторов отсутствуют."),
+    ("property_inventory", "Имущество должника — автомобиль. Заложенное\nимущество отсутствует.",
+     "имущество отсутствует."),
+    ("current_payments", "Оплачена почта. Непогашенные\r\nтекущие платежи отсутствуют.",
+     "текущие платежи отсутствуют."),
+    ("property_sales", "Продаж нет\nза июнь, за май продано имущество.", "Продаж нет"),
+    ("property_sales", "В мае 2026\nпродаж нет. В апреле продан автомобиль.", "продаж нет."),
+], ids=["pledged", "unpaid", "month", "other", "wrap-pledge", "wrap-unpaid", "wrap-month", "wrap-year"])
+def test_empty_declaration_cannot_drop_qualifiers(monkeypatch, name, sentence, quote):
+    report = model_report(page=1)
+    report[name] = dict(status="none_declared", source=src(1, quote), rows=[])
+    gateway = Mock(return_value=SimpleNamespace(parsed=report))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    profile = load_profile(service.PROFILE_ID)
+    fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=REPORT_TEXT + "\n" + sentence))
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{name}] * 2
+    assert fields[name]["value"]["status"] == "partial"
+    assert [issue.field_name for issue in service.field_issues(fields, profile)] == [name]
+
+
+@pytest.mark.parametrize(("printed", "accepted"), [
+    ("А01-42/2026 — Должник", True),
+    ("А01-42/2026 - Должник", True),
+    ("А 01 - 42 / 2026 – Должник", True),
+    ("А01-42/2026 - 1 Должник", False),
+    ("А01-42/2026/1 Должник", False),
+], ids=["dash", "hyphen", "spaced", "numeric-suffix", "slash-suffix"])
+def test_case_number_separator_between_fields(monkeypatch, printed, accepted):
+    gateway = Mock(return_value=SimpleNamespace(parsed=model_report(page=1)))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    text = REPORT_TEXT.replace("А01-42/2026 Должник", printed)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=text))
+    assert fields["case_number"]["value"] == ("А01-42/2026" if accepted else None)
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == (
+        [] if accepted else [{"case_number"}] * 2
+    )
+    assert ("validation_issue" in fields["case_number"]) is not accepted
+    if accepted:
+        assert fields["case_number"]["evidence"]["quote"] == "Дело А01-42/2026"
