@@ -13,6 +13,7 @@ import httpx
 from requests.exceptions import ConnectionError, RequestException, Timeout
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
 
+from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services import rtk3_requisites as req
@@ -1063,7 +1064,9 @@ async def extract_fields(
     text = remove_currency_page_marker(text)
     candidates = extract_candidates(text, include_claims=False)
     context = {"profile_id": "rtk3", "document_id": document_id, "pipeline_run_id": pipeline_run_id}
+    timeline.snapshot("regex_candidates", candidates.fields)
     verified = await _verify(text, candidates, profile["models"]["verification"], context)
+    timeline.snapshot("verified", verified)
     types = _fallback_schema([], verified, set(profile["fields"]) - {"creditor_inn"})
     response = await _gemini(text, profile["models"]["llm_extraction"], context, types, [], verified) if text.strip() else {}
     if text.strip() and not response:
@@ -1075,6 +1078,7 @@ async def extract_fields(
     fields = _scalar_fields(
         text, profile["fields"], verified, response, candidates.fields, candidates.creditor_tax_subject,
     )
+    timeline.snapshot("before_creditor_lookup", fields)
     unresolved = await _enrich_creditor_inn(fields, text, candidates.creditor_tax_subject,
                                             candidate=candidates.fields.get("creditor"))
     if unresolved and req.INN.search(text):
@@ -1125,7 +1129,9 @@ async def extract_fields(
                     and all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items())
                     and _fits_award(candidate["claims"]["value"][i], total, anchors[i].quote)):
                 response, claims, confirmed_absence = updated, candidate, absent
+    timeline.snapshot("before_money_check", claims)
     claims = await _clarify_money(text, profile, context, response, fields, claims, confirmed_absence)
+    timeline.snapshot("after_money_check", claims)
     printed = response.get("document_included_total")
     final_rows = claims["claims"]["value"]
     if (printed and len(final_rows) > 1 and response.get("claims_complete") is True

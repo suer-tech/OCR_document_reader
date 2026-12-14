@@ -19,8 +19,12 @@ def configure_logging() -> None:
 
     logging.basicConfig(level=getattr(logging, log_level, logging.INFO), format="%(message)s", handlers=handlers)
 
+    from ocr_platform.observability.timeline import public_log
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
+            public_log,
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.add_log_level,
             structlog.processors.EventRenamer("message"),

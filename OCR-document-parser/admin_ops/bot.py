@@ -25,7 +25,7 @@ from admin_ops.release import (
     merge_approved_pr,
     reconciled_merge_sha,
 )
-from admin_ops.stats import load_daily_report, prometheus_snapshot
+from admin_ops.stats import load_daily_report, prometheus_snapshot, trace_summary
 
 logger = logging.getLogger(__name__)
 
@@ -373,7 +373,10 @@ class AdminBot:
                 "Я Пульс. Пишите обычным текстом — /pulse не обязателен. Помню последние 6 ответов в текущем сеансе; после перезапуска история сбрасывается.\n\n"
                 "Анализ исходного кода без правок: /analyze вопрос. Например: /analyze Как вычисляется early_report_deadline? Читаю опубликованную ветку GitHub, не рабочие файлы VPS.\n\n"
                 "OCR: /fix задача. Анализ кандидатов: /fix_hh задача и /analyze_hh вопрос. Обычное сообщение ничего не меняет.\n\n"
-                "Команды: /today, /summary, /health, /pulse вопрос, /analyze вопрос, /fix задача, /diff ID, /approve ID, /confirm ID SHA8, /deploy ID, /status ID. /summary — краткая сводка за сегодня. /approve создаёт PR; только /confirm после CI разрешает merge и деплой.")
+                "Команды: /today, /summary, /health, /trace ID, /pulse вопрос, /analyze вопрос, /fix задача, /diff ID, /approve ID, /confirm ID SHA8, /deploy ID, /status ID. /summary — краткая сводка за сегодня. /approve создаёт PR; только /confirm после CI разрешает merge и деплой.")
+        elif command == "/trace":
+            summary = await asyncio.to_thread(trace_summary, self.settings.database_url, argument.strip())
+            await self.send(admin_id, summary)
         elif command == "/today":
             daily = await asyncio.to_thread(load_daily_report, self.settings.database_url, self.settings.timezone)
             await self.send(admin_id, format_daily(daily))

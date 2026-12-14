@@ -14,6 +14,14 @@ class Settings(BaseSettings):
         env_prefix="OCR_", env_file=".env", extra="ignore"
     )
 
+    # No collection outside explicitly configured deployments.
+    trace_dir: str = ""
+    trace_key_dir: str = ""
+    trace_retention_days: int = 14
+    trace_min_free_mb: int = 4096
+    trace_revision: str = "unknown"
+    trace_prices_json: str = "{}"
+
     app_name: str = "OCR Document Parser"
 
     # БД: по умолчанию используем локальный SQLite для простого запуска.

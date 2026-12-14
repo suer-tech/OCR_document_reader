@@ -37,6 +37,7 @@ if [[ "$(git -C "$repo_root" rev-parse HEAD)" != "$target_sha" ]]; then
 fi
 
 echo "Deploying ${target_sha:0:8}; previous revision ${previous_sha:0:8}"
+export OCR_TRACE_REVISION="$target_sha"
 docker compose -f docker-compose.yml up -d --build api worker admin-bot telegram-proxy pulse-ai fixer-ai
 
 for attempt in {1..12}; do

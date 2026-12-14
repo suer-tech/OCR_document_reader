@@ -25,6 +25,11 @@ services:
       OCR_STORAGE_DIR: /app/data/documents
       OCR_LOG_LEVEL: INFO
       OCR_LOG_FILE_PATH: /app/logs/app.json.log
+      OCR_TRACE_DIR: /var/lib/ocr-traces
+      OCR_TRACE_KEY_DIR: /var/lib/ocr-trace-key
+      OCR_TRACE_RETENTION_DAYS: ${OCR_TRACE_RETENTION_DAYS:-14}
+      OCR_TRACE_PRICES_JSON: ${OCR_TRACE_PRICES_JSON:-}
+      OCR_TRACE_REVISION: ${OCR_TRACE_REVISION:-unknown}
       OCR_RABBITMQ_URL: ${OCR_RABBITMQ_URL:-amqp://ocr_user:RABBITMQ_PASSWORD@rabbitmq:5672/%2F}
       OCR_RABBITMQ_INGEST_QUEUE: ocr.ingest
       OCR_WORKER_MAX_RETRIES: 3
@@ -48,11 +53,14 @@ services:
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_BASE_URL: "http://langfuse:3000"
+      LANGFUSE_TRACING_ENABLED: ${OCR_LANGFUSE_TRACING_ENABLED:-false}
       OCR_DADATA_API_KEY: ${OCR_DADATA_API_KEY:-}
     shm_size: 2g
     volumes:
       - app-data:/app/data
       - app-logs:/app/logs
+      - trace-events:/var/lib/ocr-traces
+      - trace-key:/var/lib/ocr-trace-key
       - ../документы:/документы:ro
     ports:
       - "127.0.0.1:8000:8000" # Доступно локально на сервере (проксируется наружу через Nginx)
@@ -85,6 +93,11 @@ services:
       OCR_STORAGE_DIR: /app/data/documents
       OCR_LOG_LEVEL: INFO
       OCR_LOG_FILE_PATH: /app/logs/app.json.log
+      OCR_TRACE_DIR: /var/lib/ocr-traces
+      OCR_TRACE_KEY_DIR: /var/lib/ocr-trace-key
+      OCR_TRACE_RETENTION_DAYS: ${OCR_TRACE_RETENTION_DAYS:-14}
+      OCR_TRACE_PRICES_JSON: ${OCR_TRACE_PRICES_JSON:-}
+      OCR_TRACE_REVISION: ${OCR_TRACE_REVISION:-unknown}
       OCR_RABBITMQ_URL: ${OCR_RABBITMQ_URL:-amqp://ocr_user:RABBITMQ_PASSWORD@rabbitmq:5672/%2F}
       OCR_RABBITMQ_INGEST_QUEUE: ocr.ingest
       OCR_WORKER_MAX_RETRIES: 3
@@ -110,10 +123,13 @@ services:
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_BASE_URL: "http://langfuse:3000"
+      LANGFUSE_TRACING_ENABLED: ${OCR_LANGFUSE_TRACING_ENABLED:-false}
       OCR_DADATA_API_KEY: ${OCR_DADATA_API_KEY:-}
     volumes:
       - app-data:/app/data
       - app-logs:/app/logs
+      - trace-events:/var/lib/ocr-traces
+      - trace-key:/var/lib/ocr-trace-key
       - ../документы:/документы:ro
     expose:
       - "8001"
@@ -439,6 +455,8 @@ services:
 volumes:
   app-data:
   app-logs:
+  trace-events:
+  trace-key:
   pg-data:
   rabbitmq-data:
   mlflow-data:

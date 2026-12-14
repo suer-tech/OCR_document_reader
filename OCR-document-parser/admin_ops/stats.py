@@ -3,13 +3,15 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from math import isfinite
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from ocr_platform.storage.models import Document, PipelineRun
+from ocr_platform.storage.models import Document, PipelineEvent, PipelineRun
 
 
 def daily_report(session: Session, *, now: datetime, timezone_name: str) -> dict:
@@ -71,6 +73,46 @@ def daily_report(session: Session, *, now: datetime, timezone_name: str) -> dict
         "by_type": dict(sorted(by_type.items())),
         "counting_note": "processed = pipeline runs finished today (including failures); documents_unique = distinct documents; averages use successful runs only; retries = current retry_count for runs in today's window",
     }
+
+
+def trace_summary(database_url: str, argument: str) -> str:
+    """Private admin chat only. Never return free text, document IDs or event payloads."""
+    try:
+        key = str(UUID(argument))
+    except ValueError:
+        return "Используйте /trace и UUID запуска или документа."
+    engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        with Session(engine) as session:
+            row = session.execute(
+                select(PipelineRun.id, PipelineRun.status, PipelineRun.created_at, PipelineRun.started_at,
+                       PipelineRun.finished_at, PipelineRun.retry_count)
+                .where((PipelineRun.id == key) | (PipelineRun.document_id == key))
+                .order_by((PipelineRun.id == key).desc(), PipelineRun.created_at.desc()).limit(1)
+            ).first()
+            if row is None:
+                return "Запуск не найден."
+            status = row.status if row.status in {"done", "failed", "queued", "processing", "retrying"} else "unknown"
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            wait = ((row.started_at or row.finished_at or now) - row.created_at).total_seconds()
+            text = f"Последний запуск · {status}\nОжидание {wait:.1f} с · повторов {row.retry_count}"
+            if row.started_at:
+                seconds = ((row.finished_at or now) - row.started_at).total_seconds()
+                text += f"\nОбработка {seconds:.1f} с"
+            try:
+                events = session.execute(
+                    select(PipelineEvent.step_name, PipelineEvent.status)
+                    .where(PipelineEvent.pipeline_run_id == row.id)
+                ).all()
+            except SQLAlchemyError:
+                return text + "\nСобытия временно недоступны."
+            if not events:
+                return text + "\nДля этого запуска пока нет событий."
+            calls = sum(step == "request" for step, _ in events)
+            failures = sum(step == "response" and state != "ok" for step, state in events)
+            return text + f"\nСобытий {len(events)} · внешних запросов {calls} · неуспешных ответов {failures}"
+    finally:
+        engine.dispose()
 
 
 def load_daily_report(database_url: str, timezone_name: str) -> dict:

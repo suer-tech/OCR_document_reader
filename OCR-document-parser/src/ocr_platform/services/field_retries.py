@@ -51,6 +51,10 @@ def preserves_values(previous: Any, candidate: Any) -> bool:
 
 def merge_missing(results: dict, candidate: dict, requested: set[str]) -> set[str]:
     """Accept a retry only for requested missing fields, including partial rows."""
+    from ocr_platform.observability import timeline
+
+    timeline.snapshot("before_missing_retry", results)
+    timeline.snapshot("retry_candidate", candidate)
     accepted = set()
     for name in requested:
         old = results.get(name, {})
@@ -61,4 +65,6 @@ def merge_missing(results: dict, candidate: dict, requested: set[str]) -> set[st
                 and not empty_value(new.get("value"))):
             results[name] = deepcopy(new)
             accepted.add(name)
+    timeline.event("retry_merge", private={"requested": sorted(requested), "accepted": sorted(accepted)})
+    timeline.snapshot("after_missing_retry", results)
     return accepted
