@@ -71,6 +71,7 @@ services:
     restart: always
     command: ocr-pipeline-worker
     deploy:
+      replicas: 10
       resources:
         limits:
           cpus: '8.0'
