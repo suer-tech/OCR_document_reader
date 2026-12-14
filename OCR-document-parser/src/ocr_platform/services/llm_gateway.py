@@ -15,6 +15,7 @@ import httpx
 from langfuse import observe
 from langfuse._client.get_client import get_client as _get_langfuse_client
 
+from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID as REPORT_PROFILE_ID
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
@@ -188,6 +189,8 @@ def _observe_generation(
     def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> LlmJsonResult | None:
         if kwargs.get("profile_id") == REPORT_PROFILE_ID:
             return report(*args, **kwargs)
+        if timeline.active():
+            return func(*args, **kwargs)
         return standard(*args, **kwargs)
 
     return dispatch
@@ -273,7 +276,12 @@ def call_llm_json_with_fallback(
     }
 
     with httpx.Client(timeout=timeout_seconds) as client:
+        trace_http.instrument(client, "llm_gateway")
         for model_name in models:
+            timeline.event("model_attempt", retry=len(attempts), private={
+                "task": task_name, "provider": provider, "model": model_name,
+                "previous": attempts[-1].get("status") if attempts else None,
+            })
             attempt_started = perf_counter()
             payload: dict[str, Any] = {
                 "model": model_name,
@@ -333,6 +341,7 @@ def call_llm_json_with_fallback(
                         },
                     }
                 )
+                timeline.event("model_parsed", private={"model": model_name, "result": parsed})
                 inc_llm_attempt(
                     task_name=task_name, provider=provider, status="success"
                 )
@@ -411,7 +420,7 @@ def call_llm_json_with_fallback(
                 )
             except Exception as exc:
                 code = exc.code if isinstance(exc, LlmResponseFailure) else type(exc).__name__
-                error = code if normalized_profile_id == REPORT_PROFILE_ID else str(exc)
+                error = code if normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
                 if failure_details is not None:
                     failure_details.update(code=code,
                                            terminal=isinstance(exc, LlmResponseFailure) and exc.terminal,
@@ -436,6 +445,10 @@ def call_llm_json_with_fallback(
                     attempt_latency_ms=attempt_latency_ms,
                     error=error,
                 )
+                timeline.event("model_parsed", "error", private={
+                    "error": type(exc).__name__, "model": model_name,
+                    "terminal": isinstance(exc, LlmResponseFailure) and exc.terminal,
+                })
                 if isinstance(exc, LlmResponseFailure) and exc.terminal:
                     break
 
@@ -495,7 +508,7 @@ def _log_llm_call_to_mlflow(
 ) -> None:
     try:
         with mlflow_run(task_name):
-            private = profile_id == REPORT_PROFILE_ID
+            private = profile_id == REPORT_PROFILE_ID or timeline.active()
             if private:
                 # Caller-provided metadata may include free-form document content.
                 tags, params = {}, {}

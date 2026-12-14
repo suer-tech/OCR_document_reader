@@ -5,6 +5,9 @@ from threading import Lock
 
 from prometheus_client import Counter, Gauge, Histogram
 
+TRACE_WRITES = Counter("ocr_trace_events_total", "Run trace storage outcomes", ["outcome"])
+TRACE_BACKLOG = Gauge("ocr_trace_pending", "Run events pending database delivery on the shared volume")
+
 REQUEST_COUNT = Counter("ocr_requests_total", "Total OCR API requests", ["endpoint"])
 PIPELINE_LATENCY = Histogram("ocr_pipeline_latency_seconds", "Pipeline execution time", ["profile_id"])
 INGEST_STATUS_COUNT = Counter("ocr_ingest_status_total", "Document ingest outcomes", ["status", "profile_id"])

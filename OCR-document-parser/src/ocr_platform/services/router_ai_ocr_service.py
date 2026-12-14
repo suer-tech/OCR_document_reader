@@ -6,8 +6,9 @@ import re
 import json
 import httpx
 from pathlib import Path
-from langfuse.openai import OpenAI
+from openai import OpenAI
 
+from ocr_platform.observability import trace_http
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
 
@@ -79,7 +80,7 @@ def run_router_ai_ocr(file_path: str, ocr_config: dict | None = None) -> str:
     is_pdf = path.suffix.lower() == ".pdf"
     mime_type = "application/pdf" if is_pdf else "image/jpeg"
 
-    http_client = httpx.Client(timeout=timeout)
+    http_client = trace_http.instrument(httpx.Client(timeout=timeout), "ocr")
     client = OpenAI(
         base_url=base_url, api_key=api_key, http_client=http_client
     )

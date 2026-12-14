@@ -211,6 +211,11 @@ def mlflow_log_metric(key: str, value: float) -> None:
 
 
 def mlflow_log_text(text: str, artifact_file: str) -> None:
+    from ocr_platform.observability import timeline
+
+    if timeline.active():
+        # Raw OCR text and exchanges already have their own encrypted snapshots.
+        return
     _append_mlflow_op("log_text", text, artifact_file)
 
 

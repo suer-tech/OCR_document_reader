@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 import requests
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UsageLimitExceeded
+from ocr_platform.observability import timeline, trace_http
 from ocr_platform.services.agent_limits import BoundedAgent as Agent
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
 from pydantic import BaseModel, field_validator
@@ -929,7 +930,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
     if provider == "router_ai":
         from pydantic_ai.models.openai import OpenAIModel as PydanticOpenAIModel
         import httpx
-        from langfuse.openai import AsyncOpenAI
+        from openai import AsyncOpenAI
 
         settings = get_settings()
         base_url = (
@@ -952,7 +953,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
             f"Resolved LLM provider: router_ai, model: {model_id}, base_url: {base_url}, timeout: {timeout_seconds}s"
         )
 
-        http_client = httpx.AsyncClient(timeout=timeout_seconds)
+        http_client = trace_http.instrument(httpx.AsyncClient(timeout=timeout_seconds), "agent", asynchronous=True)
         async_openai_client = AsyncOpenAI(
             base_url=base_url, api_key=api_key, http_client=http_client
         )
@@ -964,7 +965,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
     elif provider == "openrouter":
         from pydantic_ai.models.openai import OpenAIModel as PydanticOpenAIModel
         import httpx
-        from langfuse.openai import AsyncOpenAI
+        from openai import AsyncOpenAI
 
         settings = get_settings()
         base_url = "https://openrouter.ai/api/v1"
@@ -980,7 +981,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
             f"Resolved LLM provider: openrouter, model: {model_name}, base_url: {base_url}, timeout: {timeout_seconds}s"
         )
 
-        http_client = httpx.AsyncClient(timeout=timeout_seconds)
+        http_client = trace_http.instrument(httpx.AsyncClient(timeout=timeout_seconds), "agent", asynchronous=True)
         async_openai_client = AsyncOpenAI(
             base_url=base_url, api_key=api_key, http_client=http_client
         )
@@ -992,7 +993,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
     elif provider == "yandex_studio":
         from pydantic_ai.models.openai import OpenAIModel as PydanticOpenAIModel
         import httpx
-        from langfuse.openai import AsyncOpenAI
+        from openai import AsyncOpenAI
 
         settings = get_settings()
         base_url = (
@@ -1018,7 +1019,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
             f"Resolved LLM provider: yandex_studio, model: {model_id}, base_url: {base_url}, timeout: {timeout_seconds}s"
         )
 
-        http_client = httpx.AsyncClient(timeout=timeout_seconds)
+        http_client = trace_http.instrument(httpx.AsyncClient(timeout=timeout_seconds), "agent", asynchronous=True)
         async_openai_client = AsyncOpenAI(
             base_url=base_url,
             api_key=api_key,
@@ -1063,9 +1064,9 @@ async def _correct_text_via_vision(storage_path: str, model: str = "google/gemin
 
     try:
         import httpx
-        from langfuse.openai import AsyncOpenAI
+        from openai import AsyncOpenAI
 
-        http_client = httpx.AsyncClient(timeout=120.0)
+        http_client = trace_http.instrument(httpx.AsyncClient(timeout=120.0), "agent", asynchronous=True)
         client = AsyncOpenAI(
             base_url=base_url, api_key=api_key, http_client=http_client
         )
@@ -1402,7 +1403,7 @@ async def compare_company_names(
     )
 
 
-@_observe(as_type="generation", capture_input=True, capture_output=True)
+@_observe(as_type="generation", capture_input=False, capture_output=False)
 async def run_agent_extraction(
     text: str,
     fields_config: Dict[str, Any],
@@ -1421,7 +1422,7 @@ async def run_agent_extraction(
 
         return await extract_rtk3(text, profile_config)
     resolved_model = resolve_llm_model(profile_config)
-    _extraction_model_name = resolved_model.name()
+    timeline.event("agent_model", private={"model": resolved_model.name()})
     token = _active_model.set(resolved_model)
 
     llm_cfg = (
@@ -1441,6 +1442,7 @@ async def run_agent_extraction(
         result = await _run_agent_extraction_impl(
             text, fields_config, profile_id, profile_config, storage_path, _vision_fallback_used
         )
+        timeline.snapshot("agent_initial", result)
         if llm_cfg.get("provider") == "router_ai" and not _vision_fallback_used:
             for retry in range(1, MAX_EMPTY_FIELD_RETRIES + 1):
                 pending = {name for name, cfg in fields_config.items()
@@ -1472,6 +1474,7 @@ async def run_agent_extraction(
         if profile_id == "rtk2":
             from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results
 
+            timeline.snapshot("before_rtk2_guard", result)
             return guard_rtk2_results(result.get("_raw_text") or text, result)
         return result
     finally:
@@ -3437,7 +3440,7 @@ async def _run_agent_extraction_impl(
 
     try:
         lf = _get_lf_client()
-        lf.update_current_generation(model=_extraction_model_name)
+        lf.update_current_generation(model=_active_model.get().name())
     except UsageLimitExceeded:
         raise
     except Exception:

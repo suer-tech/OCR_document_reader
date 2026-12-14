@@ -1,11 +1,13 @@
 import concurrent.futures
 import re
+from contextvars import copy_context
 from functools import lru_cache
 
 import requests
 from bs4 import BeautifulSoup
 from pydantic_ai import RunContext
 
+from ocr_platform.observability import timeline, trace_http
 from ocr_platform.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -39,7 +41,7 @@ def _fetch_page_text(url: str, timeout: int = 8) -> str | None:
                 "Chrome/124.0.0.0 Safari/537.36"
             )
         }
-        resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        resp = trace_http.lookup(requests.get, url, headers=headers, timeout=timeout, allow_redirects=True)
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "html.parser")
             return soup.get_text(" ", strip=True)
@@ -55,7 +57,7 @@ def dadata_party_suggestions(creditor_name: str) -> list[dict]:
     api_key = get_settings().dadata_api_key
     if not api_key:
         return []
-    response = requests.post(
+    response = trace_http.lookup(requests.post,
         "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/party",
         json={"query": creditor_name},
         headers={"Accept": "application/json", "Authorization": f"Token {api_key}"},
@@ -83,13 +85,16 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
 
         def _do_ddg_search_inn(q: str) -> list:
             with DDGS() as ddg:
-                return list(ddg.text(q, max_results=5, safesearch="off"))
+                with timeline.stage("directory_search", private={"query": q}):
+                    result = list(ddg.text(q, max_results=5, safesearch="off"))
+                    timeline.event("directory_results", private={"results": result})
+                    return result
 
         def _do_yahoo_search_inn(q: str) -> str:
             import requests
             from bs4 import BeautifulSoup
             headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-            resp = requests.get(f"https://search.yahoo.com/search?p={q}", headers=headers, timeout=5)
+            resp = trace_http.lookup(requests.get, f"https://search.yahoo.com/search?p={q}", headers=headers, timeout=5)
             return BeautifulSoup(resp.text, "html.parser").get_text(separator=" ")
 
         def _do_dadata_search_inn(q: str) -> str:
@@ -101,9 +106,9 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
         query = f"{creditor_name} ИНН"
         pool = concurrent.futures.ThreadPoolExecutor()
         try:
-            future_ddg = pool.submit(_do_ddg_search_inn, query)
-            future_yahoo = pool.submit(_do_yahoo_search_inn, query)
-            future_dadata = pool.submit(_do_dadata_search_inn, creditor_name)
+            future_ddg = pool.submit(copy_context().run, _do_ddg_search_inn, query)
+            future_yahoo = pool.submit(copy_context().run, _do_yahoo_search_inn, query)
+            future_dadata = pool.submit(copy_context().run, _do_dadata_search_inn, creditor_name)
             
             # Быстрая проверка DaData (наиболее точный результат)
             try:
@@ -170,7 +175,7 @@ def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:
     try:
         query = f"{creditor_name} ИНН"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        resp = requests.post(
+        resp = trace_http.lookup(requests.post,
             "https://html.duckduckgo.com/html/",
             data={"q": query},
             headers=headers,
@@ -265,7 +270,7 @@ def search_postal_index_by_address(ctx: RunContext[str], address: str) -> str:
         api_key = get_settings().dadata_api_key
         if not api_key:
             return missing
-        response = requests.post(
+        response = trace_http.lookup(requests.post,
             "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/address",
             json={"query": query, "count": 2},
             headers={"Accept": "application/json", "Authorization": f"Token {api_key}"},
@@ -339,7 +344,7 @@ def _search_by_inn(inn: str) -> str | None:
     data = {"query": inn}
     
     try:
-        resp = requests.post(url, json=data, headers=headers, timeout=10)
+        resp = trace_http.lookup(requests.post, url, json=data, headers=headers, timeout=10)
         if resp.status_code == 200:
             results = resp.json().get("suggestions", [])
             if not results:

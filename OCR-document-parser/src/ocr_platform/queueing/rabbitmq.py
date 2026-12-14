@@ -7,6 +7,7 @@ from typing import Callable
 
 import pika
 
+from ocr_platform.observability import timeline
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.storage.pipeline_lock import PipelineRunBusy
@@ -61,6 +62,11 @@ def _safe_ack(
 
 
 def publish_ingest_job(job: IngestJob) -> None:
+    with timeline.scope(job.pipeline_run_id, job.attempt, inherit=job.attempt == 0):
+        _publish(job)
+
+
+def _publish(job: IngestJob) -> None:
     settings = get_settings()
     try:
         connection, channel = _open_channel()
@@ -72,10 +78,12 @@ def publish_ingest_job(job: IngestJob) -> None:
                 body=body,
                 properties=pika.BasicProperties(delivery_mode=2, content_type="application/json"),
             )
+            timeline.event("published")
         finally:
             connection.close()
     except Exception as e:
-        logger.info(f"RabbitMQ connection failed ({e}). Processing job {job.pipeline_run_id} in-process via asyncio.create_task...")
+        timeline.event("inline_fallback", "fallback", private={"error": type(e).__name__})
+        logger.info("ingest_inline_fallback", pipeline_run_id=job.pipeline_run_id, error_type=type(e).__name__)
         import asyncio
         from ocr_platform.orchestration.run_processor import process_pipeline_run
 
@@ -105,22 +113,39 @@ def consume_ingest_jobs(handler: Callable[[IngestJob], None]) -> None:
                 del properties
                 try:
                     payload = json.loads(body.decode("utf-8"))
+                    run_id = str(payload["pipeline_run_id"])
+                    if not run_id.isprintable() or not run_id or len(run_id) > 128:
+                        raise ValueError("Invalid run ID")
                     job = IngestJob(
-                        pipeline_run_id=str(payload["pipeline_run_id"]),
+                        pipeline_run_id=run_id,
                         attempt=int(payload.get("attempt", 0)),
                     )
-                    handler(job)
-                    _safe_ack(ch, method.delivery_tag)
-                except PipelineRunBusy:
-                    logger.info("ingest_run_busy_requeued", pipeline_run_id=job.pipeline_run_id)
-                    ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-                    connection.sleep(5.0)
                 except Exception:
-                    logger.exception("ingest_job_handler_failed")
+                    logger.warning("ingest_message_invalid")
                     try:
                         _safe_ack(ch, method.delivery_tag)
                     except Exception:
                         logger.exception("failed_to_ack_after_handler_error")
+                    return
+                with timeline.scope(job.pipeline_run_id, job.attempt):
+                    timeline.event("delivered", retry=job.attempt)
+                    try:
+                        handler(job)
+                        with timeline.stage("ack"):
+                            _safe_ack(ch, method.delivery_tag)
+                    except PipelineRunBusy:
+                        logger.info("ingest_run_busy_requeued", pipeline_run_id=job.pipeline_run_id)
+                        with timeline.stage("nack_requeue"):
+                            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                        connection.sleep(5.0)
+                    except Exception:
+                        timeline.event("handler_or_ack", "error")
+                        logger.exception("ingest_job_handler_failed")
+                        try:
+                            with timeline.stage("error_ack"):
+                                _safe_ack(ch, method.delivery_tag)
+                        except Exception:
+                            logger.exception("failed_to_ack_after_handler_error")
 
             channel.basic_consume(
                 queue=settings.rabbitmq_ingest_queue,

@@ -41,7 +41,7 @@ class PipelineTracer:
     def _try_init(self) -> None:
         pk = os.environ.get("LANGFUSE_PUBLIC_KEY")
         sk = os.environ.get("LANGFUSE_SECRET_KEY")
-        if not pk or not sk:
+        if not pk or not sk or os.getenv("LANGFUSE_TRACING_ENABLED", "true").lower() == "false":
             self._enabled = False
             return
         try:
@@ -77,7 +77,7 @@ class PipelineTracer:
             yield safe_span
         except BaseException as exc:
             if safe_span is not None:
-                safe_span.update(level="ERROR", status_message=str(exc))
+                safe_span.update(level="ERROR", status_message=type(exc).__name__)
             # Preserve the original exception, including task cancellation.
             raise
         finally:
@@ -114,11 +114,6 @@ class PipelineTracer:
             logger.warning("langfuse_flush_failed", error=str(exc))
 
 
-_tracer: PipelineTracer | None = None
-
-
 def get_pipeline_tracer() -> PipelineTracer:
-    global _tracer
-    if _tracer is None:
-        _tracer = PipelineTracer()
-    return _tracer
+    # A shared mutable root mixes concurrent API fallbacks and subsequent deliveries.
+    return PipelineTracer()

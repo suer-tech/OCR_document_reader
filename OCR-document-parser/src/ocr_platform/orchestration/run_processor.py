@@ -9,6 +9,7 @@ from time import perf_counter
 
 from fastapi import HTTPException
 
+from ocr_platform.observability import timeline
 from ocr_platform.observability.langfuse_tracing import get_pipeline_tracer
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.observability.metrics import (
@@ -51,25 +52,32 @@ async def _trigger_webhook_safely(webhook_url: str | None, payload: dict) -> Non
         import httpx
 
         async with httpx.AsyncClient() as client:
-            response = await client.post(webhook_url, json=payload, timeout=10.0)
+            with timeline.stage("webhook", private={"event": payload.get("event")}):
+                response = await client.post(webhook_url, json=payload, timeout=10.0)
+                timeline.event("webhook_response", "ok" if 200 <= response.status_code < 300 else "rejected",
+                               http_status=response.status_code)
             logger.info(
                 "webhook_sent",
-                webhook_url=webhook_url,
                 status_code=response.status_code,
                 pipeline_run_id=payload.get("pipeline_run_id"),
             )
     except Exception as exc:
         logger.warning(
             "webhook_send_failed",
-            webhook_url=webhook_url,
-            error=str(exc),
+            error=type(exc).__name__,
             pipeline_run_id=payload.get("pipeline_run_id"),
         )
 
 
 async def process_pipeline_run(pipeline_run_id: str) -> None:
+    with timeline.scope(pipeline_run_id, inherit=True):
+        await _locked_run(pipeline_run_id)
+
+
+async def _locked_run(pipeline_run_id: str) -> None:
     with pipeline_run_lock(pipeline_run_id) as acquired:
         if not acquired:
+            timeline.event("processing_lock", "busy")
             logger.info("pipeline_run_busy", pipeline_run_id=pipeline_run_id)
             raise PipelineRunBusy(pipeline_run_id)
         await _process_pipeline_run_with_timeout(pipeline_run_id)
@@ -77,11 +85,13 @@ async def process_pipeline_run(pipeline_run_id: str) -> None:
 
 async def _process_pipeline_run_with_timeout(pipeline_run_id: str) -> None:
     try:
-        await asyncio.wait_for(
-            _process_pipeline_run_impl(pipeline_run_id),
-            timeout=GLOBAL_PIPELINE_TIMEOUT,
-        )
+        with timeline.stage("processing"):
+            await asyncio.wait_for(
+                _process_pipeline_run_impl(pipeline_run_id),
+                timeout=GLOBAL_PIPELINE_TIMEOUT,
+            )
     except asyncio.TimeoutError:
+        timeline.event("timeout", "error")
         logger.error(
             "pipeline_timed_out",
             pipeline_run_id=pipeline_run_id,
@@ -116,7 +126,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             if not run:
                 raise HTTPException(status_code=404, detail="pipeline run not found")
             if run.status == "done":
-                tracer.flush()
+                timeline.event("duplicate_done", "skipped")
                 return
 
             webhook_url = run.webhook_url
@@ -138,6 +148,11 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             session.commit()
 
             document_id = doc.id
+            timeline.bind(document_id)
+            if timeline.active():
+                timeline.event("worker_start", wait_ms=round((processing_started_at - run.created_at).total_seconds() * 1000, 2)
+                               if run.created_at else None, private={"document_id": document_id, "file_id": file_rec.id,
+                                                                   "content_type": file_rec.file_type})
             source_type = doc.source_type
             requested_document_type = doc.document_type
             content_type = file_rec.file_type
@@ -168,7 +183,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
         if report_pages:
             text_source = f"financial_manager_report_{content_type}"
 
-        with tracer.span(
+        with timeline.stage("text_extraction"), tracer.span(
             "text_extraction",
             input={
                 "document_id": document_id,
@@ -186,6 +201,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 if (not direct_vision and not report_pages and existing_txt and existing_txt.text.strip()
                         and not (initial_resolution and initial_resolution.profile_id == "bankruptcy_application")):
                     extracted_text = existing_txt.text
+                    timeline.event("restored_text", private={"text_version": existing_txt.id})
                     logger.info(
                         "restored_text_from_db",
                         document_id=document_id,
@@ -247,6 +263,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                         "pipeline_run_id": pipeline_run_id,
                     },
                 )
+        timeline.event("text", private={"source": text_source, "text": extracted_text})
         detection_text = extracted_text
 
         if ocr_was_used:
@@ -283,7 +300,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     pipeline_run_id=pipeline_run_id,
                 )
 
-        with tracer.span(
+        with timeline.stage("document_classification"), tracer.span(
             "document_classification",
             input={
                 "source_type": source_type,
@@ -302,6 +319,9 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             )
             profile_id = resolution.profile_id
             profile_config = router.load_profile(profile_id)
+            timeline.event("profile", private={"profile_id": profile_id, "configuration": profile_config,
+                                               "source": resolution.detection_source, "model": resolution.detection_model,
+                                               "confidence": resolution.confidence})
 
             if classification_span is not None:
                 classification_span.update(
@@ -363,7 +383,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             profile_id=profile_id,
             data={},
         )
-        with tracer.span(
+        with timeline.stage("pipeline_engine"), tracer.span(
             "pipeline_engine",
             input={
                 "profile_id": profile_id,
@@ -409,7 +429,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 existing_run_txt.text = text
                 session.commit()
 
-        with tracer.span(
+        with timeline.stage("entity_extraction"), tracer.span(
             "entity_extraction",
             input={
                 "profile_id": profile_id,
@@ -431,6 +451,8 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 fields["passport_number"]["validation_issue"] = (
                     "Шапка прочитана моделью по изображению; требуется сверка с изображением."
                 )
+            timeline.snapshot("extracted", fields)
+            saved_text = text
             corrected_text = fields.pop("_raw_text", None)
             vision_fallback_used = corrected_text is not None and corrected_text != text and not (direct_vision or report_pages)
             if direct_vision or report_pages:
@@ -451,6 +473,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     if existing_txt:
                         existing_txt.text = corrected_text
                         session.commit()
+                        saved_text = corrected_text
             if extraction_span is not None:
                 extraction_span.update(
                     output={
@@ -474,10 +497,15 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             processing_started_at.isoformat() if processing_started_at else None
         )
 
-        with tracer.span("validation", metadata={"profile_id": profile_id}) as val_span:
+        with timeline.stage("validation"), tracer.span("validation", metadata={"profile_id": profile_id}) as val_span:
             validation_status, validation_issues = validation_service.validate_fields(
                 fields, profile_id, profile_config
             )
+            timeline.event("validation_result", count=len(validation_issues), private={
+                "status": validation_status, "issues": [{"field": i.field_name, "code": i.code,
+                                                        "message": i.message, "severity": i.severity}
+                                                       for i in validation_issues],
+            })
             if val_span is not None:
                 val_span.update(
                     output={
@@ -491,7 +519,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     },
                 )
 
-        with tracer.span(
+        with timeline.stage("quality_scoring"), tracer.span(
             "quality_scoring", metadata={"profile_id": profile_id}
         ) as quality_span:
             if profile_id == "rtk3" and validation_service.is_v2(fields):
@@ -509,6 +537,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 scored_fields = ({name: info for name, info in fields.items() if name != "kad_publication_date"}
                                  if profile_id == "rtk3" else fields)
                 technical, semantic, overall = quality_service.compute_quality_scores(text, scored_fields, **quality_options)
+            timeline.event("quality_result", private={"technical": technical, "semantic": semantic, "overall": overall})
             if quality_span is not None:
                 quality_span.update(
                     output={
@@ -524,7 +553,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     },
                 )
 
-        with repository.get_session() as session:
+        with timeline.stage("save_result"), repository.get_session() as session:
             structured = models.StructuredVersion(
                 document_id=document_id,
                 pipeline_run_id=pipeline_run_id,
@@ -548,6 +577,8 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 run.last_error = None
             session.commit()
 
+        timeline.snapshot("committed", fields)
+        timeline.event("final_text", private={"text": saved_text})
         elapsed = perf_counter() - start
         observe_pipeline_latency(profile_id, elapsed)
         inc_ingest_status(status="done", profile_id=profile_id)
@@ -719,8 +750,6 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             }
             await _trigger_webhook_safely(webhook_url, webhook_payload)
 
-        tracer.flush()
-
     except Exception as exc:
         tracer.score(name="pipeline_success", value=0)
         with repository.get_session() as session:
@@ -737,7 +766,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             profile_id=profile_id,
             current_step=current_step,
             error_type=type(exc).__name__,
-            error_message=str(exc),
+            error_message=type(exc).__name__,
         )
         if webhook_url:
             webhook_payload = {
@@ -749,5 +778,6 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 "finished_at": datetime.utcnow().isoformat(),
             }
             await _trigger_webhook_safely(webhook_url, webhook_payload)
-        tracer.flush()
         raise
+    finally:
+        tracer.flush()

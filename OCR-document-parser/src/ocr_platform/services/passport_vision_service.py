@@ -14,6 +14,7 @@ import httpx
 import pymupdf
 from PIL import Image, ImageOps, ImageSequence
 
+from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import search_postal_index_by_address
@@ -313,7 +314,9 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
     # Transport failures of the initial request still fail the run. Missing
     # values have a separate bounded retry policy, without re-reading good fields.
     async with httpx.AsyncClient(timeout=float(config.get("timeout_seconds", 180))) as client:
+        trace_http.instrument(client, "passport_vision", asynchronous=True)
         results = await read_fields(client, payload, profile)
+        timeline.snapshot("passport_initial", results)
         for retry in range(1, MAX_EMPTY_FIELD_RETRIES + 1):
             # post_index is never extracted by this model: the address lookup
             # below owns it. Do not spend model requests on an intentional null.
@@ -351,4 +354,5 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
         results["_raw_text"] = source_text
     if profile["profile_id"] == "passport_registration":
         await asyncio.to_thread(_verify_postal_index, results)
+        timeline.snapshot("postal_directory", results)
     return results

@@ -12,6 +12,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, Response, Uploa
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.exc import IntegrityError
 
+from ocr_platform.observability import timeline
 from ocr_platform.api import schemas
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import configure_logging, get_logger
@@ -98,6 +99,7 @@ def _resolve_initial_profile_id(requested_document_type: str | None) -> str:
 def create_app() -> FastAPI:
     configure_logging()
     repository.init_db()
+    timeline.trace_store.start()
 
     settings = get_settings()
     app = FastAPI(
@@ -297,7 +299,9 @@ def create_app() -> FastAPI:
                 )
 
         try:
-            publish_ingest_job(IngestJob(pipeline_run_id=pipeline_run_id, attempt=0))
+            with timeline.scope(pipeline_run_id, document=document_id):
+                timeline.event("accepted", private={"document_id": document_id})
+                publish_ingest_job(IngestJob(pipeline_run_id=pipeline_run_id, attempt=0))
         except Exception as exc:
             with repository.get_session() as session:
                 run = session.get(models.PipelineRun, pipeline_run_id)
@@ -306,6 +310,8 @@ def create_app() -> FastAPI:
                     run.last_error = f"queue_publish_failed: {exc}"
                     run.finished_at = datetime.utcnow()
                     session.commit()
+            with timeline.scope(pipeline_run_id, document=document_id):
+                timeline.event("publish", "error")
             logger.exception("ingest_enqueue_failed", pipeline_run_id=pipeline_run_id)
             raise HTTPException(
                 status_code=503, detail="failed to enqueue pipeline run"
@@ -315,7 +321,6 @@ def create_app() -> FastAPI:
             "ingest_enqueued",
             document_id=document_id,
             pipeline_run_id=pipeline_run_id,
-            idempotency_key=idempotency_key,
             source_type=request.source_type,
             content_type=request.content_type,
             has_document_type=bool(request.document_type),
@@ -461,7 +466,9 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=409, detail="duplicate ingest detected")
 
         try:
-            publish_ingest_job(IngestJob(pipeline_run_id=pipeline_run_id, attempt=0))
+            with timeline.scope(pipeline_run_id, document=document_id):
+                timeline.event("accepted", private={"document_id": document_id})
+                publish_ingest_job(IngestJob(pipeline_run_id=pipeline_run_id, attempt=0))
         except Exception as exc:
             with repository.get_session() as session:
                 run = session.get(models.PipelineRun, pipeline_run_id)
@@ -470,6 +477,8 @@ def create_app() -> FastAPI:
                     run.last_error = f"queue_publish_failed: {exc}"
                     run.finished_at = datetime.utcnow()
                     session.commit()
+            with timeline.scope(pipeline_run_id, document=document_id):
+                timeline.event("publish", "error")
             logger.exception("ingest_enqueue_failed", pipeline_run_id=pipeline_run_id)
             raise HTTPException(
                 status_code=503, detail="failed to enqueue pipeline run"
@@ -479,7 +488,6 @@ def create_app() -> FastAPI:
             "ingest_uploaded",
             document_id=document_id,
             pipeline_run_id=pipeline_run_id,
-            idempotency_key=idempotency_key,
             source_type=source_type,
             content_type=content_type,
             file_size=len(content_bytes),

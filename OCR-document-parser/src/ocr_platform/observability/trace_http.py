@@ -1,0 +1,106 @@
+"""Instrument only the OCR clients. Never inspect auth headers, cookies or URL arguments."""
+from __future__ import annotations
+
+import json
+import math
+from contextlib import contextmanager
+from time import perf_counter
+
+from ocr_platform.config.settings import get_settings
+from ocr_platform.observability import timeline
+from ocr_platform.storage.trace_store import failure
+
+
+def _payload(data):
+    if isinstance(data, (str, bytes)):
+        try:
+            return json.loads(data)
+        except ValueError:
+            return data.decode(errors="replace") if isinstance(data, bytes) else data
+    return data
+
+
+def _metrics(body, model: str | None) -> dict:
+    usage = body.get("usage") if isinstance(body, dict) else None
+    if not isinstance(usage, dict):
+        return {}
+    result = {}
+    for key, first, second in (("tokens_in", "prompt_tokens", "input_tokens"),
+                                ("tokens_out", "completion_tokens", "output_tokens")):
+        number = usage.get(first, usage.get(second))
+        if type(number) is int and 0 <= number < 2**40:
+            result[key] = number
+    try:
+        rates = json.loads(get_settings().trace_prices_json or "{}").get(model)
+        if rates and len(result) == 2:
+            cost = (result["tokens_in"] * float(rates["input"]) +
+                    result["tokens_out"] * float(rates["output"])) / 1_000_000
+            if math.isfinite(cost) and cost >= 0:
+                result["cost_usd"] = cost
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        pass
+    return result
+
+
+@contextmanager
+def exchange(service: str, request_body):
+    if not timeline.active():
+        yield []
+        return
+    with timeline.stage("external_call"):
+        model = None
+        try:
+            data = _payload(request_body())
+            model = data.get("model") if isinstance(data, dict) else None
+            timeline.event("request", private={"service": service, "body": data})
+        except Exception as exc:
+            failure("request", exc)
+            timeline.event("request", "missing")
+        result = []
+        started = perf_counter()
+        try:
+            yield result
+        except BaseException as exc:
+            timeline.event("response", "error", private={"error": type(exc).__name__},
+                           http_ms=round((perf_counter() - started) * 1000, 2))
+            raise
+        try:
+            response = result[0]
+            status = response.status_code
+            body = _payload(response.content)
+            timeline.event("response", "ok" if 200 <= status < 300 else "rejected",
+                           private={"body": body, "service": service}, http_status=status,
+                           http_ms=round((perf_counter() - started) * 1000, 2), **_metrics(body, model))
+        except Exception as exc:
+            failure("response", exc)
+            timeline.event("response", "missing")
+
+
+def instrument(client, service: str, *, asynchronous: bool = False):
+    """Wrap send on this instance so SDK retries are visible, including timeouts."""
+    if not timeline.active() or not hasattr(client, "send"):
+        return client
+    send = client.send
+
+    def sync_send(request, *args, **kwargs):
+        with exchange(service, lambda: request.content) as result:
+            response = send(request, *args, **kwargs)
+            result.append(response)
+            return response
+
+    async def async_send(request, *args, **kwargs):
+        with exchange(service, lambda: request.content) as result:
+            response = await send(request, *args, **kwargs)
+            result.append(response)
+            return response
+
+    client.send = async_send if asynchronous else sync_send
+    return client
+
+
+def lookup(method, url, **kwargs):
+    service = "dadata" if url.startswith("https://suggestions.dadata.ru/") else "web_search"
+    with exchange(service, lambda: kwargs.get("json", kwargs.get("data"))) as result:
+        response = method(url, **kwargs)
+        result.append(response)
+        return response
