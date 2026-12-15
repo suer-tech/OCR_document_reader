@@ -50,15 +50,16 @@ def _fetch_page_text(url: str, timeout: int = 8) -> str | None:
     return None
 
 
-def dadata_party_suggestions(creditor_name: str) -> list[dict]:
+def dadata_party_suggestions(creditor_name: str, *, by_inn: bool = False) -> list[dict]:
     """Return structured party suggestions so callers can check the legal name."""
     from ocr_platform.config.settings import get_settings
 
     api_key = get_settings().dadata_api_key
     if not api_key:
         return []
+    method = "findById" if by_inn else "suggest"
     response = trace_http.lookup(requests.post,
-        "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/party",
+        f"https://suggestions.dadata.ru/suggestions/api/4_1/rs/{method}/party",
         json={"query": creditor_name},
         headers={"Accept": "application/json", "Authorization": f"Token {api_key}"},
         timeout=5,

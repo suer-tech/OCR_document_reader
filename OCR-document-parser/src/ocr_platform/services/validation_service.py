@@ -64,6 +64,14 @@ def profile_field_issues(
     fields: dict, profile_id: str | None = None, profile_config: dict[str, Any] | None = None,
 ) -> list[ValidationIssue]:
     issues = court_field_issues(fields)
+    if profile_id == "rtk":
+        for name in ("creditor", "creditor_inn"):
+            field = fields.get(name)
+            if isinstance(field, dict) and field.get("validation_issue"):
+                issues.append(ValidationIssue(
+                    code="rtk_identity_requires_review", field_name=name,
+                    message=field["validation_issue"], severity="error",
+                ))
     if profile_id in PASSPORT_PROFILES:
         issues.extend(passport_field_issues(fields, profile_id, profile_config))
     if profile_id == "bankruptcy_application":
@@ -109,6 +117,8 @@ def review_requirement(overall: float | None, issues: list[ValidationIssue]) -> 
     if any(issue.code == COURT_ISSUE_CODE for issue in issues):
         return True, "court_field_requires_review"
     for issue in issues:
+        if issue.code == "rtk_identity_requires_review":
+            return True, issue.code
         if issue.code == "required_field_retry_exhausted":
             return True, issue.code
         if issue.code == "bankruptcy_application_requires_review":
@@ -174,6 +184,8 @@ def validate_fields(
             "inclusion_date", "creditor", "secured_by_pledge"}]
 
     for name in required_fields:
+        if any(issue.code == "rtk_identity_requires_review" and issue.field_name == name for issue in issues):
+            continue
         if name not in fields or fields[name].get("value") in (None, "", []):
             issues.append(
                 ValidationIssue(

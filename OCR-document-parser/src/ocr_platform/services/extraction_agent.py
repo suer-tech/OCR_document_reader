@@ -10,14 +10,11 @@ from pathlib import Path
 from copy import deepcopy
 from typing import Any, Dict, Literal
 
-from bs4 import BeautifulSoup
-import requests
-from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UsageLimitExceeded
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.services.agent_limits import BoundedAgent as Agent
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.rtk3_claims import format_claimed_amount
@@ -28,10 +25,42 @@ from ocr_platform.services.court_decision_additional import (
 from langfuse import observe as _observe
 from langfuse._client.get_client import get_client as _get_lf_client
 
+from ocr_platform.services.agent_tools import (
+    search_creditor_inn,
+    search_creditor_name,
+    search_postal_index_by_address,
+    _search_by_inn,
+)
+from pydantic_ai.models.openai import OpenAIModel, OpenAIAgentModel
+from pydantic_ai.models import check_allow_model_requests
+from openai import NOT_GIVEN
+from ocr_platform.config.settings import get_settings
+from pydantic_ai.models import Model, AgentModel
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ModelRequest,
+    SystemPromptPart,
+    UserPromptPart,
+    ToolReturnPart,
+    RetryPromptPart,
+)
+from pydantic_ai.usage import Usage
+from pydantic_ai.tools import ToolDefinition
+import contextvars
+from ocr_platform.observability.langfuse_prompts import (
+    get_extraction_system_prompt,
+    get_company_name_extraction_prompt,
+    get_company_comparison_prompt,
+    get_vision_fallback_prompt,
+    get_field_instruction,
+)
+from pydantic_ai.settings import ModelSettings
+
 logger = get_logger(__name__)
 
 # Pydantic schemas for structured outputs
-from pydantic import Field
 
 
 class CreditorResult(BaseModel):
@@ -75,46 +104,16 @@ class GroundsResult(BaseModel):
 
 class TaxCreditorHeaderResult(BaseModel):
     creditor_header: str | None = Field(
-        description="Наименование налоговой из шапки документа или null"
+        description="Дословное имя или наименование кредитора из шапки документа или null"
     )
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str
 
 
 class RtkCombinedResult(BaseModel):
-    creditor_inn: str | None = Field(
-        description="ИНН кредитора (10 или 12 цифр), либо null"
-    )
-    creditor_inn_confidence: float = Field(ge=0.0, le=1.0)
-    creditor_inn_reasoning: str
-
-    commitments_count: int | None = Field(
-        description="Количество отдельных обязательств/договоров, или null"
-    )
-    amounts: list[float] | None = Field(
-        description="Список сумм для каждого обязательства, или null"
-    )
-    claims_amount_confidence: float = Field(ge=0.0, le=1.0)
-    claims_amount_reasoning: str
-
-    has_text_distortions: bool = Field(
-        description="True, если текст документа содержит искажения/ошибки OCR, из-за которых суммы или другие цифры могут быть прочитаны неверно. False, если текст чёткий и все суммы читаются однозначно."
-    )
-
-    grounds: str | None = Field(
-        description="Точное значение из списка допустимых оснований, либо null"
-    )
-    grounds_confidence: float = Field(ge=0.0, le=1.0)
-    grounds_reasoning: str
-
-
-class RtkTaxCombinedResult(BaseModel):
-    creditor_header: str | None = Field(
-        description="Наименование налоговой из шапки документа или null"
-    )
+    creditor_header: str | None = Field(description="Кредитор дословно из шапки документа или null")
     creditor_header_confidence: float = Field(ge=0.0, le=1.0)
     creditor_header_reasoning: str
-
     creditor_inn: str | None = Field(
         description="ИНН кредитора (10 или 12 цифр), либо null"
     )
@@ -139,6 +138,10 @@ class RtkTaxCombinedResult(BaseModel):
     )
     grounds_confidence: float = Field(ge=0.0, le=1.0)
     grounds_reasoning: str
+
+
+class RtkTaxCombinedResult(RtkCombinedResult):
+    """ФНС указывается с номером и регионом подразделения."""
 
 
 class Rtk2Result(BaseModel):
@@ -476,13 +479,6 @@ PassportResult = PassportMainResult
 # Alias for backwards compatibility with tests
 FieldResult = GenericFieldResult
 
-from ocr_platform.services.agent_tools import (
-    search_creditor_inn,
-    search_creditor_name,
-    search_postal_index_by_address,
-    _search_by_inn,
-)
-
 
 def _extract_motivating_part(text: str) -> str | None:
     from ocr_platform.services.court_decision_sections import extract_motivating_part
@@ -521,12 +517,6 @@ def _clean_llm_string(s: str | None) -> str | None:
         s = new_s
 
     return s
-
-
-from pydantic_ai.models.openai import OpenAIModel, OpenAIAgentModel
-from pydantic_ai.models import check_allow_model_requests
-from openai import NOT_GIVEN
-from ocr_platform.config.settings import get_settings
 
 
 class CustomOpenAIAgentModel(OpenAIAgentModel):
@@ -609,21 +599,6 @@ class CustomOpenAIModel(OpenAIModel):
             allow_text_result,
             tools,
         )
-
-
-from pydantic_ai.models import Model, AgentModel
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelResponse,
-    TextPart,
-    ModelRequest,
-    SystemPromptPart,
-    UserPromptPart,
-    ToolReturnPart,
-    RetryPromptPart,
-)
-from pydantic_ai.usage import Usage
-from pydantic_ai.tools import ToolDefinition
 
 
 class OpenCodeCLIAgentModel(AgentModel):
@@ -820,8 +795,6 @@ class OpenCodeCLIModel(Model):
         return self.model_name
 
 
-import contextvars
-
 _active_model: contextvars.ContextVar["Model"] = contextvars.ContextVar(
     "_active_model",
 )
@@ -928,7 +901,6 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
     reasoning_effort = llm_cfg.get("reasoning_effort")
 
     if provider == "router_ai":
-        from pydantic_ai.models.openai import OpenAIModel as PydanticOpenAIModel
         import httpx
         from openai import AsyncOpenAI
 
@@ -963,7 +935,6 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
             openai_client=async_openai_client,
         )
     elif provider == "openrouter":
-        from pydantic_ai.models.openai import OpenAIModel as PydanticOpenAIModel
         import httpx
         from openai import AsyncOpenAI
 
@@ -991,7 +962,6 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
             openai_client=async_openai_client,
         )
     elif provider == "yandex_studio":
-        from pydantic_ai.models.openai import OpenAIModel as PydanticOpenAIModel
         import httpx
         from openai import AsyncOpenAI
 
@@ -1132,17 +1102,9 @@ class DynamicModel(Model):
 model = DynamicModel()
 
 # Agents definitions
-from ocr_platform.observability.langfuse_prompts import (
-    get_extraction_system_prompt,
-    get_company_name_extraction_prompt,
-    get_company_comparison_prompt,
-    get_vision_fallback_prompt,
-    get_field_instruction,
-)
 
 SYSTEM_PROMPT = get_extraction_system_prompt()
 
-from pydantic_ai.settings import ModelSettings
 
 default_settings = ModelSettings(temperature=0.5, timeout=180.0)
 
@@ -1224,7 +1186,7 @@ agent_grounds = Agent(
     model_settings=default_settings,
 )
 
-agent_tax_creditor = Agent(
+agent_rtk_header = Agent(
     model,
     deps_type=str,
     result_type=TaxCreditorHeaderResult,
@@ -1305,14 +1267,8 @@ agent_rtk3_claims = Agent(
     model_settings=default_settings,
 )
 
-# agent_rtk2_combined intentionally has no tools -- Opredelenie docs do not require web search
-# Attach tools to combined agents
-agent_rtk_combined.tool(search_creditor_inn)
-agent_rtk_combined.tool(search_creditor_name)
-
-agent_rtk_tax_combined.tool(search_creditor_inn)
-agent_rtk_tax_combined.tool(search_creditor_name)
-
+# RTK resolves identity after extraction. Search tools here would force an
+# unverified registry response into the document-reading context.
 agent_court_decision_combined.tool(search_creditor_inn)
 agent_court_decision_combined.tool(search_creditor_name)
 
@@ -1471,6 +1427,11 @@ async def run_agent_extraction(
                     continue
                 for name in merge_missing(result, candidate, pending):
                     result[name]["empty_field_retries"] = retry
+        if (profile_id == "rtk" and {"creditor", "creditor_inn"} <= fields_config.keys()
+                and not _vision_fallback_used):
+            from ocr_platform.services.rtk_identity import verify_creditor
+
+            await verify_creditor(result.get("_raw_text") or text, result)
         if profile_id == "rtk2":
             from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results
 
@@ -1481,6 +1442,16 @@ async def run_agent_extraction(
         _active_model.reset(token)
         _active_temperature.reset(temp_token)
         _active_max_tokens.reset(max_tokens_token)
+
+
+def _rtk_parties(results, data, source):
+    for field, attr in (("creditor", "creditor_header"), ("creditor_inn", "creditor_inn")):
+        results[field] = {
+            "value": getattr(data, attr),
+            "confidence": getattr(data, attr + "_confidence"),
+            "reasoning": getattr(data, attr + "_reasoning"),
+            "source": source,
+        }
 
 
 async def _run_agent_extraction_impl(
@@ -1519,18 +1490,16 @@ async def _run_agent_extraction_impl(
             ordered_fields.insert(0, "creditor_inn")
 
     if profile_id == "rtk" and not is_tax_document:
-        combined_fields = ["creditor_inn", "claims_amount", "grounds"]
+        combined_fields = ["creditor", "creditor_inn", "claims_amount", "grounds"]
         if all(f in fields_config for f in combined_fields):
             logger.info(
                 "Executing combined RTK extraction for creditor_inn, claims_amount, grounds."
             )
             combined_prompt_parts = []
             for f in combined_fields:
-                f_instruction = get_field_instruction(
-                    profile_id,
-                    f,
-                    default=fields_config[f].get("prompt_instruction", ""),
-                )
+                f_instruction = fields_config[f].get("prompt_instruction", "")
+                if f not in {"creditor", "creditor_inn"}:
+                    f_instruction = get_field_instruction(profile_id, f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
             combined_prompt = (
@@ -1564,19 +1533,7 @@ async def _run_agent_extraction_impl(
                         await asyncio.sleep(15)
 
             if combined_data:
-                # 1. Store creditor_inn
-                inn_val = None
-                if combined_data.creditor_inn:
-                    inn_match = re.search(r"\d{10,12}", str(combined_data.creditor_inn))
-                    inn_val = (
-                        inn_match.group(0) if inn_match else combined_data.creditor_inn
-                    )
-                results["creditor_inn"] = {
-                    "value": inn_val,
-                    "confidence": combined_data.creditor_inn_confidence,
-                    "reasoning": combined_data.creditor_inn_reasoning,
-                    "source": "rtk_combined",
-                }
+                _rtk_parties(results, combined_data, "rtk_combined")
 
                 # 2. Store claims_amount
                 amt_val = None
@@ -1726,11 +1683,9 @@ async def _run_agent_extraction_impl(
             )
             combined_prompt_parts = []
             for f in tax_combined_fields:
-                f_instruction = get_field_instruction(
-                    profile_id or "rtk",
-                    f,
-                    default=fields_config[f].get("prompt_instruction", ""),
-                )
+                f_instruction = fields_config[f].get("prompt_instruction", "")
+                if f not in {"creditor", "creditor_inn"}:
+                    f_instruction = get_field_instruction(profile_id, f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
             combined_prompt = (
@@ -1766,24 +1721,7 @@ async def _run_agent_extraction_impl(
                         await asyncio.sleep(15)
 
             if combined_data:
-                results["creditor"] = {
-                    "value": combined_data.creditor_header,
-                    "confidence": combined_data.creditor_header_confidence,
-                    "reasoning": combined_data.creditor_header_reasoning,
-                    "source": "rtk_tax_combined",
-                }
-                inn_val = None
-                if combined_data.creditor_inn:
-                    inn_match = re.search(r"\d{10,12}", str(combined_data.creditor_inn))
-                    inn_val = (
-                        inn_match.group(0) if inn_match else combined_data.creditor_inn
-                    )
-                results["creditor_inn"] = {
-                    "value": inn_val,
-                    "confidence": combined_data.creditor_inn_confidence,
-                    "reasoning": combined_data.creditor_inn_reasoning,
-                    "source": "rtk_tax_combined",
-                }
+                _rtk_parties(results, combined_data, "rtk_tax_combined")
                 amt_val = None
                 if (
                     combined_data.commitments_count is not None
@@ -2467,7 +2405,6 @@ async def _run_agent_extraction_impl(
         ]:
             from ocr_platform.services.court_decision_legacy_rules import (
                 extract_case_number,
-                extract_decision_date,
                 extract_procedure_end_date_with_meta,
                 extract_early_report_deadline,
             )
@@ -2596,126 +2533,26 @@ async def _run_agent_extraction_impl(
             )
 
             try:
-                if is_tax_document and field_name == "creditor_inn":
-                    creditor_name = results.get("creditor", {}).get("value")
-                    if creditor_name:
-                        logger.info(
-                            f"Tax document detected. Injecting creditor_name '{creditor_name}' into creditor_inn prompt"
-                        )
-                        base_prompt = f"ВНИМАНИЕ! Для данного документа мы уже определили точное наименование кредитора (налогового органа): '{creditor_name}'.\nТы ОБЯЗАН использовать именно это наименование '{creditor_name}' для вызова инструмента search_creditor_inn, чтобы найти его ИНН в интернете.\n\n{base_prompt}"
-                        # Allow to fall through to normal LLM extraction
-
+                if profile_id == "rtk" and field_name == "creditor_inn":
+                    # When combined extraction failed, verification can still
+                    # read labelled requisites after recovering the header.
+                    results[field_name] = {"value": None, "confidence": 0.0, "source": "rtk_document"}
+                    continue
+                if profile_id == "rtk" and field_name == "creditor":
+                    instruction = field_def.get("prompt_instruction", "")
+                    response = await agent_rtk_header.run(
+                        f"{instruction}\nDocument Text:\n{field_input_text}",
+                        deps=text,
+                        model_settings=_active_model_settings(),
+                    )
+                    results[field_name] = {
+                        "value": response.data.creditor_header,
+                        "confidence": response.data.confidence,
+                        "reasoning": response.data.reasoning,
+                        "source": "rtk_header",
+                    }
+                    continue
                 if field_name == "creditor":
-                    if profile_id == "rtk" and not is_tax_document:
-                        known_inn = results.get("creditor_inn", {}).get("value")
-                        val = None
-                        confidence = 0.0
-                        reasoning = ""
-                        if known_inn:
-                            cleaned_inn = "".join(
-                                c for c in str(known_inn) if c.isdigit()
-                            )
-                            if len(cleaned_inn) in (10, 12):
-                                logger.info(
-                                    f"Custom creditor extraction for RTK non-tax document. Using INN: {cleaned_inn}"
-                                )
-                                web_search_text = (
-                                    await asyncio.wait_for(
-                                        asyncio.to_thread(_search_by_inn, cleaned_inn),
-                                        timeout=25,
-                                    )
-                                    or "Company name not found"
-                                )
-
-                                prompt_tmpl = field_def.get(
-                                    "prompt_instruction_inn_web_search"
-                                )
-                                if prompt_tmpl:
-                                    prompt = prompt_tmpl.format(
-                                        inn=cleaned_inn, web_search_text=web_search_text
-                                    )
-                                else:
-                                    prompt = (
-                                        f"Выдели официальное наименование кредитора/организации по ИНН: {cleaned_inn} исключительно на основе результатов интернет-поиска.\n\n"
-                                        f"Результаты поиска в интернете:\n{web_search_text}\n\n"
-                                        f"ВНИМАНИЕ! Не используй текст самого судебного документа, извлеки имя строго по результатам поиска.\n"
-                                        f"Примени стандартные правила сокращения организационно-правовой формы (например, ООО, ПАО, АО, ПКО и др.), но не сокращай само название.\n"
-                                        f"Заполни поля схемы CompanyNameResult:\n"
-                                        f"- company_name: итоговое официальное наименование с сокращенной организационно-правовой формой\n"
-                                        f"- reasoning: краткое объяснение, из каких строк поиска взято наименование\n"
-                                    )
-                                try:
-                                    result = await company_name_extraction_agent.run(
-                                        prompt
-                                    )
-                                    data = result.data
-                                    val = _clean_llm_string(data.company_name)
-                                    confidence = 0.9 if val else 0.0
-                                    reasoning = f"{data.reasoning} | Extracted directly from web search results by INN {cleaned_inn} without reading document text."
-                                except UsageLimitExceeded:
-                                    raise
-                                except Exception as e:
-                                    logger.warning(
-                                        f"Custom creditor extraction failed: {e}"
-                                    )
-                                    val = None
-                                    confidence = 0.0
-                                    reasoning = f"Failed custom extraction: {e}"
-
-                                results[field_name] = {
-                                    "value": val,
-                                    "confidence": confidence,
-                                    "reasoning": reasoning,
-                                    "source": "inn_web_search_only",
-                                }
-                                continue
-
-                    if is_tax_document:
-                        prompt_instruction = get_field_instruction(
-                            profile_id or "rtk",
-                            "creditor_header",
-                            default="""МЕТОДОЛОГИЯ АНАЛИЗА (SGR / Step-by-Step Reasoning):
-      Сначала выполни пошаговые рассуждения в поле "reasoning" строго следуя шагам:
-      1. Шаг 1: Найди полное наименование и номер межрайонной налоговой инспекции в шапке документа. Обрати внимание что при наличии номера инспекции обзательно нужно найти к какому городу или области относится эта инспекция (например "МЕЖРАЙОННАЯ ИНСПЕКЦИЯ ФЕДЕРАЛЬНОЙ НАЛОГОВОЙ СЛУЖБЫ № 8 ПО САРАТОВСКОЙ ОБЛАСТИ").
-      2. Шаг 2. Верни значение в поле creditor_header, оцени confidence.""",
-                        )
-                        base_prompt = f"Instruction: {prompt_instruction}\n\nDocument Text:\n{text[:10000]}"
-
-                        agent = agent_tax_creditor
-                        max_attempts = 3 if field_def.get("required") is True else 1
-                        val = None
-                        confidence = 0.0
-                        reasoning = ""
-                        for attempt in range(1, max_attempts + 1):
-                            try:
-                                result = await agent.run(
-                                    base_prompt,
-                                    deps=text,
-                                    model_settings=_active_model_settings(),
-                                )
-                                val = result.data.creditor_header
-                                confidence = result.data.confidence
-                                reasoning = result.data.reasoning
-                                break
-                            except UsageLimitExceeded:
-                                raise
-                            except Exception as e:
-                                logger.warning(
-                                    f"LLM extraction attempt {attempt} failed for tax creditor: {e}"
-                                )
-                                if attempt == max_attempts:
-                                    raise e
-                                if attempt == 2:
-                                    await asyncio.sleep(15)
-
-                        results[field_name] = {
-                            "value": _clean_llm_string(val),
-                            "confidence": confidence,
-                            "reasoning": reasoning,
-                            "source": "llm_tax",
-                        }
-                        continue
-
                     # Передаем найденный ИНН в промпт для поля кредитора
                     known_inn = results.get("creditor_inn", {}).get("value")
                     if known_inn:
@@ -2901,200 +2738,6 @@ async def _run_agent_extraction_impl(
                                 if creditor_attempt < CREDITOR_RETRIES:
                                     continue
                             break
-
-                    if (
-                        (not val or val == "Ошибка распознавания")
-                        and profile_id == "rtk"
-                        and not is_tax_document
-                        and field_def.get("required") is True
-                        and (profile_config or {}).get("models", {}).get("llm_extraction", {}).get("provider") != "router_ai"
-                    ):
-                        logger.info(
-                            "Creditor not found or recognition error. Initiating fallback search for INN and creditor."
-                        )
-                        inn_fallback_prompt = (
-                            "Поищи актуальный ИНН в тексте документа еще раз. "
-                            "Рекомендуется использовать инструмент search_creditor_inn передав в него имя кредитора/заявителя."
-                        )
-                        max_attempts = 3 if field_def.get("required") is True else 1
-                        new_inn_val = None
-                        for attempt in range(1, max_attempts + 1):
-                            try:
-                                inn_result = await agent_creditor_inn.run(
-                                    f"Instruction: {inn_fallback_prompt}\n\nDocument Text:\n{text[:10000]}",
-                                    deps=text,
-                                    model_settings=_active_model_settings(),
-                                )
-                                new_inn = inn_result.data.INN
-                                if new_inn:
-                                    inn_match = re.search(r"\d{10,12}", str(new_inn))
-                                    new_inn_val = (
-                                        inn_match.group(0) if inn_match else new_inn
-                                    )
-                                    if new_inn_val:
-                                        logger.info(
-                                            f"Fallback extracted new INN: {new_inn_val}"
-                                        )
-                                        results["creditor_inn"] = {
-                                            "value": new_inn_val,
-                                            "confidence": inn_result.data.confidence,
-                                            "reasoning": inn_result.data.reasoning
-                                            + " | fallback search",
-                                            "source": "rtk_fallback_inn",
-                                        }
-                                break
-                            except UsageLimitExceeded:
-                                raise
-                            except Exception as e:
-                                logger.warning(
-                                    f"Fallback INN extraction attempt {attempt} failed: {e}"
-                                )
-                                if attempt == max_attempts:
-                                    logger.error(
-                                        "Fallback INN extraction completely failed."
-                                    )
-                                elif attempt == 2:
-                                    await asyncio.sleep(15)
-
-                        if new_inn_val:
-                            fallback_creditor_prompt = (
-                                f"ВНИМАНИЕ! Найден уточненный ИНН кредитора: {new_inn_val}\n"
-                                f"Используй этот ИНН для вызова инструмента search_creditor_name.\n\n"
-                                f"Дождись ответа от инструмента и запиши полученное официальное наименование в поле 'creditor_final'.\n\n"
-                                f"Ни в коем случае не возвращай null!\n\n"
-                                f"Instruction: {field_def.get('prompt_instruction', '')}\n\nDocument Text:\n{text[:10000]}"
-                            )
-                            for attempt in range(1, max_attempts + 1):
-                                try:
-                                    cred_res = await agent_creditor.run(
-                                        fallback_creditor_prompt,
-                                        deps=text,
-                                        model_settings=_active_model_settings(),
-                                    )
-                                    data = cred_res.data
-
-                                    tool_called = False
-                                    for attempt_cred in range(1, 4):
-                                        if attempt_cred > 1:
-                                            await asyncio.sleep(15)
-                                        try:
-                                            cred_res = await agent_creditor.run(
-                                                retry_prompt,
-                                                deps=text,
-                                                model_settings=_active_model_settings(),
-                                            )
-                                            data = cred_res.data
-                                        except UsageLimitExceeded:
-                                            raise
-                                        except Exception:
-                                            pass
-
-                                    tool_called = False
-                                    try:
-                                        for msg in cred_res.all_messages():
-                                            if hasattr(msg, "parts"):
-                                                for part in msg.parts:
-                                                    if (
-                                                        hasattr(part, "tool_name")
-                                                        and getattr(part, "tool_name")
-                                                        == "search_creditor_name"
-                                                    ):
-                                                        tool_called = True
-                                    except UsageLimitExceeded:
-                                        raise
-                                    except Exception:
-                                        pass
-
-                                    if not tool_called:
-                                        cleaned_inn = "".join(
-                                            c for c in str(new_inn_val) if c.isdigit()
-                                        )
-                                        if len(cleaned_inn) in (10, 12):
-                                            logger.info(
-                                                f"Fallback LLM hallucinated. Forcing manual call for INN: {cleaned_inn}"
-                                            )
-                                            tool_result_text = (
-                                                await asyncio.wait_for(
-                                                    asyncio.to_thread(
-                                                        _search_by_inn, cleaned_inn
-                                                    ),
-                                                    timeout=25,
-                                                )
-                                                or "Company name not found"
-                                            )
-                                            forced_prompt = (
-                                                f"{fallback_creditor_prompt}\n\n"
-                                                f"ВНИМАНИЕ! Ты проигнорировал требование вызвать инструмент поиска имени по ИНН. Я вызвал его принудительно.\n"
-                                                f"Результат поиска по ИНН {cleaned_inn}:\n{tool_result_text}\n"
-                                                f"Учитывая эти данные поиска, извлеки корректное официальное наименование кредитора и верни JSON."
-                                            )
-                                            cred_res = await agent_creditor.run(
-                                                forced_prompt, deps=text
-                                            )
-                                            data = cred_res.data
-
-                                    val = _clean_llm_string(data.creditor_final)
-                                    confidence = data.confidence
-                                    reasoning = data.reasoning + " | fallback retry"
-
-                                    if val:
-                                        cleaned_inn = "".join(
-                                            c for c in str(new_inn_val) if c.isdigit()
-                                        )
-                                        if len(cleaned_inn) in (10, 12):
-                                            web_search_text = await asyncio.wait_for(
-                                                asyncio.to_thread(
-                                                    _search_by_inn, cleaned_inn
-                                                ),
-                                                timeout=25,
-                                            )
-                                            if web_search_text:
-                                                web_company_name = await extract_company_name_from_search(
-                                                    cleaned_inn, web_search_text
-                                                )
-                                                if web_company_name:
-                                                    web_company_name = (
-                                                        _clean_llm_string(
-                                                            web_company_name
-                                                        )
-                                                    )
-                                                    comp_res = (
-                                                        await compare_company_names(
-                                                            val, web_company_name
-                                                        )
-                                                    )
-                                                    if comp_res.is_same:
-                                                        logger.info(
-                                                            f"Fallback match: '{val}' and '{web_company_name}'"
-                                                        )
-                                                    elif (
-                                                        comp_res.difference_type
-                                                        == "minor"
-                                                    ):
-                                                        logger.info(
-                                                            f"Fallback minor diff. Replacing '{val}' with '{web_company_name}'"
-                                                        )
-                                                        val = web_company_name
-                                                    else:
-                                                        logger.warning(
-                                                            f"Fallback critical mismatch: doc='{val}', web='{web_company_name}'."
-                                                        )
-                                                        val = "Ошибка распознавания"
-                                                        confidence = 0.0
-                                                        reasoning = f"{reasoning} | CRITICAL MISMATCH with registry for INN {cleaned_inn} (internet: {web_company_name})."
-                                    break
-                                except UsageLimitExceeded:
-                                    raise
-                                except Exception as e:
-                                    logger.warning(
-                                        f"Fallback creditor attempt {attempt} failed: {e}"
-                                    )
-                                    if attempt == max_attempts:
-                                        logger.error(
-                                            "Fallback creditor completely failed."
-                                        )
-                                    elif attempt == 2:
-                                        await asyncio.sleep(15)
 
                 elif field_name == "claims_amount":
                     agent = agent_claims_amount
@@ -3341,7 +2984,7 @@ async def _run_agent_extraction_impl(
     creditor_inn_info = results.get("creditor_inn")
     creditor_info = results.get("creditor")
 
-    if "creditor_inn" in fields_config and creditor_info and creditor_info.get("value"):
+    if profile_id != "rtk" and "creditor_inn" in fields_config and creditor_info and creditor_info.get("value"):
         inn_val = creditor_inn_info.get("value") if creditor_inn_info else None
         if not inn_val:
             cred_name = creditor_info.get("value")
@@ -3368,7 +3011,7 @@ async def _run_agent_extraction_impl(
                         "reasoning": f"Forced internet search by creditor name '{cred_name}' yielded no results.",
                         "source": "tool_fallback",
                     }
-                    logger.info(f"Fallback search for INN returned no valid results.")
+                    logger.info("Fallback search for INN returned no valid results.")
             except UsageLimitExceeded:
                 raise
             except Exception as e:

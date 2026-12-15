@@ -199,6 +199,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     .first()
                 )
                 if (not direct_vision and not report_pages and existing_txt and existing_txt.text.strip()
+                        and (content_type != "pdf" or ocr_service.usable_pdf_text(existing_txt.text))
                         and not (initial_resolution and initial_resolution.profile_id == "bankruptcy_application")):
                     extracted_text = existing_txt.text
                     timeline.event("restored_text", private={"text_version": existing_txt.id})

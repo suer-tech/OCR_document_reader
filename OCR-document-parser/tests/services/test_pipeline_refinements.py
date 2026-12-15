@@ -1,15 +1,5 @@
 import pytest
-import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
-
-MINIMAL_PROFILE = {
-    "models": {
-        "llm_extraction": {
-            "provider": "opencode",
-            "model": "test-model",
-        }
-    }
-}
 
 from ocr_platform.services.extraction_agent import (
     run_agent_extraction,
@@ -20,6 +10,17 @@ from ocr_platform.services.extraction_agent import (
     CompanyComparisonResult,
 )
 from ocr_platform.services import extraction_agent
+
+
+MINIMAL_PROFILE = {
+    "models": {
+        "llm_extraction": {
+            "provider": "opencode",
+            "model": "test-model",
+        }
+    }
+}
+
 
 class MockPart:
     def __init__(self, tool_name):
@@ -235,47 +236,22 @@ async def test_creditor_verification_by_inn():
 
 
 @pytest.mark.asyncio
-async def test_rtk_creditor_uses_company_name_schema_for_inn_web_search():
-    fields_config = {
-        "creditor": {
-            "extraction_method": "llm_with_tools",
-            "prompt_instruction": "Extract creditor",
-            "prompt_instruction_inn_web_search": (
-                "Find company by INN {inn} from search results only.\n"
-                "Search results:\n{web_search_text}\n"
-                "Return CompanyNameResult with company_name and reasoning."
-            ),
-        },
-        "creditor_inn": {
-            "extraction_method": "llm_with_tools",
-            "prompt_instruction": "Extract INN",
-        },
-    }
-
-    mock_inn_run = AsyncMock(
-        return_value=make_mock_result(
-            CreditorInnResult(INN="7730233723", confidence=0.95, reasoning="inn found")
-        )
+async def test_rtk_individual_fallback_checks_document_before_registry(monkeypatch):
+    fields = {"creditor": {"extraction_method": "llm"}, "creditor_inn": {"extraction_method": "llm"}}
+    header = MagicMock(creditor_header="ООО Ромашка", confidence=0.8, reasoning="шапка")
+    run = AsyncMock(return_value=make_mock_result(header))
+    lookup = MagicMock(return_value=[{"value": "ООО Чужая", "data": {
+        "type": "LEGAL", "branch_type": "MAIN", "inn": "7707083893",
+    }}])
+    monkeypatch.setattr(extraction_agent.agent_rtk_header, "run", run)
+    monkeypatch.setattr("ocr_platform.services.rtk_identity.dadata_party_suggestions", lookup)
+    result = await run_agent_extraction(
+        "Кредитор: ООО Ромашка ИНН 7707083893", fields, profile_id="rtk", profile_config=MINIMAL_PROFILE
     )
-    mock_company_name_run = AsyncMock(
-        return_value=make_mock_result(
-            CompanyNameResult(company_name="OOO Romashka", reasoning="registry name")
-        )
-    )
-    mock_creditor_run = AsyncMock()
-
-    with patch.object(extraction_agent.agent_creditor_inn, "run", mock_inn_run), \
-         patch.object(extraction_agent.company_name_extraction_agent, "run", mock_company_name_run), \
-         patch.object(extraction_agent.agent_creditor, "run", mock_creditor_run), \
-         patch("ocr_platform.services.extraction_agent._search_by_inn", return_value="Registry Info: OOO Romashka"):
-
-        res = await run_agent_extraction("test text", fields_config, profile_id="rtk", profile_config=MINIMAL_PROFILE)
-
-    assert res["creditor_inn"]["value"] == "7730233723"
-    assert res["creditor"]["value"] == "OOO Romashka"
-    assert res["creditor"]["confidence"] == 0.9
-    mock_company_name_run.assert_awaited_once()
-    mock_creditor_run.assert_not_awaited()
+    assert result["creditor"]["value"] == "ООО Ромашка"
+    assert result["creditor_inn"]["confidence"] == 0.2
+    assert result["creditor_inn"]["validation_issue"]
+    lookup.assert_called_once_with("7707083893", by_inn=True)
 
 
 @pytest.mark.asyncio
@@ -304,6 +280,9 @@ async def test_rtk_combined_extraction():
     mock_combined_run = AsyncMock(
         return_value=make_mock_result(
             RtkCombinedResult(
+                creditor_header="ООО Ромашка",
+                creditor_header_confidence=0.93,
+                creditor_header_reasoning="шапка",
                 creditor_inn="7730233723",
                 creditor_inn_confidence=0.95,
                 creditor_inn_reasoning="inn found in combined",
@@ -319,22 +298,19 @@ async def test_rtk_combined_extraction():
         )
     )
 
-    mock_company_name_run = AsyncMock(
-        return_value=make_mock_result(
-            CompanyNameResult(company_name="OOO Romashka", reasoning="registry name")
-        )
-    )
-
+    lookup = MagicMock(return_value=[{"value": "ООО Ромашка", "data": {
+        "type": "LEGAL", "branch_type": "MAIN", "inn": "7730233723",
+    }}])
     with patch.object(extraction_agent.agent_rtk_combined, "run", mock_combined_run), \
-         patch.object(extraction_agent.company_name_extraction_agent, "run", mock_company_name_run), \
-         patch("ocr_platform.services.extraction_agent._search_by_inn", return_value="Registry Info: OOO Romashka"):
-
-        res = await run_agent_extraction("test text", fields_config, profile_id="rtk", profile_config=MINIMAL_PROFILE)
+         patch("ocr_platform.services.rtk_identity.dadata_party_suggestions", lookup):
+        res = await run_agent_extraction(
+            "Кредитор: ООО Ромашка ИНН 7730233723", fields_config, profile_id="rtk", profile_config=MINIMAL_PROFILE
+        )
 
     assert res["creditor_inn"]["value"] == "7730233723"
+    assert res["creditor_inn"]["source"] == "rtk_registry_verified"
     assert res["claims_amount"]["value"] == "150000.00"
     assert res["grounds"]["value"] == "кредитный договор"
-    assert res["creditor"]["value"] == "OOO Romashka"
-    
+    assert res["creditor"]["value"] == "ООО Ромашка"
     mock_combined_run.assert_awaited_once()
-    mock_company_name_run.assert_awaited_once()
+    lookup.assert_called_once_with("7730233723", by_inn=True)

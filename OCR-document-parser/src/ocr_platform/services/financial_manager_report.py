@@ -13,6 +13,7 @@ import re
 import pymupdf
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 
+from ocr_platform.services.ocr_service import damaged_pdf_layer
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID, extraction_config
 from ocr_platform.observability.logging import get_logger
@@ -63,6 +64,8 @@ def read_pdf(storage_path: str) -> list[ReportPage]:
             raise ValueError("Для отчёта нужен доступный для чтения PDF с минимум одной страницей.")
         for number, page in enumerate(pdf, 1):
             text = page.get_text(sort=True).strip()
+            if damaged_pdf_layer(text):
+                text = ""
             # A scanned table may coexist with a small searchable header on the same page.
             raster_area = sum((pymupdf.Rect(item["bbox"]) & page.rect).get_area()
                               for item in page.get_image_info())
