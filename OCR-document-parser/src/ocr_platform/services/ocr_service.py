@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
@@ -33,6 +34,37 @@ ContentType = Literal["pdf", "image", "text", "docx", "doc"]
 TESSERACT_LANG = "rus+eng"
 
 
+def damaged_pdf_layer(text: str) -> bool:
+    """Reject broken font mappings and Latin pseudo-OCR on Russian court pages."""
+    # Cached text can contain several pages without page delimiters.
+    return _damaged_fragment(text) or any(
+        _damaged_fragment(text[start:start + 256]) for start in range(0, len(text) - 128, 128)
+    )
+
+
+def usable_pdf_text(text: str) -> bool:
+    return any(char.isalpha() for char in text) and not damaged_pdf_layer(text)
+
+
+def _damaged_fragment(text: str) -> bool:
+    broken = len(re.findall(r"\(cid:\d+\)|[\ufffd\x00\ue000-\uf8ff]", text))
+    if broken >= 3 and broken * 50 >= len(text):
+        return True
+    letters = sum(c.isalpha() for c in text)
+    if letters < 30:
+        return False
+    russian = len(re.findall("[А-Яа-яЁё]", text))
+    if russian * 20 >= letters:
+        return False
+    # Keep ordinary foreign-language attachments. A corrupt Russian scan
+    # typically mixes cases and digits inside words or has no readable words.
+    words = re.findall(r"[A-Za-z0-9]{3,}", text)
+    mixed = sum(bool(re.search(r"[a-z][A-Z]|[a-zA-Z]\d[a-zA-Z]", word)) for word in words)
+    return mixed >= max(3, len(words) // 10) or (
+        letters >= 80 and sum(len(word) for word in words if word.isalpha()) < letters / 3
+    )
+
+
 def extract_text_from_pdf(file_path: str, *, skip_page_numbers: bool = False) -> str:
     """
     Пытается извлечь текст из PDF без OCR.
@@ -57,6 +89,8 @@ def extract_text_from_pdf(file_path: str, *, skip_page_numbers: bool = False) ->
                     )
                 else:
                     page_text = page.extract_text() or ""
+                if damaged_pdf_layer(page_text):
+                    return ""
                 text_parts.append(page_text)
         return "\n".join(text_parts).strip()
     except Exception as exc:
@@ -84,6 +118,8 @@ def extract_text_with_pymupdf(file_path: str) -> str:
         with pymupdf.open(path) as doc:
             for page in doc:
                 page_text = page.get_text() or ""
+                if damaged_pdf_layer(page_text):
+                    return ""
                 text_parts.append(page_text)
         return "\n".join(text_parts).strip()
     except Exception as exc:
@@ -247,7 +283,7 @@ def extract_text_at_ingest(
                 text = reader(file_path, skip_page_numbers=True)
             else:
                 text = reader(file_path)
-            if text.strip():
+            if usable_pdf_text(text):
                 logger.info(
                     "text_extraction_source", source=reader_source,
                     document_id=document_id, pipeline_run_id=pipeline_run_id,

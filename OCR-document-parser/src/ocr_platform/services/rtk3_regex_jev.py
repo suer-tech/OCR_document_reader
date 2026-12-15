@@ -499,6 +499,12 @@ async def _enrich_creditor_inn(fields: dict, text: str, tax_subject: str | None,
         if source.value and source.value != registry:
             reason += f" В акте указан ИНН {source.value}."
         fields["creditor_inn"] = _field(registry, quote=reason, route="dadata_party_registry")
+        if len(registry) == 12 and registry != source.value:
+            # A registration in the same name is not proof that this is the applicant.
+            fields["creditor_inn"].update(
+                confidence=0.2,
+                validation_issue="ИНН ИП найден по ФИО без подтверждения в акте. Требуется ручная сверка.",
+            )
     elif source.value:
         fields["creditor_inn"] = _field(source.value, quote=source.quote, route="document_creditor_inn")
     else:

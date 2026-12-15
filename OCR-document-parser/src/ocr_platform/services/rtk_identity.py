@@ -1,0 +1,292 @@
+"""Verify the applicant independently of RTK extraction. Never replace the signed name."""
+from __future__ import annotations
+
+import asyncio
+import re
+
+from requests.exceptions import RequestException
+
+from ocr_platform.observability import timeline
+from ocr_platform.services.agent_tools import dadata_party_suggestions
+from ocr_platform.services.rtk3_requisites import LEGAL_FORMS, TAX_OFFICE, private_or_mixed_subject, tax_identity
+
+CANDIDATE_CONFIDENCE = 0.20
+PARTY = r"\b(?:заявитель|кредитор|взыскатель|истец)\b"
+ROLE = re.compile(rf"{PARTY}(?:\s*\(\s*{PARTY}\s*\))?", re.I)
+NON_APPLICANT = (
+    r"(?:должни(?:к|ц)|ответчи|заемщи|поручител|представител|правопредшественник|залогодател|"
+    r"созаемщи|цедент|цессионари|третье лицо|заинтересованное лицо|получател|отправител|"
+    r"вкладчи|плательщи|контрагент|супруг|руководител|директор|судь[яи]|нотариус|владелец)\w*"
+)
+EXCLUDED = re.compile(
+    r"\b(?:первоначальн|бывш|предыдущ|прежн|исходн|первичн|управляющ)\w*\W*$"
+    r"|\b" + NON_APPLICANT + r"\W*$"
+)
+DETAILS = re.compile(
+    r"\b(?:инн|огрн(?:ип)?|кпп|снилс|паспорт\w*|адрес\w*|тел|телефон\w*|факс|почта(?!\s+банк)|e-?mail|"
+    r"ул|улица|дом(?=\s*№?\s*\d)|квартира|проспект|переулок|пер|шоссе|связной|юрист\w*|сотрудник\w*|исполнител\w*|куратор\w*|контакт\w*|директор\w*|место|прожива\w*|рождени\w*|счет|бик|доверенност\w*)\b"
+)
+BASIC_DETAILS = re.compile(r"\b(?:кпп|окпо|дата регистрации|дата рождения|год[а]? рождения|г\.\s*р\.|телефон|тел\.|снилс|паспорт)(?!\w)")
+ADDRESS = re.compile(r"^[\W\d]*(?:кпп\b[\W\d]*)?(?:юридический |почтовый )?(?:адрес\b|место нахождения\b|россия\b|рф(?=\s*,)|г\.)")
+
+OTHER = re.compile(
+    r"\b(?:" + NON_APPLICANT + r"|управляющ(?:ий|его|ему|им|ая(?!\s+компания))|в лице|по доверенности)\b", re.I
+)
+COMPANY = re.compile(r"^(?:ооо|ао|пао|нао|пко|банк|фгку|фгбу|мку|муп|гуп|фгуп|фку|публичное акционерное общество)\b")
+PERSON = re.compile(r"(?:ип )?[а-я-]+ [а-я-]+ [а-я-]+")
+# The record ends at another subject. Only accept numbers next to a label.
+REQUISITES = re.compile(r"\b(инн(?:\s*/\s*кпп)?|огрнип|огрн)[\W_]*(?:n[\W_]*)?([0-9]{10,15})(?!\w)")
+
+
+def _key(value: str) -> str:
+    value = " ".join(value.lower().replace("ё", "е").split())
+    for pattern, short in LEGAL_FORMS:
+        value = re.sub(pattern, short.lower(), value)
+    value = re.sub(r"\bиндивидуальный предприниматель\b", "ип", value)
+    return re.sub(r'[«»"“”„]', "", value).strip()
+
+
+def _mixed_name(name: str) -> bool:
+    # A conjunction within a single quoted brand is part of the name.
+    value = re.sub(r"\bг\.", "город", name.lower())
+    if re.fullmatch(r'[^«»"“”„]{1,60}[«"“„][^«»"“”„]+[»"”]', value):
+        value = re.sub(r'([«"“„][^«»"“”„]*)\bи\b(?=[^«»"“”„]*[»"”]$)', r"\1&", value)
+    return private_or_mixed_subject(value)
+
+
+def _same_name(expected: str, actual: str, personal: bool) -> bool:
+    if personal:
+        return expected.removeprefix("ип ") == actual.removeprefix("ип ")
+    return expected == actual or bool(tax_identity(expected) and tax_identity(expected) == tax_identity(actual))
+
+
+def _records(text: str, name: str) -> list[str]:
+    """Only keep occurrences in the applicant header, never another party's details."""
+    source = text[:10000]
+    # "От" is a role only at the start of a header line. Never treat
+    # references such as "договор от 01.01.2020" as a new applicant.
+    source = re.sub(r"(?im)^[ \t]*от\b[ \t]*[:–—-]?[ \t]*(?=[а-яё])", "Кредитор: ", source, count=1)
+    title = re.search(r"(?im)^[ \t]*заявление\b", source)
+    if title and ROLE.search(source[:title.start()]):
+        source = source[:title.start()]
+    header = _key(source)
+    # OCR may separate groups of digits inside a labelled identifier.
+    header = re.sub(r"(?<!\d)[0-9](?:\s*[0-9]){9,14}(?!\s*\d)",
+                    lambda m: re.sub(r"\s+", "", m[0]), header)
+    if re.search(r"\b(?:заявители|кредиторы|истцы|взыскатели)\s*(?:\([^)]{1,40}\)\s*)?[:—–-]", header):
+        return []
+    matches = list(ROLE.finditer(header))
+    labels = []
+    for m in matches:
+        if EXCLUDED.search(header[:m.start()]):
+            continue
+        after = header[m.end():].lstrip()
+        if not after or re.match(r"(?:просит|считает|обратил\w*|указывает|является|был|и|в|по)\b", after):
+            continue
+        # In prose "Заявитель направил должнику требование" is not a label.
+        person = re.match(r"(?:ип )?[а-я-]+ [а-я-]+ [а-я-]+(?:вич|вна|ична)\b", after)
+        if (after[0] in ":–—-" or COMPANY.match(after) or person or tax_identity(after)
+                or re.match(re.escape(name) + r"(?![\w-])", after)):
+            labels.append(m)
+    applicants = [m for m in labels if "заявитель" in m[0]]
+    explicit = applicants or labels
+    # Account for every labelled applicant, including names with a common prefix.
+    seen = set()
+    records = []
+    offset = 0
+    for match in re.finditer(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", header):
+        before = header[:match.start()]
+        role = None
+        if matches:
+            while offset < len(matches) and matches[offset].end() <= match.start():
+                offset += 1
+            if not offset:
+                # A company letterhead can precede a later mention of the role.
+                if explicit or before.strip() or matches[0].start() < 200 or not COMPANY.match(name):
+                    continue
+            else:
+                role = matches[offset - 1]
+                if role not in labels:
+                    continue
+                prefix = before[role.end():]
+                if len(prefix) > 80 or re.search(r"\w", prefix):
+                    continue
+        elif before.strip():
+            continue
+        tail = header[match.end():]
+        tail = OTHER.split(ROLE.split(tail, maxsplit=1)[0], maxsplit=1)[0]
+        if COMPANY.match(name) and re.match(r"[./–—-]\w", tail):
+            continue
+        if COMPANY.match(name) and re.match(r"[\s./–—-]+[\w№]", tail):
+            if not ADDRESS.match(tail) and not re.match(r"\s+(?:инн|кпп|огрн|окпо|дата регистрации|место|тел(?:ефон)?|факс|e-?mail|электронная почта|дело)\b", tail):
+                continue
+        # A second subject may follow the first applicant's requisites
+        # under a single label. Do not select either one from a list.
+        for join in re.finditer(r"\b(?:и|или|либо|совместно с|а также)\s+|[,;]\s*", tail):
+            rest = tail[join.end():]
+            if (COMPANY.match(rest) or re.match(r"(?:ип\b|[а-я-]+ [а-я-]+ [а-я-]+(?:вич|вна|ична)\b)", rest)):
+                if join[0][0].isalpha() or REQUISITES.search(tail[:join.start()]):
+                    return []
+        records.append(tail)
+        if role:
+            seen.add(role)
+    return records if set(explicit) <= seen else []
+
+
+def _numbers(records: list[str], personal: bool) -> tuple[set[str], set[str]]:
+    inns, ogrns = set(), set()
+    for tail in records:
+        # Do not silently drop a conflicting label after unfamiliar text.
+        labelled = list(REQUISITES.finditer(tail))
+        # One label can introduce a list. A nine-digit KPP cannot be an INN.
+        for label in labelled:
+            for token in re.finditer(r"\w+", tail[label.end():]):
+                value = token[0]
+                if value in {"и", "или", "либо", "кпп"} or re.fullmatch(r"[0-9]{9}", value):
+                    continue
+                if not re.fullmatch(r"[0-9]{10,15}", value):
+                    break
+                if value != label[2]:
+                    values = {label[2], value}
+                    return (values, ogrns) if label[1].startswith("инн") else (inns, values)
+        for kind, numbers in (("инн", inns), ("огрн", ogrns)):
+            values = {m[2] for m in labelled if m[1].startswith(kind)}
+            if len(numbers | values) > 1:
+                numbers.update(values)
+                return inns, ogrns
+        last = 0
+        for match in labelled:
+            # Reject an intervening name or role, even on the same line.
+            gap = re.sub(r"\b(?:тел(?:ефон)?\.?|факс)\s*[:–-]?\s*[\d()+ -]+", "", tail[last:match.start()])
+            gap = BASIC_DETAILS.sub("", gap)
+            gap = re.sub(r"\b(?:e-?mail|электронная почта)\s*[:–-]?\s*[\w.+-]+@[\w.-]+", "", gap)
+            if re.search(r"[а-яa-z]", gap) and (
+                not ADDRESS.match(gap)
+                or re.search(r"\b[а-я]\.\s*[а-я]\.|[а-я]+:\s*[а-я]+(?![а-я])", re.sub(r"\bадрес:", "", gap))
+                or re.search(r"\b(?:ооо|ао|пао|нао|ип|пко|банк|ифнс|[а-я]+(?:вич|вна|ична))\b", gap)
+            ):
+                break
+            label, digits = match.groups()
+            last = match.end()
+            if label.startswith("инн") and len(digits) == (12 if personal else 10):
+                inns.add(digits)
+            if label == ("огрнип" if personal else "огрн") and len(digits) == (15 if personal else 13):
+                ogrns.add(digits)
+    return inns, ogrns
+
+
+def _registry(query: str, by_inn: bool) -> list[dict]:
+    try:
+        return dadata_party_suggestions(query, by_inn=by_inn)
+    except (RequestException, ValueError):
+        return []
+
+
+def _candidates(rows: list[dict], key: str, personal: bool, ogrns: set[str]) -> tuple[set[str], set[str]]:
+    found, matched = set(), set()
+    for row in rows:
+        data = row.get("data")
+        if not isinstance(data, dict):
+            continue
+        inn = data.get("inn")
+        if not isinstance(inn, str) or not re.fullmatch(r"[0-9]{12}" if personal else r"[0-9]{10}", inn):
+            continue
+        found.add(inn)
+        if data.get("type") != ("INDIVIDUAL" if personal else "LEGAL"):
+            continue
+        names = data.get("name")
+        names = names if isinstance(names, dict) else {}
+        aliases = (row.get("value"), names.get("full_with_opf"), names.get("short_with_opf"))
+        if not any(_same_name(key, _key(n), personal) for n in aliases if isinstance(n, str)):
+            continue
+        if ogrns and (not isinstance(data.get("ogrn"), str) or data["ogrn"] not in ogrns):
+            continue
+        if not personal and data.get("branch_type") != "MAIN":
+            continue
+        matched.add(inn)
+    return found, matched
+
+
+def _reset(field: dict) -> None:
+    retries = field.get("empty_field_retries")
+    field.clear()
+    if retries is not None:
+        field["empty_field_retries"] = retries
+
+
+def _review(field: dict, reason: str, candidate: str | None = None) -> None:
+    _reset(field)
+    field.update(value=candidate, confidence=CANDIDATE_CONFIDENCE if candidate else 0.0,
+                 source="rtk_unverified" if candidate else "rtk_missing",
+                 reasoning=reason, validation_issue=reason)
+
+
+async def verify_creditor(text: str, fields: dict) -> None:
+    creditor = fields.setdefault("creditor", {})
+    name = creditor.get("value")
+    key = _key(name) if isinstance(name, str) else ""
+    personal = not (COMPANY.match(key) or tax_identity(key))
+    records = _records(text, key) if 3 <= len(key) <= 200 else []
+    inn_field = fields.setdefault("creditor_inn", {})
+    # Send only a single name. Reject extra parties, identifiers and contact
+    # details even when the model includes them verbatim from the document.
+    if (not records or OTHER.search(key) or ROLE.search(key) or DETAILS.search(key)
+            or re.search(r"[@+:;/]", name) or sum(c.isdigit() for c in name) > 5
+            or (personal and not PERSON.fullmatch(key))
+            or (not personal and _mixed_name(name))):
+        _review(creditor, "Кредитор не подтверждён в шапке заявления. Требуется сверка.")
+        _review(inn_field, "Нельзя подтвердить ИНН без установленного кредитора.")
+        return
+    inns, ogrns = _numbers(records, personal)
+    if len(inns) > 1 or len(ogrns) > 1:
+        _review(inn_field, "В заявлении противоречивые реквизиты кредитора.")
+        return
+    printed = next(iter(inns), None)
+    # Search by the document name if no labelled INN was found. Results are
+    # candidates only. A matching personal name cannot prove identity.
+    if not printed and not personal and not COMPANY.match(key) and not re.fullmatch(TAX_OFFICE, name, re.I):
+        _review(inn_field, "Не удалось выделить полное название налогового органа для поиска.")
+        return
+    if not printed and COMPANY.match(key):
+        # Without a number, only transmit short corporate names or an explicitly
+        # quoted business name. A free-form header may include another person.
+        quoted = re.fullmatch(r'[^«»"“”„]{1,25}[«"“„][^«»"“”„]+[»"”]', name.strip())
+        one_line = any(re.search(r"(?<![\w-])" + re.escape(key) + r"(?![\w-])", _key(line))
+                       for line in text[:10000].splitlines())
+        quoted_in_document = quoted and " ".join(name.split()).casefold() in " ".join(text[:10000].split()).casefold()
+        if (not one_line and not quoted_in_document) or re.search(r"\b(?:г|д|кв)\.", key) or (not quoted and len(key.split()) > 3):
+            _review(inn_field, "Нельзя отделить наименование организации от иных данных для поиска.")
+            return
+    by_name = not printed
+    with timeline.stage("directory_search", private={"by_name": by_name}):
+        rows = await asyncio.to_thread(_registry, printed or " ".join(name.split()), bool(printed))
+        found, matched = _candidates(rows, key, personal, ogrns)
+        candidate = printed
+        if not printed:
+            choices = matched or found
+            if len(choices) == 1:
+                candidate = next(iter(choices))
+            if candidate:
+                # Check the proposed number even for a weak name match. The
+                # reverse lookup cannot by itself prove a person's identity.
+                rows = await asyncio.to_thread(_registry, candidate, True)
+                _, verified = _candidates(rows, key, personal, ogrns)
+                matched &= verified
+        timeline.event("directory_results", private={"count": len(found), "matching": len(matched)})
+    if not candidate:
+        _review(inn_field, "Нет однозначного ИНН кредитора. Нужна ручная сверка.")
+    elif not printed and re.search(r"(?<![0-9])" + r"\s*".join(candidate) + r"(?![0-9])", text):
+        _review(inn_field, "Найденный номер встречается вне подтверждённых реквизитов кредитора.")
+    elif any((m[2] != candidate if m[1].startswith("инн") else m[2] not in ogrns)
+             for record in records for m in REQUISITES.finditer(record)):
+        _review(inn_field, "Номер в шапке не удалось однозначно связать с кредитором. Сверьте вручную.", candidate)
+    elif candidate not in matched:
+        _review(inn_field, "ИНН не подтверждён реестром для указанного кредитора. Сверьте вручную.", candidate)
+    elif personal and not printed and not ogrns:
+        _review(inn_field, "Кандидат найден только по ФИО. ОГРНИП или ИНН в заявлении не подтверждены.", candidate)
+    elif not printed and not ogrns:
+        _review(inn_field, "Номер найден только по наименованию. Сверьте реквизиты организации вручную.", candidate)
+    else:
+        _reset(inn_field)
+        inn_field.update(value=candidate, confidence=0.95, source="rtk_registry_verified",
+                         reasoning="Реквизиты кредитора сверены с записью DaData по ИНН.")

@@ -1,5 +1,27 @@
 {
   "properties": {
+    "creditor_header": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Кредитор дословно из шапки документа или null",
+      "title": "Creditor Header"
+    },
+    "creditor_header_confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Creditor Header Confidence",
+      "type": "number"
+    },
+    "creditor_header_reasoning": {
+      "title": "Creditor Header Reasoning",
+      "type": "string"
+    },
     "creditor_inn": {
       "anyOf": [
         {
@@ -61,6 +83,11 @@
       "description": "Краткое объяснение выбора сумм",
       "title": "Claims Amount Reasoning"
     },
+    "has_text_distortions": {
+      "title": "Has Text Distortions",
+      "type": "boolean",
+      "description": "Искажения текста препятствуют чтению реквизитов или сумм."
+    },
     "grounds": {
       "anyOf": [
         {
@@ -86,6 +113,9 @@
     }
   },
   "required": [
+    "creditor_header",
+    "creditor_header_confidence",
+    "creditor_header_reasoning",
     "creditor_inn",
     "creditor_inn_confidence",
     "creditor_inn_reasoning",
@@ -93,6 +123,7 @@
     "amounts",
     "claims_amount_confidence",
     "claims_amount_reasoning",
+    "has_text_distortions",
     "grounds",
     "grounds_confidence",
     "grounds_reasoning"

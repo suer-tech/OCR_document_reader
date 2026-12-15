@@ -9,7 +9,7 @@
           "type": "null"
         }
       ],
-      "description": "Наименование налоговой из шапки документа или null",
+      "description": "Дословное имя или наименование кредитора из шапки документа или null",
       "title": "Creditor Header"
     },
     "confidence": {

@@ -597,6 +597,10 @@ async def test_explicit_organization_or_entrepreneur_keeps_registry_lookup(extra
     assert fields["creditor"]["value"] == party
     assert fields["creditor_inn"]["value"] == inn
     assert queries == [party]
+    if party.startswith("ИП "):
+        assert fields["creditor_inn"]["confidence"] == 0.2
+        assert fields["creditor_inn"]["validation_issue"]
+        assert needs_review(fields)
 
 
 @pytest.mark.parametrize("party,quote", [
