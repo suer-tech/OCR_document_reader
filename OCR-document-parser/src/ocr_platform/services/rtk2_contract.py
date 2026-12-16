@@ -6,6 +6,7 @@ from datetime import datetime
 
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
 from ocr_platform.services.court_decision_legacy_rules import CASE_NUMBER_RE, MONTHS, extract_case_number
+from ocr_platform.services.rtk3_requisites import tax_identity
 
 REQUIRED_FIELDS = (
     "case_number", "decision_date", "debtor_full_name", "procedure_type",
@@ -87,9 +88,10 @@ def case_field(text: str) -> dict:
         numbers.append(first)
     bases = set()
     for number in numbers:
-        match = re.match(r"А\d{1,3}-\d+/\d{4}(?!\d)", normalize_court_case_number(number))
+        # A dispute index can precede the slash as well as follow the year.
+        match = re.match(r"(А\d{1,3}-\d+)(?:-\d+)?(/\d{4})(?!\d)", normalize_court_case_number(number))
         if match:
-            bases.add(match[0])
+            bases.add(match[1] + match[2])
     value = bases.pop() if len(bases) == 1 else None
     return {
         "value": value, "confidence": 1.0 if value else 0.0,
@@ -113,6 +115,11 @@ def _quote(info: dict, text: str) -> str:
 
 
 def _creditor_in_quote(name: str, quote: str) -> bool:
+    # Normalize inflected tax-office names only after checking the verbatim quote.
+    # Require the number and region together, not a bag of words from different parties.
+    office = tax_identity(name)
+    if office and re.match(r"м?ифнс №\d", office):
+        return bool(re.search(r"(?<!\w)" + re.escape(office) + r"(?!\w)", tax_identity(quote) or ""))
     quoted_name = re.search(r"[«\"]([^»\"]+)[»\"]", name)
     if quoted_name:
         return compact(quoted_name[1]).casefold() in compact(quote).casefold()

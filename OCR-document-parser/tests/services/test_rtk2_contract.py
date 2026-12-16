@@ -58,6 +58,17 @@ def test_main_case_has_no_dispute_suffix(number):
     assert case_field(f"Определение\nДело № {number}\nСудья рассмотрев заявление") ["value"] == "А71-8761/2026"
 
 
+@pytest.mark.parametrize("number", ["А71-8761-6/2026", "A71 – 8761 – 12/26", "А71-8761-3/2026-2"])
+def test_dispute_before_year_keeps_main_case(number):
+    assert case_field(f"Дело № {number}\nСудья")["value"] == "А71-8761/2026"
+
+
+def test_header_disputes_must_belong_to_one_case():
+    header = "Дело № А71-8761-6/2026\nДело № А71-8761-9/2026"
+    assert case_field(header)["value"] == "А71-8761/2026"
+    assert case_field(header + "\nДело № А71-8762/2026")["value"] is None
+
+
 def test_header_case_not_body_reference_or_enforcement_document():
     text = "Определение\nСудья рассмотрев заявление. Дело № А99-999/2025. Исполнительный лист № 2-1008/2022."
     assert case_field(text)["value"] is None
@@ -160,6 +171,21 @@ def test_missing_invalid_or_ambiguous_header_date_is_not_taken_from_body(header_
     result = guard_contract(header_text, {"decision_date": {"value": "01.06.2026"}})
     assert result["decision_date"]["value"] is None
     assert result["decision_date"].get("validation_issue")
+
+
+@pytest.mark.parametrize("office, accepted", [
+    ("Межрайонной инспекции Федеральной налоговой службы № 7 по Омской области", True),
+    ("Межрайонной ИФНС России №7 по Омской области", True),
+    ("Межрайонной инспекции Федеральной налоговой службы № 17 по Омской области", False),
+    ("Межрайонной инспекции Федеральной налоговой службы № 7 по Томской области", False),
+    ("МИФНС №7 по Томской области и МИФНС №17 по Омской области", False),
+])
+def test_tax_office_requires_same_number_and_region_in_claim_quote(office, accepted):
+    name = "Межрайонная инспекция Федеральной налоговой службы № 7 по Омской области"
+    quote = f"Поступило заявление {office} о включении требования."
+    data = {"creditor_name": {"value": name, "evidence_quote": quote}}
+    result = guard_contract(HEADER + quote, data)
+    assert result["creditor_name"]["value"] == (name if accepted else None)
 
 
 def test_creditor_without_verbatim_evidence_is_not_accepted():
