@@ -88,19 +88,34 @@ def fetch(engine, *, model_errors=False, quality=False):
         return conn.execute(text(query)).mappings().all()
 
 
+def run_tag(db, run_id):
+    if not run_id:
+        return ""
+    # Append-only mapping shared by all event sources and recipients.
+    key = (str(run_id),)
+    db.execute("INSERT INTO ocr_alert_runs(pipeline_run_id) VALUES(?) ON CONFLICT(pipeline_run_id) DO NOTHING", key)
+    number, = db.execute("SELECT number FROM ocr_alert_runs WHERE pipeline_run_id=?", key).fetchone()
+    return f"#OCR{number:04d} "
+
+
 def enqueue(path, rows, admins, zone):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS tesseract_delivery(
                     event_id TEXT, recipient INTEGER, body TEXT, retry_at REAL DEFAULT 0,
                     PRIMARY KEY(event_id,recipient))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ocr_alert_runs(
+                    number INTEGER PRIMARY KEY, pipeline_run_id TEXT NOT NULL UNIQUE)""")
         for row in rows:
+            body = None
             key = row["event_id"] or str(row["row_id"])
             for admin in admins:
                 if db.execute("SELECT 1 FROM tesseract_delivery WHERE event_id=? AND recipient=?",
                               (key, admin)).fetchone():
                     continue
+                if body is None:
+                    body = run_tag(db, row.get("pipeline_run_id")) + format_event(row, zone)
                 db.execute("INSERT OR IGNORE INTO tesseract_delivery(event_id,recipient,body) VALUES(?,?,?)",
-                           (key, admin, format_event(row, zone)))
+                           (key, admin, body))
         return db.execute("""SELECT event_id,recipient,body FROM tesseract_delivery
                              WHERE body IS NOT NULL AND retry_at<=? ORDER BY retry_at,rowid""",
                           (time.time(),)).fetchall()
