@@ -854,7 +854,9 @@ class ReasoningEffortOpenAIAgentModel(OpenAIAgentModel):
         recovery = current_recovery.get()
         result_type = agent_result_type.get()
         if not stream and recovery and result_type not in (None, str):
-            return await agent_completion(self.client, kwargs, recovery, result_type)
+            return await agent_completion(
+                self.client, kwargs, recovery, result_type, accept_json_result=result_type is Rtk2Result,
+            )
         response = await self.client.chat.completions.create(**kwargs)
         if not stream and not response.choices:
             from pydantic_ai.exceptions import UnexpectedModelBehavior

@@ -356,18 +356,32 @@ def _agent_result(text: str, model: str, result_type) -> str:
     return json.dumps(parsed, ensure_ascii=False)
 
 
-async def agent_completion(client, kwargs, recovery: Recovery, result_type):
+_SCHEMA_REMINDER = (
+    "Строго соблюдай схему параметров final_result. Верни один вызов final_result или один JSON-объект "
+    "той же структуры без Markdown и пояснений вне объекта. Включи все обязательные ключи, соблюдай типы. "
+    "Не выдумывай отсутствующие сведения. Если схема разрешает отсутствие, используй JSON null, а не строку."
+)
+
+
+async def agent_completion(client, kwargs, recovery: Recovery, result_type, *, accept_json_result=False):
     """Retry only the current structured model turn, never replay a tool execution."""
     from openai import APIError
     from openai.types.chat import ChatCompletion
 
     reasons = []
     failures = []
+    # A content result can only substitute for a single output tool, never an action.
+    json_result = accept_json_result and [
+        tool["function"]["name"] for tool in kwargs.get("tools") or []
+    ] == ["final_result"]
     for model in dict.fromkeys((kwargs["model"], FALLBACK_MODEL)):
         if reasons:
             timeline.event("model_fallback", retry=1, private={"model": model, "cause": reasons[-1]})
         try:
-            response = await client.chat.completions.create(**{**kwargs, "model": model})
+            request = {**kwargs, "model": model}
+            if json_result and (reasons or recovery.missing_retry):
+                request["messages"] = [*kwargs["messages"], {"role": "user", "content": _SCHEMA_REMINDER}]
+            response = await client.chat.completions.create(**request)
             error = getattr(response, "error", None)
             raw = response.model_dump(warnings=False) if isinstance(response, ChatCompletion) else {}
             if _refused_envelope(raw):
@@ -380,6 +394,8 @@ async def agent_completion(client, kwargs, recovery: Recovery, result_type):
             _check_finish(getattr(message, "refusal", None), getattr(choice, "finish_reason", None),
                           getattr(choice, "native_finish_reason", None))
             if error or not isinstance(response, ChatCompletion):
+                raise LlmResponseFailure("provider_error")
+            if json_result and (getattr(choice, "error", None) or getattr(choice, "native_finish_reason", None) == "error"):
                 raise LlmResponseFailure("provider_error")
             # OpenAI's permissive decoder can leave ill-typed lists, timestamps
             # or usage in the SDK object. Validate before handing it to the agent.
@@ -410,9 +426,24 @@ async def agent_completion(client, kwargs, recovery: Recovery, result_type):
                 return response
             if not message.content:
                 raise LlmResponseFailure("empty_content")
-            if kwargs.get("tool_choice") in ("required", "auto"):
+            if json_result:
+                # PydanticAI expects a ToolCallPart for structured outputs. Adapt only
+                # validated arguments locally, leaving the provider trace untouched.
+                from openai.types.chat import ChatCompletionMessageFunctionToolCall
+
+                if message.function_call or choice.finish_reason != "stop":
+                    raise LlmResponseFailure("invalid_message")
+                arguments = _agent_result(message.content, model, result_type)
+                message.tool_calls = [ChatCompletionMessageFunctionToolCall.model_validate({
+                    "id": f"call_{response.id}", "type": "function",
+                    "function": {"name": "final_result", "arguments": arguments},
+                })]
+                message.content = None
+                response.choices[0].finish_reason = "tool_calls"
+            elif kwargs.get("tool_choice") in ("required", "auto"):
                 raise LlmResponseFailure("missing_result_tool")
-            message.content = _agent_result(message.content, model, result_type)
+            else:
+                message.content = _agent_result(message.content, model, result_type)
             timeline.model_outcome("agent", failures, model)
             return response
         except (ValueError, APIError, httpx.HTTPError, RecursionError) as exc:

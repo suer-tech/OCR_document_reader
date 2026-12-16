@@ -309,6 +309,63 @@ def agent_transport(monkeypatch, responses):
     return calls
 
 
+def content_response(text):
+    body = tool_response("unused").json()
+    body["choices"][0].update(finish_reason="stop", message={"role": "assistant", "content": text})
+    return httpx.Response(200, json=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    "auto", "required", "empty", "broken", "schema", "tool", "exhausted", "error", "incomplete", "unknown",
+])
+async def test_rtk2_json_content(monkeypatch, mode):
+    from copy import deepcopy
+
+    from test_rtk2_contract import TEXT
+
+    config = deepcopy(load_profile("rtk2"))
+    if mode == "auto":
+        config["models"]["llm_extraction"]["model"] = "anthropic/claude-sonnet-5.5"
+    good = content_response(json.dumps(rtk2_answer()))
+    first = {
+        "empty": content_response(""), "broken": content_response('{"private":'),
+        "schema": content_response(json.dumps(rtk2_answer(decision_date_confidence=2))),
+        "tool": tool_response("{}"), "exhausted": content_response("{}"),
+    }.get(mode, good)
+    if mode in ("error", "incomplete", "unknown"):
+        body = good.json()
+        choice = body["choices"][0]
+        if mode == "error":
+            choice["error"] = {"code": 503}
+        elif mode == "incomplete":
+            choice["finish_reason"] = "tool_calls"
+        else:
+            tools = tool_response("{}").json()["choices"][0]["message"]["tool_calls"]
+            tools[0]["function"]["name"] = "unknown"
+            choice["message"]["tool_calls"] = tools
+        first = httpx.Response(200, json=body)
+    calls = agent_transport(monkeypatch, [first, content_response("[]") if mode == "exhausted" else good])
+    fields = await document_intel_service.simple_extract_fields(TEXT, config, "rtk2", "run", "doc")
+    retry = mode not in ("auto", "required")
+    assert [r["model"] for r in calls] == [config["models"]["llm_extraction"]["model"]] + ([BACKUP] if retry else [])
+    assert calls[0]["tool_choice"] == ("auto" if mode == "auto" else "required")
+    if retry:
+        assert calls[1]["tools"] == calls[0]["tools"]
+        assert calls[1]["messages"][:-1] == calls[0]["messages"]
+        reminder = calls[1]["messages"][-1]["content"]
+        assert "final_result" in reminder and "схем" in reminder and "private" not in reminder
+    assert fields["case_number"]["value"] == "А71-8761/2026"
+    review, reason = review_requirement(1, profile_field_issues(fields, "rtk2"))
+    if mode == "exhausted":
+        assert review and BACKUP in reason
+    else:
+        assert not review
+        assert fields["creditor_application_date"]["value"] == "28.08.2026"
+        assert fields["hearing_date"]["value"] is None
+        assert fields["review_required"]["value"] is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["partial", "vision", "refusal", "backup", "initial"])
 async def test_rtk2_guard_after_failure(monkeypatch, mode):
@@ -584,6 +641,8 @@ async def test_rtk2_patch_checks_requested_value(monkeypatch, filled):
     fields = await document_intel_service.simple_extract_fields(TEXT, config, "rtk2", "run", "doc")
     primary = config["models"]["llm_extraction"]["model"]
     assert [r["model"] for r in calls] == [primary, primary, BACKUP]
+    assert "final_result" in calls[1]["messages"][-1]["content"]
+    assert calls[2]["messages"] == calls[1]["messages"]
     assert fields["decision_date"]["value"] == "04.09.2026"  # date confirmed by the document guard
     assert fields["debtor_full_name"]["value"] == backup["debtor_full_name"]
     review, reason = review_requirement(1, profile_field_issues(fields, "rtk2"))
