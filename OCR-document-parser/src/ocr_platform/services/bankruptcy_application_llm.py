@@ -11,6 +11,7 @@ from typing import Literal
 
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
+from ocr_platform.services.model_json import recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.services.passport_vision_service import _document_images, _normalize_passport_value
 
@@ -161,6 +162,7 @@ def _field(name: str, node: FieldEvidence, header: str, kind: str, model: str) -
     return info
 
 
+@recover_fields
 async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline_run_id=None,
                          storage_path: str | None = None) -> dict:
     config = profile.get("models", {}).get("llm_extraction", {})
@@ -215,10 +217,13 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                 timeout_seconds=float(config.get("timeout_seconds", 180)), models=[config["model"]],
                 system_prompt=system, user_content=header or text or "Прочитай шапку заявления на приложенных страницах.",
                 image_parts=images,
+                validate_reply=lambda data, fallback, contract=schema, retry=bool(attempt): validate_fields_reply(
+                    data, contract, allow_absent=retry and not fallback,
+                ),
                 response_schema={"type": "json_schema", "json_schema": {
                     "name": "bankruptcy_header_fields", "strict": True, "schema": schema.model_json_schema()}},
                 temperature=float(config.get("temperature", 0)), reasoning_effort=config.get("reasoning_effort", "low"),
-                max_tokens=int(config.get("max_tokens", 8192)), failure_details=failure_details,
+                failure_details=failure_details,
                 mlflow_params={"field_retry": attempt, "prompt_version": prompt_version,
                                "input_mode": "vision" if vision else "text", "image_count": len(images or [])},
             )

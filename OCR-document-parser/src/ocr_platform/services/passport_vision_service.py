@@ -18,6 +18,15 @@ from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import search_postal_index_by_address
+from ocr_platform.services.model_json import (
+    FALLBACK_MODEL,
+    LlmResponseFailure,
+    Recovery,
+    chat_response_text,
+    describe_error,
+    failure_info,
+    parse_model_json,
+)
 from ocr_platform.services.field_retries import (
     MAX_EMPTY_FIELD_RETRIES,
     empty_value,
@@ -189,11 +198,8 @@ def _prompt(profile: dict[str, Any], *, from_text: bool = False) -> str:
     )
 
 
-def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = False) -> dict:
-    try:
-        data = json.loads(content)
-    except (ValueError, TypeError) as exc:
-        raise ValueError("Passport vision returned invalid JSON") from exc
+def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = False, model: str = "") -> dict:
+    data = parse_model_json(content, model)
     expected = set(profile["fields"]) | {"raw_text"}
     if not isinstance(data, dict) or set(data) != expected:
         raise ValueError("Passport vision returned unexpected or missing fields")
@@ -290,32 +296,57 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
         "model": config["model"],
         "messages": [{"role": "user", "content": [{"type": "text", "text": _prompt(profile, from_text=from_text)}, *source_parts]}],
         "response_format": {"type": "json_object"},
-        "max_tokens": int(config.get("max_tokens", 8192)),
         "reasoning_effort": config.get("reasoning_effort", "low"),
     }
     if "temperature" in config:
         payload["temperature"] = float(config["temperature"])
-    async def read_fields(client, request_payload, requested_profile):
-        response = await client.post(
-            settings.router_ai_base_url.rstrip("/") + "/chat/completions",
-            headers={"Authorization": "Bearer " + settings.router_ai_api_key},
-            json=request_payload,
-        )
-        response.raise_for_status()
-        try:
-            choice = response.json()["choices"][0]
-            if choice.get("finish_reason") != "stop":
-                raise ValueError("Passport vision response did not finish successfully")
-            content = choice["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ValueError("Passport vision returned an invalid response") from exc
-        return _parse_fields(content, requested_profile, from_text=from_text)
+    recovery = Recovery()
+    transcription = ""
 
-    # Transport failures of the initial request still fail the run. Missing
-    # values have a separate bounded retry policy, without re-reading good fields.
+    async def read_fields(client, request_payload, requested_profile):
+        nonlocal transcription
+        reasons = []
+        for model in dict.fromkeys((config["model"], FALLBACK_MODEL)):
+            if reasons:
+                timeline.event("model_fallback", retry=1, private={"model": model, "cause": reasons[-1]})
+            content = None
+            try:
+                response = await client.post(
+                    settings.router_ai_base_url.rstrip("/") + "/chat/completions",
+                    headers={"Authorization": "Bearer " + settings.router_ai_api_key},
+                    json={**request_payload, "model": model},
+                )
+                response.raise_for_status()
+                envelope = response.json()
+                content = chat_response_text(envelope)
+                if envelope["choices"][0].get("finish_reason") != "stop":
+                    raise LlmResponseFailure("truncated_response")
+                fields = _parse_fields(content, requested_profile, from_text=from_text, model=model)
+                transcription = transcription or fields["_raw_text"]
+                # A valid null for a missing field is not a broken full response.
+                if (requested_profile is profile or reasons) and not any(
+                    not empty_value(fields[name]["value"]) for name in requested_profile["fields"]
+                    if name != "post_index"
+                ):
+                    raise LlmResponseFailure("empty_fields")
+                return fields
+            except (ValueError, httpx.HTTPError, RecursionError) as exc:
+                details = failure_info(exc, envelope=content is None)
+                if details["code"] == "ValueError":
+                    details["code"] = "invalid_schema"
+                reasons.append(f"{model}: {describe_error(details)}")
+                if details["terminal"]:
+                    break
+        recovery.stop(reasons)
+        return None
+
     async with httpx.AsyncClient(timeout=float(config.get("timeout_seconds", 180))) as client:
         trace_http.instrument(client, "passport_vision", asynchronous=True)
         results = await read_fields(client, payload, profile)
+        if results is None:
+            first = next(iter(profile["fields"]))
+            return recovery.finish({first: {"value": None, "confidence": None, "source": "passport_vision"},
+                                    "_raw_text": source_text if from_text else transcription})
         timeline.snapshot("passport_initial", results)
         for retry in range(1, MAX_EMPTY_FIELD_RETRIES + 1):
             # post_index is never extracted by this model: the address lookup
@@ -338,12 +369,9 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
                         retry=retry, requested_fields=sorted(pending))
             for name in pending:
                 results[name]["empty_field_retries"] = retry
-            try:
-                candidate = await read_fields(client, retry_payload, subset)
-            except (httpx.HTTPError, ValueError) as exc:
-                # Preserve the first response even when a later request fails.
-                logger.warning("passport_empty_fields_retry_failed", retry=retry, error=type(exc).__name__)
-                continue
+            candidate = await read_fields(client, retry_payload, subset)
+            if candidate is None:
+                break
             accepted = merge_missing(results, candidate, pending)
             for name in accepted:
                 results[name]["empty_field_retries"] = retry
@@ -355,4 +383,4 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
     if profile["profile_id"] == "passport_registration":
         await asyncio.to_thread(_verify_postal_index, results)
         timeline.snapshot("postal_directory", results)
-    return results
+    return recovery.finish(results)

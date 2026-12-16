@@ -109,7 +109,6 @@ def run_router_ai_ocr(file_path: str, ocr_config: dict | None = None) -> str:
                     ],
                 }
             ],
-            max_tokens=32768,
             temperature=0.0,
         )
         extracted = resp.choices[0].message.content

@@ -8,11 +8,14 @@ import os
 import json
 from pathlib import Path
 from copy import deepcopy
-from typing import Any, Dict, Literal
+from typing import Any, ClassVar, Dict, Literal
 
 from pydantic_ai.exceptions import UsageLimitExceeded
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.services.agent_limits import BoundedAgent as Agent
+from ocr_platform.services.model_json import (
+    ExtractionStopped, agent_completion, agent_result_type, current_recovery, recover_fields,
+)
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
 from pydantic import BaseModel, Field, field_validator
 
@@ -147,6 +150,7 @@ class RtkTaxCombinedResult(RtkCombinedResult):
 class Rtk2Result(BaseModel):
     """Результат извлечения данных из судебного Определения (профиль rtk2)."""
 
+    local_only_fields: ClassVar[frozenset[str]] = frozenset({"case_number"})
     case_number: str | None = Field(
         description="Номер дела (например, 'А29-3258/2026'), либо null"
     )
@@ -579,7 +583,6 @@ class CustomOpenAIAgentModel(OpenAIAgentModel):
             tool_choice=tool_choice or NOT_GIVEN,
             stream=stream,
             stream_options={"include_usage": True} if stream else NOT_GIVEN,
-            max_tokens=model_settings.get("max_tokens", NOT_GIVEN),
             temperature=model_settings.get("temperature", NOT_GIVEN),
             top_p=model_settings.get("top_p", NOT_GIVEN),
             timeout=model_settings.get("timeout", NOT_GIVEN),
@@ -801,17 +804,9 @@ _active_model: contextvars.ContextVar["Model"] = contextvars.ContextVar(
 _active_temperature: contextvars.ContextVar[float] = contextvars.ContextVar(
     "_active_temperature", default=0.5
 )
-_active_max_tokens: contextvars.ContextVar[int | None] = contextvars.ContextVar(
-    "_active_max_tokens", default=None
-)
 
 
 def _active_model_settings():
-    max_tokens = _active_max_tokens.get()
-    if max_tokens is not None:
-        return ModelSettings(
-            temperature=_active_temperature.get(), timeout=180.0, max_tokens=max_tokens
-        )
     return ModelSettings(temperature=_active_temperature.get(), timeout=180.0)
 
 
@@ -850,13 +845,16 @@ class ReasoningEffortOpenAIAgentModel(OpenAIAgentModel):
             tool_choice=tool_choice or NOT_GIVEN,
             stream=stream,
             stream_options={"include_usage": True} if stream else NOT_GIVEN,
-            max_tokens=model_settings.get("max_tokens", NOT_GIVEN),
             temperature=model_settings.get("temperature", NOT_GIVEN),
             top_p=model_settings.get("top_p", NOT_GIVEN),
             timeout=model_settings.get("timeout", NOT_GIVEN),
         )
         if self.reasoning_effort:
             kwargs["reasoning_effort"] = self.reasoning_effort
+        recovery = current_recovery.get()
+        result_type = agent_result_type.get()
+        if not stream and recovery and result_type not in (None, str):
+            return await agent_completion(self.client, kwargs, recovery, result_type)
         response = await self.client.chat.completions.create(**kwargs)
         if not stream and not response.choices:
             from pydantic_ai.exceptions import UnexpectedModelBehavior
@@ -927,7 +925,7 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
 
         http_client = trace_http.instrument(httpx.AsyncClient(timeout=timeout_seconds), "agent", asynchronous=True)
         async_openai_client = AsyncOpenAI(
-            base_url=base_url, api_key=api_key, http_client=http_client
+            base_url=base_url, api_key=api_key, http_client=http_client, max_retries=0
         )
         return ReasoningEffortOpenAIModel(
             model_id,
@@ -1060,7 +1058,6 @@ async def _correct_text_via_vision(storage_path: str, model: str = "google/gemin
                         ],
                     }
                 ],
-                max_tokens=32768,
                 temperature=0.0,
                 reasoning_effort="low",
             )
@@ -1360,6 +1357,7 @@ async def compare_company_names(
 
 
 @_observe(as_type="generation", capture_input=False, capture_output=False)
+@recover_fields
 async def run_agent_extraction(
     text: str,
     fields_config: Dict[str, Any],
@@ -1388,18 +1386,21 @@ async def run_agent_extraction(
     )
     temp = float(llm_cfg.get("temperature", 0.5))
     temp_token = _active_temperature.set(temp)
-    max_tokens = llm_cfg.get("max_tokens")
-    max_tokens_token = _active_max_tokens.set(
-        int(max_tokens) if max_tokens is not None else None
-    )
     logger.info(f"Set active temperature={temp} from profile config")
 
     try:
-        result = await _run_agent_extraction_impl(
-            text, fields_config, profile_id, profile_config, storage_path, _vision_fallback_used
-        )
+        recovery = current_recovery.get()
+        try:
+            result = await _run_agent_extraction_impl(
+                text, fields_config, profile_id, profile_config, storage_path, _vision_fallback_used
+            )
+        except ExtractionStopped:
+            # Even an incomplete result must go through the profile's evidence checks.
+            if not recovery or not recovery.error:
+                raise
+            result = recovery.retained
         timeline.snapshot("agent_initial", result)
-        if llm_cfg.get("provider") == "router_ai" and not _vision_fallback_used:
+        if llm_cfg.get("provider") == "router_ai" and not _vision_fallback_used and not (recovery and recovery.error):
             for retry in range(1, MAX_EMPTY_FIELD_RETRIES + 1):
                 pending = {name for name, cfg in fields_config.items()
                            if name in required_names(fields_config) and name != "post_index" and cfg.get("extraction_method", "llm") in {
@@ -1419,6 +1420,10 @@ async def run_agent_extraction(
                         result.get("_raw_text") or text, subset, profile_id, profile_config,
                         storage_path, True, retained_fields=retained,
                     )
+                except ExtractionStopped:
+                    if not recovery or not recovery.error:
+                        raise
+                    candidate = recovery.retained
                 except UsageLimitExceeded:
                     raise
                 except Exception as exc:
@@ -1427,6 +1432,8 @@ async def run_agent_extraction(
                     continue
                 for name in merge_missing(result, candidate, pending):
                     result[name]["empty_field_retries"] = retry
+                if recovery and recovery.error:
+                    break
         if (profile_id == "rtk" and {"creditor", "creditor_inn"} <= fields_config.keys()
                 and not _vision_fallback_used):
             from ocr_platform.services.rtk_identity import verify_creditor
@@ -1441,7 +1448,6 @@ async def run_agent_extraction(
     finally:
         _active_model.reset(token)
         _active_temperature.reset(temp_token)
-        _active_max_tokens.reset(max_tokens_token)
 
 
 def _rtk_parties(results, data, source):
@@ -1464,6 +1470,23 @@ async def _run_agent_extraction_impl(
     retained_fields: dict | None = None,
 ) -> Dict[str, dict]:
     results = deepcopy(retained_fields or {})
+    if recovery := current_recovery.get():
+        recovery.missing_retry = retained_fields is not None
+        # A failed vision re-read keeps the primary. A patch keeps its own
+        # progress for merge_missing, which only accepts requested fields.
+        if not _vision_fallback_used or retained_fields is not None:
+            recovery.retained = results
+            recovery.target = next(iter(fields_config), recovery.target)
+    if "case_number" in fields_config and profile_id in {"rtk", "rtk2"}:
+        # The local header is independent of the model, including on failure.
+        if profile_id == "rtk2":
+            from ocr_platform.services.rtk2_contract import case_field
+
+            results["case_number"] = case_field(text)
+        elif pattern := fields_config["case_number"].get("regex_pattern"):
+            match = re.search(pattern, text, re.IGNORECASE)
+            results["case_number"] = {"value": match.group(1) if match else None, "source": "regex",
+                                      "confidence": 1.0 if match else 0.0, "reasoning": "Regex match"}
 
     _vision_model = (
         profile_config.get("models", {}).get("ocr", {}).get("model", "google/gemini-2.5-flash-lite")
@@ -1519,7 +1542,7 @@ async def _run_agent_extraction_impl(
                     )
                     combined_data = result.data
                     break
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -1551,17 +1574,6 @@ async def _run_agent_extraction_impl(
                     "source": "rtk_combined",
                 }
 
-                if not _vision_fallback_used and combined_data.has_text_distortions and storage_path:
-                    logger.info("vision_fallback_triggered", storage_path=storage_path)
-                    corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
-                    if corrected_text:
-                        fallback_fields = await run_agent_extraction(
-                            corrected_text, fields_config, profile_id, profile_config,
-                            _vision_fallback_used=True,
-                        )
-                        if fallback_fields:
-                            fallback_fields["_raw_text"] = corrected_text
-                            return fallback_fields
                 grounds_val = None
                 grounds_conf = combined_data.grounds_confidence
                 grounds_reason = combined_data.grounds_reasoning
@@ -1597,83 +1609,99 @@ async def _run_agent_extraction_impl(
                     )
 
                 if clean_val_str not in ("null", "none", ""):
-                    matched_ground = None
                     for vg in VALID_GROUNDS:
                         if re.search(
                             r"\b" + re.escape(vg.lower()) + r"(?:$|\b)",
                             clean_val_str,
                             re.IGNORECASE | re.UNICODE,
                         ):
-                            matched_ground = vg
+                            grounds_val = vg
                             break
 
-                    if matched_ground:
-                        grounds_val = matched_ground
-                    else:
-                        logger.warning(
-                            f"Grounds validation failed for combined result '{clean_val_str}'. Launching retry loop with agent_grounds."
-                        )
-                        current_prompt = (
-                            f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text[:10000]}\n\n"
-                            f"CRITICAL WARNING: В предыдущей попытке было получено значение '{clean_val_str}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
-                            f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
-                            f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
-                        )
-                        for attempt in range(1, 3):
-                            try:
-                                grounds_result = await agent_grounds.run(
-                                    current_prompt,
-                                    deps=text,
-                                    model_settings=_active_model_settings(),
-                                )
-                                g_data = grounds_result.data
-                                g_clean = "null"
-                                if g_data.grounds:
-                                    g_clean = (
-                                        str(g_data.grounds)
-                                        .strip()
-                                        .lower()
-                                        .strip("'.\",")
-                                    )
-                                if g_clean in ("null", "none", ""):
-                                    grounds_val = None
-                                    grounds_conf = g_data.confidence
-                                    grounds_reason = g_data.reasoning
-                                    break
-                                g_match = None
-                                for vg in VALID_GROUNDS:
-                                    if re.search(
-                                        r"\b" + re.escape(vg.lower()) + r"(?:$|\b)",
-                                        g_clean,
-                                        re.IGNORECASE | re.UNICODE,
-                                    ):
-                                        g_match = vg
-                                        break
-                                if g_match:
-                                    grounds_val = g_match
-                                    grounds_conf = g_data.confidence
-                                    grounds_reason = g_data.reasoning
-                                    break
-                                else:
-                                    current_prompt = (
-                                        f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text[:10000]}\n\n"
-                                        f"CRITICAL WARNING: В предыдущей попытке ты вернул значение '{g_clean}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
-                                        f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
-                                        f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
-                                    )
-                            except UsageLimitExceeded:
-                                raise
-                            except Exception as e:
-                                logger.warning(
-                                    f"Grounds retry attempt {attempt} failed: {e}"
-                                )
-
+                # Retain validated grounds on failure, but re-read distorted text
+                # before asking the model to clarify an unrecognized ground.
                 results["grounds"] = {
                     "value": grounds_val,
                     "confidence": grounds_conf,
                     "reasoning": grounds_reason,
                     "source": "rtk_combined",
                 }
+
+                if not _vision_fallback_used and combined_data.has_text_distortions and storage_path:
+                    logger.info("vision_fallback_triggered", storage_path=storage_path)
+                    corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
+                    if corrected_text:
+                        fallback_fields = await _run_agent_extraction_impl(
+                            corrected_text, fields_config, profile_id, profile_config,
+                            _vision_fallback_used=True,
+                        )
+                        if fallback_fields:
+                            fallback_fields["_raw_text"] = corrected_text
+                            return fallback_fields
+
+                if clean_val_str not in ("null", "none", "") and not grounds_val:
+                    logger.warning(
+                        f"Grounds validation failed for combined result '{clean_val_str}'. Launching retry loop with agent_grounds."
+                    )
+                    current_prompt = (
+                        f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text[:10000]}\n\n"
+                        f"CRITICAL WARNING: В предыдущей попытке было получено значение '{clean_val_str}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
+                        f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
+                        f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
+                    )
+                    # This is clarification of one field, where null is explicitly allowed.
+                    if recovery:
+                        recovery.missing_retry = True
+                    for attempt in range(1, 3):
+                        try:
+                            grounds_result = await agent_grounds.run(
+                                current_prompt,
+                                deps=text,
+                                model_settings=_active_model_settings(),
+                            )
+                            g_data = grounds_result.data
+                            g_clean = "null"
+                            if g_data.grounds:
+                                g_clean = (
+                                    str(g_data.grounds)
+                                    .strip()
+                                    .lower()
+                                    .strip("'.\",")
+                                )
+                            if g_clean in ("null", "none", ""):
+                                grounds_val = None
+                                grounds_conf = g_data.confidence
+                                grounds_reason = g_data.reasoning
+                                break
+                            g_match = None
+                            for vg in VALID_GROUNDS:
+                                if re.search(
+                                    r"\b" + re.escape(vg.lower()) + r"(?:$|\b)",
+                                    g_clean,
+                                    re.IGNORECASE | re.UNICODE,
+                                ):
+                                    g_match = vg
+                                    break
+                            if g_match:
+                                grounds_val = g_match
+                                grounds_conf = g_data.confidence
+                                grounds_reason = g_data.reasoning
+                                break
+                            else:
+                                current_prompt = (
+                                    f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text[:10000]}\n\n"
+                                    f"CRITICAL WARNING: В предыдущей попытке ты вернул значение '{g_clean}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
+                                    f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
+                                    f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
+                                )
+                        except (UsageLimitExceeded, ExtractionStopped):
+                            raise
+                        except Exception as e:
+                            logger.warning(
+                                f"Grounds retry attempt {attempt} failed: {e}"
+                            )
+
+                    results["grounds"].update(value=grounds_val, confidence=grounds_conf, reasoning=grounds_reason)
 
     if profile_id == "rtk" and is_tax_document:
         tax_combined_fields = ["creditor", "creditor_inn", "claims_amount", "grounds"]
@@ -1707,7 +1735,7 @@ async def _run_agent_extraction_impl(
                     combined_data = result.data
                     break
 
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -1749,7 +1777,7 @@ async def _run_agent_extraction_impl(
                     )
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await run_agent_extraction(
+                        fallback_fields = await _run_agent_extraction_impl(
                             corrected_text, fields_config, profile_id, profile_config,
                             _vision_fallback_used=True,
                         )
@@ -1805,7 +1833,7 @@ async def _run_agent_extraction_impl(
                     )
                     combined_data = result.data
                     break
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -1919,7 +1947,7 @@ async def _run_agent_extraction_impl(
                     )
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await run_agent_extraction(
+                        fallback_fields = await _run_agent_extraction_impl(
                             corrected_text, fields_config, profile_id, profile_config,
                             _vision_fallback_used=True,
                         )
@@ -1940,6 +1968,8 @@ async def _run_agent_extraction_impl(
         ]
         present_rtk2_fields = [f for f in rtk2_llm_fields if f in fields_config]
         if present_rtk2_fields:
+            if recovery:
+                recovery.requested_fields = frozenset(present_rtk2_fields)
             logger.info(
                 f"Executing combined rtk2 extraction for {len(present_rtk2_fields)} fields: {present_rtk2_fields}"
             )
@@ -1975,7 +2005,7 @@ async def _run_agent_extraction_impl(
                     )
                     combined_rtk2_data = result.data
                     break
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -2036,7 +2066,7 @@ async def _run_agent_extraction_impl(
                     )
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await run_agent_extraction(
+                        fallback_fields = await _run_agent_extraction_impl(
                             corrected_text, fields_config, profile_id, profile_config,
                             _vision_fallback_used=True,
                         )
@@ -2088,7 +2118,7 @@ async def _run_agent_extraction_impl(
                     )
                     combined_rtk3_data = result.data
                     break
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -2144,7 +2174,7 @@ async def _run_agent_extraction_impl(
                     )
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await run_agent_extraction(
+                        fallback_fields = await _run_agent_extraction_impl(
                             corrected_text, fields_config, profile_id, profile_config,
                             _vision_fallback_used=True,
                         )
@@ -2200,7 +2230,7 @@ async def _run_agent_extraction_impl(
                     )
                     combined_data = result.data
                     break
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -2245,7 +2275,7 @@ async def _run_agent_extraction_impl(
                     )
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await run_agent_extraction(
+                        fallback_fields = await _run_agent_extraction_impl(
                             corrected_text, fields_config, profile_id, profile_config,
                             _vision_fallback_used=True,
                         )
@@ -2293,7 +2323,7 @@ async def _run_agent_extraction_impl(
                     )
                     combined_data = result.data
                     break
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -2332,7 +2362,7 @@ async def _run_agent_extraction_impl(
                     )
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await run_agent_extraction(
+                        fallback_fields = await _run_agent_extraction_impl(
                             corrected_text, fields_config, profile_id, profile_config,
                             _vision_fallback_used=True,
                         )
@@ -2373,7 +2403,7 @@ async def _run_agent_extraction_impl(
                 )
                 additional = additional_fields_result(response.data, text, duration_field=duration)
                 break
-            except UsageLimitExceeded:
+            except (UsageLimitExceeded, ExtractionStopped):
                 raise
             except Exception as exc:
                 logger.warning("court_additional_extraction_failed", attempt=attempt + 1, error=str(exc))
@@ -2388,12 +2418,6 @@ async def _run_agent_extraction_impl(
         field_def = fields_config[field_name]
         extraction_method = field_def.get("extraction_method", "llm")
         logger.info(f"Extracting field {field_name} using method {extraction_method}")
-
-        if profile_id == "rtk2" and field_name == "case_number":
-            from ocr_platform.services.rtk2_contract import case_field
-
-            results[field_name] = case_field(text)
-            continue
 
         if profile_id == "court_decision_ru" and field_name in [
             "case_number",
@@ -2593,7 +2617,7 @@ async def _run_agent_extraction_impl(
                                     model_settings=_active_model_settings(),
                                 )
                                 break
-                            except UsageLimitExceeded:
+                            except (UsageLimitExceeded, ExtractionStopped):
                                 raise
                             except Exception as e:
                                 import traceback
@@ -2620,7 +2644,7 @@ async def _run_agent_extraction_impl(
                                             == "search_creditor_name"
                                         ):
                                             tool_called = True
-                        except UsageLimitExceeded:
+                        except (UsageLimitExceeded, ExtractionStopped):
                             raise
                         except Exception as e:
                             logger.error(f"Error checking tool calls: {e}")
@@ -2653,7 +2677,7 @@ async def _run_agent_extraction_impl(
                                         deps=text,
                                         model_settings=_active_model_settings(),
                                     )
-                                except UsageLimitExceeded:
+                                except (UsageLimitExceeded, ExtractionStopped):
                                     raise
                                 except Exception as e:
                                     logger.warning(
@@ -2750,7 +2774,7 @@ async def _run_agent_extraction_impl(
                                 model_settings=_active_model_settings(),
                             )
                             break
-                        except UsageLimitExceeded:
+                        except (UsageLimitExceeded, ExtractionStopped):
                             raise
                         except Exception as e:
                             logger.warning(
@@ -2814,7 +2838,7 @@ async def _run_agent_extraction_impl(
                                 deps=text,
                                 model_settings=_active_model_settings(),
                             )
-                        except UsageLimitExceeded:
+                        except (UsageLimitExceeded, ExtractionStopped):
                             raise
                         except Exception as e:
                             logger.warning(
@@ -2888,7 +2912,7 @@ async def _run_agent_extraction_impl(
                                 model_settings=_active_model_settings(),
                             )
                             break
-                        except UsageLimitExceeded:
+                        except (UsageLimitExceeded, ExtractionStopped):
                             raise
                         except Exception as e:
                             logger.warning(
@@ -2932,7 +2956,7 @@ async def _run_agent_extraction_impl(
                                 model_settings=_active_model_settings(),
                             )
                             break
-                        except UsageLimitExceeded:
+                        except (UsageLimitExceeded, ExtractionStopped):
                             raise
                         except Exception as e:
                             logger.warning(
@@ -2961,7 +2985,7 @@ async def _run_agent_extraction_impl(
                     ),
                 }
 
-            except UsageLimitExceeded:
+            except (UsageLimitExceeded, ExtractionStopped):
                 raise
             except Exception as e:
                 import pydantic_ai
@@ -3012,7 +3036,7 @@ async def _run_agent_extraction_impl(
                         "source": "tool_fallback",
                     }
                     logger.info("Fallback search for INN returned no valid results.")
-            except UsageLimitExceeded:
+            except (UsageLimitExceeded, ExtractionStopped):
                 raise
             except Exception as e:
                 logger.warning(f"Forced search_creditor_inn failed: {e}")
@@ -3070,7 +3094,7 @@ async def _run_agent_extraction_impl(
                         logger.info(
                             "Fallback postal-index search returned no valid results."
                         )
-                except UsageLimitExceeded:
+                except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
                     logger.warning(f"Forced search_postal_index_by_address failed: {e}")
@@ -3084,7 +3108,7 @@ async def _run_agent_extraction_impl(
     try:
         lf = _get_lf_client()
         lf.update_current_generation(model=_active_model.get().name())
-    except UsageLimitExceeded:
+    except (UsageLimitExceeded, ExtractionStopped):
         raise
     except Exception:
         logger.debug("langfuse_update_generation_skipped")

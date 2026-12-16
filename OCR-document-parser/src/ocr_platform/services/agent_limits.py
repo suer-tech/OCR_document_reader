@@ -13,6 +13,7 @@ from pydantic_ai.settings import merge_model_settings
 from pydantic_ai.usage import Usage, UsageLimits
 
 from ocr_platform.observability.logging import get_logger
+from ocr_platform.services.model_json import ExtractionStopped, agent_result_type
 
 MAX_AGENT_REQUESTS = 3
 logger = get_logger(__name__)
@@ -50,6 +51,13 @@ class BoundedAgent(Agent):
         self._budget_result_type = result_type
 
     async def run(self, *args, usage_limits=None, **kwargs):
+        token = agent_result_type.set(kwargs.get("result_type") or self._budget_result_type)
+        try:
+            return await self._run_bounded(*args, usage_limits=usage_limits, **kwargs)
+        finally:
+            agent_result_type.reset(token)
+
+    async def _run_bounded(self, *args, usage_limits=None, **kwargs):
         limits = usage_limits or UsageLimits()
         limit = limits.request_limit
         limits = replace(
@@ -105,6 +113,8 @@ class BoundedAgent(Agent):
             )
             data = await self._validate_result(data, context, None)
             return replace(final, data=data)
+        except ExtractionStopped:
+            raise
         except Exception as exc:
             # Never restart the tool loop if even this single final answer is invalid.
             raise UsageLimitExceeded(f"Final answer without tools could not be validated: {exc}") from exc

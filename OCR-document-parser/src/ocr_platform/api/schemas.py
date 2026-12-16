@@ -182,6 +182,11 @@ class DocumentResultResponse(BaseModel):
     fields: Dict[str, FieldValue] = Field(
         default_factory=dict,
         description="""Словарь: системное имя поля → объект FieldValue с name, value, reasoning, confidence, source и extraction_method.
+Если модель вернула повреждённый JSON, сервис пробует исправить обрамление и разделители.
+При непригодном ответе или полностью пустом извлечении предусмотрен один резервный запрос к
+deepseek/deepseek-v4.1-flash-1214. При окончательном сбое human_review_required=true,
+human_review_reason содержит причины. Подтверждённые данные сохраняются. При полном сбое
+часть полей может отсутствовать. Явный отказ провайдера не повторяется.
 Ниже описаны значения value. Ненайденные значения могут быть null; обязательность в профиле
 используется для валидации и не гарантирует, что значение найдено. Даты имеют формат ДД.ММ.ГГГГ,
 если для поля не указано иное. Если другой тип не оговорён, value — строка или null.
@@ -337,6 +342,7 @@ PDF без текста, смешанные PDF и фото отправляют
 Для `procedure_completion` (Акт о завершении процедуры):
 Укажите тип явно при отправке. Gemini Argon (`google/gemini-4-argon`) через RouterAI
 извлекает значения по всему акту с дословными цитатами. `confidence` — оценка модели от 0 до 1.
+При полном сбое из полей профиля остаётся только диагностика completion_result.
 Даты имеют формат YYYY-MM-DD. Поля о новой процедуре относятся к переходу РД → РИ.
 * `document_is_completion_act` — Подтверждено ли завершение процедуры, boolean/null.
 * `document_type` — determination, decision, resolutive_only, other или null.

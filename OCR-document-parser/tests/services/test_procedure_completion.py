@@ -207,7 +207,7 @@ def test_completion_is_explicit_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_missing_date", [False, True])
+@pytest.mark.parametrize("retry_missing_date", [False, True, "manual"])
 async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_path, retry_missing_date):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
@@ -226,7 +226,9 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
         monkeypatch.setattr(worker, name, MagicMock())
     first = evidence()
     responses = [SimpleNamespace(parsed=first, winner_model="test-model")]
-    if retry_missing_date:
+    if retry_missing_date == "manual":
+        responses = [None, SimpleNamespace(parsed={}, winner_model="deepseek/deepseek-v4.1-flash-1214")]
+    elif retry_missing_date:
         responses.append(SimpleNamespace(parsed={"judicial_act_date": first["judicial_act_date"]},
                                          winner_model="test-model"))
         first["judicial_act_date"] = fact()
@@ -245,15 +247,36 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
         await worker._process_pipeline_run_impl("completion-run")
         assert gateway.call_count == (2 if retry_missing_date else 1)
         assert all(call.kwargs["user_content"] == source for call in gateway.call_args_list)
-        assert all(call.kwargs["models"] == ["google/gemini-4-argon"] for call in gateway.call_args_list)
+        expected = ["google/gemini-4-argon"] * len(responses)
+        if retry_missing_date == "manual":
+            expected[-1] = "deepseek/deepseek-v4.1-flash-1214"
+        assert [call.kwargs["models"] for call in gateway.call_args_list] == [[model] for model in expected]
         assert all(call.kwargs["response_schema"] == {"type": "json_object"} for call in gateway.call_args_list)
-        if retry_missing_date:
+        if retry_missing_date is True:
             schema = json.loads(gateway.call_args.kwargs["system_prompt"].rsplit("\nJSON Schema ответа:\n", 1)[1])
             assert list(schema["properties"]) == ["judicial_act_date"]
         with TestClient(app) as client:
             response = client.get("/documents/completion-doc/result")
         assert response.status_code == 200
         payload = response.json()
+        if retry_missing_date == "manual":
+            await worker._process_pipeline_run_impl("completion-run")
+            assert gateway.call_count == 2
+            with sessions() as session:
+                assert session.query(models.StructuredVersion).count() == 1
+                assert session.query(models.QualityScore).count() == 1
+            webhook.assert_awaited_once()
+            sent = webhook.await_args.args[1]
+            assert payload["human_review_required"] is sent["human_review_required"] is True
+            assert payload["validation_status"] == sent["validation_status"] == "errors"
+            reason = payload["human_review_reason"]
+            assert sent["human_review_reason"] == reason and "схем" in reason
+            assert all(model in reason for model in expected)
+            assert set(payload["fields"]) == {"completion_result", "processing_started_at"}
+            assert sent["fields"] == payload["fields"]
+            with sessions() as session:
+                assert session.get(models.PipelineRun, "completion-run").status == "done"
+            return
         assert payload["fields"]["debtor_inn"]["value"] == "012345678901"
         assert payload["fields"]["judicial_act_date"]["value"] == "2026-01-31"
         assert payload["fields"]["debt_release_status"]["value"] == "applies"

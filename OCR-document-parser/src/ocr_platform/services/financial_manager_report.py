@@ -23,6 +23,7 @@ from ocr_platform.services.financial_manager_report_prompts import (
 from ocr_platform.services.financial_manager_report_schema import (
     Fact, FinancialManagerReport, Money, MoneyRetry, PageText, ReportModel, ScannedReport, Section, Source, Transcription,
 )
+from ocr_platform.services.model_json import LlmResponseFailure, current_recovery, recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 
 REVIEW_CODE = "financial_manager_report_requires_review"
@@ -99,7 +100,8 @@ def _numbered_text(pages: list[ReportPage]) -> str:
     return "\n\f\n".join(f"[Страница {page.number}]\n{page.native_text}" for page in pages)
 
 
-async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run_id, targets=None) -> dict:
+async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run_id, targets=None,
+               transcript_pages=None, accepted_cells=None) -> dict:
     numbers = ", ".join(str(page.number) for page in pages)
     images = [page.image for page in pages if page.image is not None]
     if images:
@@ -114,13 +116,38 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
     system_prompt = prompt + "\nJSON Schema ответа:\n" + json.dumps(
         schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"),
     )
+    def validate_response(data, fallback):
+        if "pages" in schema.model_fields:
+            # One bad record must not invalidate readable siblings. Use the same
+            # page identity and duplicate checks as the downstream merge.
+            # A field retry sees the whole scan for context, but only missing
+            # pages are eligible for the transcript merge.
+            expected = pages if transcript_pages is None else transcript_pages
+            transcripts = _valid_transcripts(data, {page.number for page in expected})
+            for page in expected:
+                item = transcripts.get(page.number)
+                if not item:
+                    continue
+                text = (item.text or "").strip()
+                if item.status in {"readable", "partial"} and text:
+                    return
+                if item.status == "blank" and not page.native_text and not text:
+                    return
+            data = {k: v for k, v in data.items() if k != "pages"}
+        validate_fields_reply(data, schema, partial=True, allow_absent=task.endswith("_retry") and not fallback)
+        if accepted_cells is not None:
+            cells = MoneyRetry.model_validate(data).cells
+            if (fallback or any(cell.fact.value is not None for cell in cells)) and not accepted_cells(cells):
+                raise LlmResponseFailure("invalid_schema")
+
     response = await asyncio.to_thread(
         call_llm_json_with_fallback, provider=config["provider"], models=[config["model"]],
         task_name=task, request_type=task, profile_id=PROFILE_ID, document_id=document_id,
         pipeline_run_id=pipeline_run_id, temperature=0.0,
         timeout_seconds=float(config.get("timeout_seconds", 180)),
-        reasoning_effort=config.get("reasoning_effort", "low"), max_tokens=int(config.get("max_tokens", 16384)),
+        reasoning_effort=config.get("reasoning_effort", "low"),
         system_prompt=system_prompt, user_content=user_content, image_parts=images or None,
+        validate_reply=validate_response,
         response_schema={"type": "json_object"},
     )
     if response is not None and isinstance(response.parsed, dict):
@@ -432,9 +459,30 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
         return
     targets = dict(enumerate(pending, 1))
     requested_pages = set().union(*(target.pages for target in pending))
+
+    def accepted_cells(cells):
+        # Use the same targets, evidence and column checks before accepting a
+        # model reply and before applying it. Validation must not mutate rows.
+        accepted = []
+        counts = Counter(cell.target_id for cell in cells)
+        for cell in cells:
+            target = targets.get(cell.target_id)
+            if target is None or counts[cell.target_id] != 1:
+                continue
+            value, source, _ = _fact(cell.fact, len(pages))
+            if (value is None or source["page"] not in target.pages
+                    or not all(key in source for key in CELL_LABELS)
+                    or _money_column(source["column"]) != target.field
+                    or source["page"] not in printed
+                    or not printed[source["page"]].confirms(target.row, target.field, source, value)
+                    or any(_normalize(source[key]) != label for key, label in target.labels.items())):
+                continue
+            accepted.append((target, cell))
+        return accepted
+
     response = await _ask(
         MoneyRetry, RETRY_MONEY, [page for page in pages if page.number in requested_pages], config,
-        task="financial_manager_report_money_retry", **context,
+        task="financial_manager_report_money_retry", accepted_cells=accepted_cells, **context,
         targets=[
             {"target_id": target_id, "field": target.field, "pages": sorted(target.pages),
              "location": target.labels, **target.context}
@@ -445,19 +493,7 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
         response = MoneyRetry.model_validate(response)
     except ValidationError:
         return
-    counts = Counter(cell.target_id for cell in response.cells)
-    for cell in response.cells:
-        target = targets.get(cell.target_id)
-        if target is None or counts[cell.target_id] != 1:
-            continue
-        value, source, _ = _fact(cell.fact, len(pages))
-        if (value is None or source["page"] not in target.pages
-                or not all(key in source for key in CELL_LABELS)
-                or _money_column(source["column"]) != target.field
-                or source["page"] not in printed
-                or not printed[source["page"]].confirms(target.row, target.field, source, value)
-                or any(_normalize(source[key]) != label for key, label in target.labels.items())):
-            continue
+    for target, cell in accepted_cells(response.cells):
         setattr(target.row, target.field, cell.fact)
 
 
@@ -699,6 +735,11 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
             _merge_transcripts(parsed, missing, payload)
             _, missing = _assemble(missing, parsed)
         text_pages, _ = _assemble(pages, parsed)
+        recovery = current_recovery.get()
+        if recovery and not recovery.terminal:
+            # A failed scan transcription still leaves independent native text.
+            # Keep its diagnostic and allow the separate text extraction stage.
+            recovery.blocked = False
         primary = await _ask(FinancialManagerReport, EXTRACT_REPORT, text_pages, config,
                              task="financial_manager_report_fields", **context)
 
@@ -728,7 +769,7 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
                 ids = ", ".join(str(p.number) for p in missing)
                 prompt += TRANSCRIBE_PAGES + f"\nВ массив pages включи только страницы с номерами {ids}."
             schema = create_model("MissingRequiredReportFields", __base__=ReportModel, **pending)
-            payload = await _ask(schema, prompt, inputs, config,
+            payload = await _ask(schema, prompt, inputs, config, transcript_pages=missing,
                                  task="financial_manager_report_required_retry", **context)
         if missing:
             _merge_transcripts(parsed, missing, payload)
@@ -753,6 +794,7 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
     return build_fields(report, len(pages), profile, texts=texts, printed=printed), text_pages, incomplete
 
 
+@recover_fields
 async def extract_fields(
     storage_path: str, profile: dict, *, document_id=None, pipeline_run_id=None,
     source_text: str | None = None, content_type: str = "pdf",

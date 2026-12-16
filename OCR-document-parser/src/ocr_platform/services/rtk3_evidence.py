@@ -19,6 +19,7 @@ import httpx
 
 from ocr_platform.config.settings import get_settings
 from ocr_platform.services import rtk3_requisites as requisites
+from ocr_platform.services.model_json import recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.field_retries import (
@@ -1178,6 +1179,7 @@ def _missing_claim_values(name: str, value) -> bool:
     return has_empty_value(value)
 
 
+@recover_fields
 async def extract_rtk3(text: str, profile: dict) -> dict:
     """One extraction and at most three retries of missing/invalid components."""
     config = profile["models"]["llm_extraction"]
@@ -1226,10 +1228,13 @@ async def extract_rtk3(text: str, profile: dict) -> dict:
                 api_key=settings.router_ai_api_key if config["provider"] == "router_ai" else None,
                 base_url=settings.router_ai_base_url if config["provider"] == "router_ai" else None,
                 models=[config["model"]], system_prompt=system, user_content=text,
+                validate_reply=lambda data, fallback, contract=schema_model, retry=bool(attempt): validate_fields_reply(
+                    data, contract, allow_absent=retry and not fallback,
+                ),
                 response_schema={"type": "json_schema", "json_schema": {
                     "name": "rtk3_document_evidence", "strict": True, "schema": schema_model.model_json_schema()}},
                 temperature=float(config.get("temperature", 0)), reasoning_effort=config.get("reasoning_effort", "low"),
-                max_tokens=int(config.get("max_tokens", 16384)), failure_details=failure_details,
+                failure_details=failure_details,
                 mlflow_params={"field_retry": attempt, "requested_fields": ",".join(sorted(pending))},
             )
             if result is None:

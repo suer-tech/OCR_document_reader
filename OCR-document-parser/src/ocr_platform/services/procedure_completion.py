@@ -10,6 +10,7 @@ from datetime import date
 from typing import Generic, Literal, TypeVar
 
 from ocr_platform.api.schemas import ValidationIssue
+from ocr_platform.observability import timeline
 from ocr_platform.services.court_decision_legacy_rules import (
     _OPERATIVE_HEADING,
     _add_months,
@@ -17,10 +18,12 @@ from ocr_platform.services.court_decision_legacy_rules import (
 from ocr_platform.services.court_procedure_duration import extract_procedure_duration
 from ocr_platform.services.field_retries import (
     MAX_EMPTY_FIELD_RETRIES,
+    empty_value,
     preserves_values,
     required_names,
 )
-from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
+from ocr_platform.services.llm_gateway import LlmJsonResult, call_llm_json_with_fallback
+from ocr_platform.services.model_json import describe_error
 from ocr_platform.services.rtk3_evidence import money, normalize_case
 from ocr_platform.services.rtk3_requisites import creditor_value, date_value
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
@@ -462,20 +465,59 @@ def build_fields(evidence: CompletionEvidence, text: str, model: str) -> dict:
     return fields
 
 
+def _manual_review(fields: dict, reason: str) -> dict:
+    timeline.event("completion_review", "error", private={"reason": reason})
+    outcome = fields.setdefault("completion_result", {
+        "value": None, "confidence": None, "source": None, "reasoning": reason,
+        "extraction_method": "llm", "prompt_version": PROMPT_VERSION,
+    })
+    outcome["extraction_error"] = reason
+    return fields
+
+
+def _validate_reply(
+    result: LlmJsonResult, schema: type[BaseModel], data: dict | None, fields: dict, text: str,
+) -> tuple[dict | None, dict | None, str | None]:
+    try:
+        patch = schema.model_validate(result.parsed).model_dump()
+        merged = {**(data or {}), **patch}
+        evidence = CompletionEvidence.model_validate(merged)
+    except ValidationError as exc:
+        # Never forward a provider-supplied key, value or exception string.
+        error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        name = next(iter(error["loc"]), None)
+        target = name if name in schema.model_fields else "ответ"
+        return None, None, f"нарушена схема JSON ({target}, {error['type']}, ошибок: {exc.error_count()})"
+    candidate = build_fields(evidence, text, result.winner_model)
+    if all(empty_value(item["value"]) for item in candidate.values()):
+        return None, None, "ни одно поле не подтверждено"
+    for name, old in fields.items():
+        if not preserves_values(old["value"], candidate[name]["value"]):
+            return None, None, f"повтор изменил подтверждённое поле {name}"
+        if name not in patch and old.get("model") and old["value"] == candidate[name]["value"]:
+            candidate[name]["model"] = old["model"]
+    return merged, candidate, None
+
+
 async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline_run_id: str) -> dict:
     config = profile["models"]["llm_extraction"]
     text = _without_page_stamps(text)
     if not text.strip():
-        return _unavailable_fields(profile, "Текст судебного акта пуст.")
+        return _manual_review({}, "Текст судебного акта пуст. Извлечение не запускалось.")
 
-    fields = _unavailable_fields(profile, "Модель не вернула результат в формате профиля завершения процедуры.")
+    fields = {}
     required = required_names(profile["fields"])
+    pending = required.copy()
     data = None
-    failure = {}
-    for attempt in range(MAX_EMPTY_FIELD_RETRIES + 1):
-        pending = {name for name in required if fields[name]["value"] is None}
-        if not pending:
-            break
+    failures = []
+    # Missing-field retries are distinct from a single technical fallback.
+    for attempt in range(MAX_EMPTY_FIELD_RETRIES + 2):
+        fallback = bool(failures)
+        model = config["fallback_model"] if fallback else config["model"]
+        if fallback:
+            timeline.event("completion_fallback", retry=attempt, private={
+                "model": model, "cause": failures[-1], "pending": sorted(pending),
+            })
         schema = CompletionEvidence
         system = INSTRUCTION
         if data is not None:
@@ -492,38 +534,41 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
         system += "\nJSON Schema ответа:\n" + json.dumps(
             schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"),
         )
+        failure = {}
         result = await asyncio.to_thread(
             call_llm_json_with_fallback, task_name=PROMPT_VERSION, provider=config["provider"],
             request_type="procedure_completion_fields", profile_id=PROFILE,
             document_id=document_id, pipeline_run_id=pipeline_run_id,
-            models=[config["model"]], timeout_seconds=config["timeout_seconds"],
+            models=[model], timeout_seconds=config["timeout_seconds"],
             system_prompt=system, user_content=text, temperature=config["temperature"],
-            reasoning_effort=config["reasoning_effort"], max_tokens=config["max_tokens"],
+            reasoning_effort=config["reasoning_effort"],
             failure_details=failure, mlflow_params={"field_retry": attempt, "prompt_version": PROMPT_VERSION},
             response_schema={"type": "json_object"},
         )
         if result is None:
-            if failure.get("terminal"):
+            error = describe_error(failure)
+        else:
+            merged, candidate, error = _validate_reply(result, schema, data, fields, text)
+        if error:
+            timeline.event("completion_validation", "error", retry=attempt, private={"model": model, "cause": error})
+            failures.append(f"{model}: {error}")
+            if fallback or failure.get("terminal"):
                 break
             continue
-        try:
-            patch = schema.model_validate(result.parsed).model_dump()
-            candidate_data = {**(data or {}), **patch}
-            evidence = CompletionEvidence.model_validate(candidate_data)
-        except ValidationError:
-            continue
-        candidate = build_fields(evidence, text, result.winner_model)
-        if any(not preserves_values(info["value"], candidate[name]["value"]) for name, info in fields.items()):
-            continue
-        data, fields = candidate_data, candidate
-    return fields
 
+        data, fields = merged, candidate
+        pending = {name for name in required if empty_value(fields[name]["value"])}
+        timeline.event("completion_validation", retry=attempt, private={"model": model, "pending": sorted(pending)})
+        if not pending:
+            return fields
+        if fallback:
+            failures.append(f"{model}: неполный ответ")
+            break
+        if attempt == MAX_EMPTY_FIELD_RETRIES:
+            return fields
 
-def _unavailable_fields(profile: dict, error: str) -> dict:
-    return {name: {"value": [] if name in LIST_FIELDS else None, "confidence": None, "source": None, "reasoning": error,
-                   "extraction_method": "llm", "prompt_version": PROMPT_VERSION,
-                   **({"validation_issue": error} if name == "completion_result" else {})}
-            for name in profile["fields"]}
+    reason = ". ".join(failures) + ". Не подтверждены: " + ", ".join(sorted(pending)) + "."
+    return _manual_review(fields, reason)
 
 
 def field_issues(fields: dict, profile: dict) -> list[ValidationIssue]:
@@ -585,4 +630,6 @@ def field_issues(fields: dict, profile: dict) -> list[ValidationIssue]:
         issues.sort(key=lambda issue: issue.field_name != "debt_release_status")
     elif is_new and problems.get("completion_result") == INFERRED_TRANSITION_REASON:
         issues.sort(key=lambda issue: issue.field_name != "completion_result")
+    if error := fields.get("completion_result", {}).get("extraction_error"):
+        issues.insert(0, ValidationIssue(code=REVIEW_CODE, field_name="completion_result", message=error))
     return issues

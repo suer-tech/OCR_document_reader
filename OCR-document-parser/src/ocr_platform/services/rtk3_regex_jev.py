@@ -17,6 +17,7 @@ from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services import rtk3_requisites as req
+from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
 from ocr_platform.services.field_retries import preserves_values
 from ocr_platform.services.rtk3_evidence import (
@@ -184,11 +185,16 @@ async def _gemini(
                           "rtk3_principal_retry" if principal_retry is not None else "rtk3_money_clarification" if money_questions else "rtk3_components"),
             **context, models=[config["model"]],
             system_prompt=instructions, user_content=json.dumps(body, ensure_ascii=False),
+            validate_reply=lambda data, fallback: validate_fields_reply(
+                data, model, partial=True, allow_absent=not fallback and bool(
+                    evidence_questions or money_questions or creditor_subject or principal_retry is not None
+                ),
+            ),
             response_schema={"type": "json_schema", "json_schema": {
                 "name": "rtk3_missing_fields", "strict": True, "schema": model.model_json_schema(),
             }},
             timeout_seconds=float(config.get("timeout_seconds", 180)), temperature=float(config.get("temperature", 0)),
-            reasoning_effort=config.get("reasoning_effort", "low"), max_tokens=int(config.get("max_tokens", 16384)),
+            reasoning_effort=config.get("reasoning_effort", "low"),
             mlflow_params={"requested_fields": ",".join(property_types)},
         )
     except (ValidationError, ValueError, TypeError, httpx.HTTPError) as exc:
@@ -206,6 +212,9 @@ async def _gemini(
             items[name] = TypeAdapter(annotation).validate_python(result.parsed[name])
         except ValidationError:
             logger.warning("rtk3_gemini_field_invalid", **context, field=name)
+    if items and getattr(result, "winner_model", None) == FALLBACK_MODEL:
+        # Internal provenance only, never populated from the model's JSON.
+        items["_route"] = "deepseek"
     return items
 
 
@@ -330,7 +339,8 @@ def _scalar_fields(
             f"Не установлено обязательное значение РТК3: {name}."
         )
         result[name] = _field(value, verification=approved if value is not None else None,
-                              quote=fact.quote if fact and value is not None else "", issue=issue)
+                              quote=fact.quote if fact and value is not None else "", issue=issue,
+                              route=response.get("_route", "gemini_argon"))
     for name in ("debtor_inn", "creditor_inn"):
         if name in result and result[name]["value"] is None:
             in_ocr = any(name == "creditor_inn" or len(digits) == 12 for digits in req.INN.findall(text))
@@ -839,7 +849,8 @@ def _document_pledge(fact: PledgeFact | None, text: str, rows: list[dict]) -> st
     return None
 
 
-def _model_claims(text: str, profile: dict, response: dict, scalar: dict, *, confirmed_absence=None) -> dict:
+def _model_claims(text: str, profile: dict, response: dict, scalar: dict, *, confirmed_absence=None,
+                  previous=None, patch=None) -> dict:
     claims = response.get("claims") or []
     if not claims:
         return _claim_outputs([], ["Не установлены включённые требования."])
@@ -853,9 +864,20 @@ def _model_claims(text: str, profile: dict, response: dict, scalar: dict, *, con
         uncertainty=response.get("uncertainty") or "",
     )
     fields = build_fields(evidence, text, profile, recover_from_source=False, confirmed_absence=confirmed_absence)
-    return {name: {**fields[name], "extraction_route": "computed" if name in {
-        "secured_by_pledge", "total_claimed_amount"} else "gemini_argon"}
-        for name in ("claims", "pledge_resolution", "secured_by_pledge", "total_claimed_amount") if name in fields}
+    result = {}
+    for name in ("claims", "pledge_resolution", "secured_by_pledge", "total_claimed_amount"):
+        if name not in fields:
+            continue
+        route = response.get("_route", "gemini_argon")
+        if name in {"secured_by_pledge", "total_claimed_amount"}:
+            route = "computed"
+        elif patch is not None and previous and name in previous:
+            # Preserve the source of unchanged fields and of earlier accepted patches.
+            route = previous[name]["extraction_route"]
+            if fields[name]["value"] != previous[name]["value"] and route != patch.get("_route", "gemini_argon"):
+                route = "merged_evidence"
+        result[name] = {**fields[name], "extraction_route": route}
+    return result
 
 
 def _itemized_principal(patch: Components | None, claim: Claim, text: str) -> bool:
@@ -963,7 +985,7 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
             updated = list(evidence)
             updated[index] = current.model_copy(update={"included_total": Fact(value=patch.amount, quote=patch.quote),
                                                          "total_scope": patch.scope})
-            candidate = _model_claims(text, profile, {**response, "claims": updated}, fields,
+            candidate = _model_claims(text, profile, {**response, "claims": updated}, fields, previous=claims, patch=answers,
                                       confirmed_absence=confirmed_absence)
             if all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items()):
                 claims, evidence = candidate, updated
@@ -1005,7 +1027,7 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
             update["total_scope"] = patch.total_scope
         updated = [*evidence]
         updated[index] = current.model_copy(update=update)
-        candidate = _model_claims(text, profile, {**response, "claims": updated}, fields, confirmed_absence=absent)
+        candidate = _model_claims(text, profile, {**response, "claims": updated}, fields, previous=claims, patch=answers, confirmed_absence=absent)
         output = candidate["claims"]["value"]
         if (len(output) == len(rows) and output[index][field] is not None
                 and all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items())):
@@ -1044,11 +1066,11 @@ async def _clarify_evidence(text, profile, context, response, fields, claims):
                             evidence_questions=questions)
     if patch := patches.get("grounds"):
         if value := _model_fact("grounds", patch, text, fields.get("creditor", {}).get("value")):
-            fields["grounds"] = _field(value, quote=patch.quote)
+            fields["grounds"] = _field(value, quote=patch.quote, route=patches.get("_route", "gemini_argon"))
             response["grounds"] = patch
     if single and (salary := patches.get("claim_1_is_salary_or_severance")) and salary.value is not None:
         updated = [evidence[0].model_copy(update={"is_salary_or_severance": salary.value, "salary_quote": salary.quote})]
-        candidate = _model_claims(text, profile, {**response, "claims": updated}, fields)
+        candidate = _model_claims(text, profile, {**response, "claims": updated}, fields, previous=claims, patch=patches)
         if candidate["claims"]["value"][0]["is_salary_or_severance"] is salary.value:
             response["claims"], claims = updated, candidate
     if single and (patch := patches.get("document_pledge")) and _document_pledge(patch, text, rows):
@@ -1056,14 +1078,16 @@ async def _clarify_evidence(text, profile, context, response, fields, claims):
         contracts = req.contract_numbers(patch.quote)
         if within_row or (contracts and contracts.keys() == req.contract_numbers(evidence[0].decision_quote).keys()):
             response["document_pledge"] = patch
+            response["_pledge_route"] = patches.get("_route", "gemini_argon")
         if within_row:
             updated = [response["claims"][0].model_copy(update={"pledge_resolution": patch.value, "pledge_quote": patch.quote})]
-            candidate = _model_claims(text, profile, {**response, "claims": updated}, fields)
+            candidate = _model_claims(text, profile, {**response, "claims": updated}, fields, previous=claims, patch=patches)
             if candidate["pledge_resolution"]["value"] == patch.value:
                 response["claims"], claims = updated, candidate
     return claims
 
 
+@recover_fields
 async def extract_fields(
     text: str, profile: dict, *, document_id: str | None = None, pipeline_run_id: str | None = None,
 ) -> dict:
@@ -1093,7 +1117,7 @@ async def extract_fields(
         fact = answer.get("creditor_inn")
         value = _model_fact("creditor_inn", fact, text, unresolved, unresolved)
         if value:
-            fields["creditor_inn"] = _field(value, quote=fact.quote)
+            fields["creditor_inn"] = _field(value, quote=fact.quote, route=answer.get("_route", "gemini_argon"))
     debtor_inn = fields.get("debtor_inn", {}).get("value")
     if debtor_inn and debtor_inn == fields.get("creditor_inn", {}).get("value"):
         fields["creditor_inn"] = _field(
@@ -1130,7 +1154,8 @@ async def extract_fields(
                 "components": [*kept, *patch.items], "principal_by_remainder": False,
                 "complete_categories": list(dict.fromkeys([*current.complete_categories, "principal_debt"])),
             })
-            candidate = _model_claims(text, profile, updated, fields, confirmed_absence=absent)
+            candidate = _model_claims(text, profile, updated, fields, confirmed_absence=absent,
+                                      previous=claims, patch=patches)
             if (len(candidate["claims"]["value"]) == len(rows)
                     and all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items())
                     and _fits_award(candidate["claims"]["value"][i], total, anchors[i].quote)):
@@ -1152,6 +1177,7 @@ async def extract_fields(
         pledge = response.get("document_pledge")
         status = _document_pledge(pledge, text, claims["claims"]["value"])
         if status is not None:
-            fields["pledge_resolution"] = _field(status, quote=pledge.quote)
+            route = response.get("_pledge_route", response.get("_route", "gemini_argon"))
+            fields["pledge_resolution"] = _field(status, quote=pledge.quote, route=route)
             fields["secured_by_pledge"] = _field(status == "yes", quote=pledge.quote, route="computed")
     return {name: fields[name] for name in profile["fields"] if name in fields}

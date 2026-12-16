@@ -16,6 +16,10 @@ from langfuse import observe
 from langfuse._client.get_client import get_client as _get_langfuse_client
 
 from ocr_platform.observability import timeline, trace_http
+from ocr_platform.services.model_json import (
+    FALLBACK_MODEL, chat_response_text as _chat_response_text, current_recovery, describe_error, failure_info, parse_model_json,
+    LlmResponseFailure,  # noqa: F401 - compatibility with existing imports from llm_gateway
+)
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID as REPORT_PROFILE_ID
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
@@ -51,37 +55,6 @@ class LlmJsonResult:
     total_latency_ms: float
     token_usage: LlmTokenUsage | None
     avg_total_tokens: float | None
-
-
-class LlmResponseFailure(ValueError):
-    """A provider reply is not a field extraction or a finding of absence."""
-
-    def __init__(self, code: str, *, terminal: bool = False):
-        super().__init__(code)
-        self.code = code
-        self.terminal = terminal
-
-
-def _chat_response_text(data: Any) -> str:
-    if not isinstance(data, dict):
-        raise LlmResponseFailure("invalid_response")
-    if data.get("error"):
-        raise LlmResponseFailure("provider_error")
-    choices = data.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise LlmResponseFailure("empty_choices")
-    choice = choices[0]
-    message = choice.get("message") or {}
-    if not isinstance(message, dict):
-        raise LlmResponseFailure("invalid_message")
-    if message.get("refusal") or choice.get("finish_reason") == "content_filter" or choice.get("native_finish_reason") == "refusal":
-        raise LlmResponseFailure("provider_refusal", terminal=True)
-    if choice.get("finish_reason") == "length":
-        raise LlmResponseFailure("truncated_response")
-    content = message.get("content")
-    if not isinstance(content, str) or not content.strip():
-        raise LlmResponseFailure("empty_content")
-    return content
 
 
 def _truncate_text(value: str, limit: int = 50000) -> str:
@@ -216,20 +189,29 @@ def call_llm_json_with_fallback(
     reasoning_effort: str | None = None,
     mlflow_tags: dict[str, str] | None = None,
     mlflow_params: dict[str, Any] | None = None,
-    max_tokens: int | None = None,
+    validate_reply: Callable[[dict, bool], None] | None = None,
     decisions_questions: dict[str, dict[str, Any]] | None = None,
     decisions_state: str | dict[str, Any] | None = None,
     failure_details: dict[str, Any] | None = None,
     image_parts: list[dict[str, Any]] | None = None,
 ) -> LlmJsonResult | None:
+    recovery = current_recovery.get() if validate_reply is not None and decisions_questions is None else None
     if failure_details is not None:
         failure_details.clear()
+    if recovery and recovery.blocked:
+        if failure_details is not None:
+            failure_details.update(code="exhausted", terminal=True)
+        return None
+    reasons = []
+    if recovery and models and provider == "router_ai" and FALLBACK_MODEL not in models:
+        models = [*models, FALLBACK_MODEL]
     resolved_api_key, resolved_base_url = _resolve_provider_credentials(
         provider, api_key, base_url
     )
     attempts: list[dict[str, Any]] = []
     call_started = perf_counter()
     normalized_profile_id = profile_id or "all"
+    completion = profile_id == "procedure_completion" and request_type == "procedure_completion_fields"
     logger.info(
         "llm_call_started",
         task_name=task_name,
@@ -242,6 +224,10 @@ def call_llm_json_with_fallback(
         timeout_seconds=timeout_seconds,
     )
     if not resolved_api_key or not resolved_base_url or not models:
+        if recovery:
+            recovery.stop(["Нет настроек подключения к модели"], terminal=True)
+        if (completion or recovery) and failure_details is not None:
+            failure_details.update(code="missing_configuration", terminal=True)
         logger.warning(
             "llm_call_skipped",
             task_name=task_name,
@@ -278,6 +264,10 @@ def call_llm_json_with_fallback(
     with httpx.Client(timeout=timeout_seconds) as client:
         trace_http.instrument(client, "llm_gateway")
         for model_name in models:
+            if recovery and reasons:
+                timeline.event("model_fallback", retry=len(attempts), private={
+                    "model": model_name, "cause": reasons[-1], "task": task_name,
+                })
             timeline.event("model_attempt", retry=len(attempts), private={
                 "task": task_name, "provider": provider, "model": model_name,
                 "previous": attempts[-1].get("status") if attempts else None,
@@ -295,8 +285,6 @@ def call_llm_json_with_fallback(
             }
             if reasoning_effort:
                 payload["reasoning_effort"] = reasoning_effort
-            if max_tokens is not None:
-                payload["max_tokens"] = max_tokens
             if decisions_questions is not None:
                 # Native Decisions does not accept chat parameters or messages.
                 payload = {
@@ -322,7 +310,10 @@ def call_llm_json_with_fallback(
                     response_text = json.dumps(data, ensure_ascii=False)
                 else:
                     response_text = _chat_response_text(data)
-                    parsed = json.loads(response_text)
+                    parsed = (parse_model_json(response_text, model_name)
+                              if completion or recovery else json.loads(response_text))
+                    if recovery:
+                        validate_reply(parsed, model_name == FALLBACK_MODEL)
                 usage = _extract_token_usage(data)
 
                 attempt_latency_ms = round((perf_counter() - attempt_started) * 1000, 2)
@@ -410,6 +401,8 @@ def call_llm_json_with_fallback(
                 except Exception:
                     logger.debug("langfuse_update_generation_skipped")
 
+                if failure_details is not None:
+                    failure_details.clear()
                 return LlmJsonResult(
                     parsed=parsed,
                     winner_model=model_name,
@@ -419,12 +412,14 @@ def call_llm_json_with_fallback(
                     avg_total_tokens=avg_total_tokens,
                 )
             except Exception as exc:
-                code = exc.code if isinstance(exc, LlmResponseFailure) else type(exc).__name__
-                error = code if normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
+                details = failure_info(exc, envelope=not response_text)
+                code = details["code"]
+                error = code if recovery or completion or normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
+                if recovery:
+                    reasons.append(f"{model_name}: {describe_error(details)}")
                 if failure_details is not None:
-                    failure_details.update(code=code,
-                                           terminal=isinstance(exc, LlmResponseFailure) and exc.terminal,
-                                           model=model_name)
+                    failure_details.clear()
+                    failure_details.update(details, model=model_name)
                 attempt_latency_ms = round((perf_counter() - attempt_started) * 1000, 2)
                 attempts.append(
                     {
@@ -447,11 +442,15 @@ def call_llm_json_with_fallback(
                 )
                 timeline.event("model_parsed", "error", private={
                     "error": type(exc).__name__, "model": model_name,
-                    "terminal": isinstance(exc, LlmResponseFailure) and exc.terminal,
+                    "terminal": details["terminal"],
                 })
-                if isinstance(exc, LlmResponseFailure) and exc.terminal:
+                if details["terminal"]:
                     break
 
+    if recovery:
+        recovery.stop(reasons, terminal=details["terminal"])
+        if failure_details is not None:
+            failure_details["terminal"] = True
     total_latency_ms = round((perf_counter() - call_started) * 1000, 2)
     inc_llm_call(task_name=task_name, provider=provider, status="failed")
     observe_llm_call_latency(

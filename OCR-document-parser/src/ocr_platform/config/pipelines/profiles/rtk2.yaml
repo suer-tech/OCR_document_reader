@@ -18,7 +18,6 @@ models:
     provider: router_ai
     model: anthropic/claude-sonnet-5.5
     temperature: 0.0
-    max_tokens: 4096
     timeout_seconds: 180.0
     reasoning_effort: low
 

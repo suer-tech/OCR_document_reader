@@ -18,6 +18,7 @@ from ocr_platform.services.court_field_format import normalize_court_value
 from ocr_platform.services.court_decision_sections import MOTIVATING_HEADING, alternative_motivation_span
 from ocr_platform.services.court_regex_resolutive_part_date import extract_resolutive_part_date_candidates
 from ocr_platform.services.court_regex_next_session_date import extract_next_session_date_candidates
+from ocr_platform.services.model_json import recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, required_names
 
@@ -200,6 +201,7 @@ def _field_output(name: str, raw: Any, text: str) -> dict:
     return output
 
 
+@recover_fields
 async def extract_court_llm_fields(
     text: str, fields_config: dict[str, dict], profile_config: dict, *,
     document_id: str | None = None, pipeline_run_id: str | None = None,
@@ -216,8 +218,8 @@ async def extract_court_llm_fields(
     pending = dict(fields_config)
     results = {}
     config = profile_config.get("models", {}).get("llm_extraction", {})
-    # A validation retry must use the same configured model. Legacy fallback
-    # lists must not silently switch the extraction to another LLM.
+    # Field-level retries use the configured model. Only the gateway performs
+    # the separate technical fallback for an unusable response.
     models = [config["model"]] if config.get("model") else []
     errors = {}
     failure_details = {}
@@ -309,9 +311,12 @@ async def extract_court_llm_fields(
             call_llm_json_with_fallback, task_name="court_selective_llm", provider=config.get("provider", "router_ai"),
             request_type="field_extraction", profile_id="court_decision_ru", document_id=document_id,
             pipeline_run_id=pipeline_run_id, timeout_seconds=float(config.get("timeout_seconds", 180)),
+            validate_reply=lambda data, fallback, contract=schema_model, retry=bool(attempt): validate_fields_reply(
+                data, contract, partial=True, allow_absent=not fallback and (retry or not required_names(pending)),
+            ),
             models=models, system_prompt=system, user_content=text, response_schema=schema,
             temperature=float(config.get("temperature", 0)), reasoning_effort=config.get("reasoning_effort"),
-            max_tokens=config.get("max_tokens"), mlflow_params={"requested_fields": ",".join(pending), "validation_attempt": attempt + 1},
+            mlflow_params={"requested_fields": ",".join(pending), "validation_attempt": attempt + 1},
             failure_details=failure_details,
         )
         if result is None:

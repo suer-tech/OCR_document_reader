@@ -26,6 +26,18 @@ def picture(tmp_path):
     return path
 
 
+def passport_values():
+    return {
+        "passport_series": "0306", "passport_number": "001234", "last_name": "Тестов",
+        "first_name": "Иван", "patronymic": "Иванович", "gender": "Мужской",
+        "birth_date": "01.02.1990", "birth_place": "г. Тестовый", "issue_date": "03.04.2010",
+        "department_code": "001-002", "issued_by": "Тестовым отделом",
+        "registration_address": "123456, г. Тестовый, ул. Синтетическая, д. 17А, кв. 999",
+        "region": "Тестовая область", "city": "г. Тестовый", "street": "ул. Синтетическая",
+        "post_index": None,
+    }
+
+
 def answer(profile, **values):
     return {**dict.fromkeys(profile["fields"]), "raw_text": "ТЕСТОВ 03 06 001234", **values}
 
@@ -63,8 +75,11 @@ async def test_direct_image_retries_only_missing_required_fields_bypasses_text_a
     assert fields["passport_series"]["confidence"] is None
     assert fields["_raw_text"] == "ТЕСТОВ 03 06 001234"
     old_agent.assert_not_awaited()
-    assert client.post.await_count == 4
-    request = client.post.await_args.kwargs["json"]
+    # The mock repeats a full object instead of the requested subset. Preserve
+    # the initial fields and stop after the invalid patch and its fallback.
+    assert client.post.await_count == 3
+    request = client.post.await_args_list[0].kwargs["json"]
+    assert client.post.await_args.kwargs["json"]["model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert request["model"] == "google/gemini-3-flash-preview"
     assert request["reasoning_effort"] == "low"
     assert request["temperature"] == 0.0
@@ -85,29 +100,29 @@ async def test_all_pdf_pages_go_in_one_request(tmp_path, transport):
     profile = router.load_profile("passport_main")
     respond(answer(profile))
     await vision.extract_passport_fields(str(path), profile)
-    assert client.post.await_count == 4
+    assert client.post.await_count == 2
     parts = client.post.await_args.kwargs["json"]["messages"][0]["content"]
     assert len([p for p in parts if p["type"] == "image_url"]) == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad", ["not JSON", {"raw_text": "missing fields"}])
-async def test_bad_output_never_retries(picture, transport, bad):
+async def test_bad_output_requests_manual_review(picture, transport, bad):
     client, respond = transport
     respond(bad)
-    with pytest.raises(ValueError):
-        await vision.extract_passport_fields(str(picture), router.load_profile("passport_main"))
-    client.post.assert_awaited_once()
+    fields = await vision.extract_passport_fields(str(picture), router.load_profile("passport_main"))
+    assert client.post.await_count == 2
+    assert "deepseek/deepseek-v4.1-flash-1214" in next(info["llm_failure"] for info in fields.values() if isinstance(info, dict))
 
 
 @pytest.mark.asyncio
-async def test_truncated_response_never_retries(picture, transport):
+async def test_truncated_response_requests_manual_review(picture, transport):
     client, respond = transport
     profile = router.load_profile("passport_main")
     respond(answer(profile), finish_reason="length")
-    with pytest.raises(ValueError, match="did not finish"):
-        await vision.extract_passport_fields(str(picture), profile)
-    client.post.assert_awaited_once()
+    fields = await vision.extract_passport_fields(str(picture), profile)
+    assert client.post.await_count == 2
+    assert "лимиту токенов" in fields[next(iter(profile["fields"]))]["llm_failure"]
 
 
 @pytest.mark.parametrize("value", [306, True, {"value": "0306"}])
@@ -218,15 +233,7 @@ def test_rejected_values_keep_contract_and_raw_text():
 async def test_passport_source_follows_input_on_initial_and_retry(picture, transport, profile_id, content_type):
     profile = router.load_profile(profile_id)
     client, respond = transport
-    values = {
-        "passport_series": "0306", "passport_number": "001234", "last_name": "Тестов",
-        "first_name": "Иван", "patronymic": "Иванович", "gender": "Мужской",
-        "birth_date": "01.02.1990", "birth_place": "г. Тестовый", "issue_date": "03.04.2010",
-        "department_code": "001-002", "issued_by": "Тестовым отделом",
-        "registration_address": "123456, г. Тестовый, ул. Синтетическая, д. 17А, кв. 999",
-        "region": "Тестовая область", "city": "г. Тестовый", "street": "ул. Синтетическая",
-        "post_index": None,
-    }
+    values = passport_values()
     missing = "registration_address" if profile_id == "passport_registration" else "birth_place"
     initial = {name: values[name] for name in profile["fields"]}
     initial[missing] = None
@@ -341,13 +348,12 @@ async def test_worker_routes_passport_input_and_saves_results(
         respond({}, status=503)
     if response_kind == "render_error":
         monkeypatch.setattr(vision, "_document_images", MagicMock(side_effect=Image.DecompressionBombError("Oversized passport image")))
-    if response_kind in {"invalid", "http_error", "render_error"}:
-        error_type = {"invalid": ValueError, "http_error": httpx.HTTPStatusError,
-                      "render_error": Image.DecompressionBombError}[response_kind]
+    if response_kind == "render_error":
+        error_type = Image.DecompressionBombError
         with pytest.raises(error_type) as caught:
             await run_processor._process_pipeline_run_impl("run")
         ocr.assert_not_called()
-        assert client.post.await_count == (0 if response_kind == "render_error" else 1)
+        assert client.post.await_count == 0
         webhook.assert_awaited_once()
         assert webhook.await_args.args[1]["status"] == "failed"
         with get_session() as session:
@@ -366,9 +372,14 @@ async def test_worker_routes_passport_input_and_saves_results(
             assert source_text in parts[-1]["text"]
     else:
         ocr.assert_not_called()
-    assert client.post.await_count == 4
+    assert client.post.await_count == 2
+    assert all("max_tokens" not in c.kwargs["json"] for c in client.post.await_args_list)
+    assert client.post.await_args.kwargs["json"]["model"] == "deepseek/deepseek-v4.1-flash-1214"
+    if response_kind in {"invalid", "http_error"}:
+        expected_text = ""
     lookup.assert_not_called()
     webhook.assert_awaited_once()
+    assert "deepseek/" in webhook.await_args.args[1]["human_review_reason"]
     assert webhook.await_args.args[1]["raw_text"] == expected_text
     assert webhook.await_args.args[1]["status"] == "done"
     assert webhook.await_args.args[1]["validation_status"] == "errors"
@@ -385,9 +396,7 @@ async def test_worker_routes_passport_input_and_saves_results(
         first = next(iter(profile["fields"]))
         assert fields[first]["source"] == "passport_vision"
         assert fields[first]["reasoning"] == webhook.await_args.args[1]["fields"][first]["reasoning"]
-        if profile_id == "passport_registration":
-            assert fields["post_index"]["value"] is None
-            assert webhook.await_args.args[1]["fields"]["post_index"]["value"] is None
+        assert set(fields) == {first, "processing_started_at"}
         if from_text:
             assert "изображения" not in fields[first]["reasoning"]
         quality = session.scalar(select(models.QualityScore))
@@ -406,3 +415,113 @@ async def test_other_profiles_still_use_text_extraction(monkeypatch):
     assert result["result"]["value"] == "ok"
     old_agent.assert_awaited_once()
     assert old_agent.await_args.args[0] == "original text"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_id", ["passport_main", "passport_registration"])
+@pytest.mark.parametrize("mode", ["repair", "backup"])
+async def test_passport_recovers_fields_without_changing_source(picture, transport, profile_id, mode):
+    profile = router.load_profile(profile_id)
+    client, respond = transport
+    values = passport_values()
+    good = json.dumps(answer(profile, **{k: values[k] for k in profile["fields"]}))
+    if mode == "backup":
+        respond("broken")
+        first = client.post.return_value
+        respond(good)
+        client.post.side_effect = [first, client.post.return_value]
+    else:
+        respond(good[:-1] + ",}")
+    fields = await vision.extract_passport_fields(str(picture), profile)
+    payloads = [call.kwargs["json"] for call in client.post.await_args_list]
+    assert [r["model"] for r in payloads] == [profile["models"]["llm_extraction"]["model"]] + (
+        ["deepseek/deepseek-v4.1-flash-1214"] if mode == "backup" else [])
+    assert payloads[0]["messages"] == payloads[-1]["messages"]
+    if profile_id == "passport_main":
+        assert fields["passport_number"]["value"] == "001234"
+    else:
+        assert fields["post_index"]["value"] == "123456"
+
+
+@pytest.mark.asyncio
+async def test_passport_rejects_nul_before_retaining_text(picture, transport):
+    profile = router.load_profile("passport_main")
+    client, respond = transport
+    bad = answer(profile, raw_text="private\x00test")
+    respond("\x60\x60\x60json\n" + json.dumps(bad)[:-1] + ",}\n\x60\x60\x60")
+    fields = await vision.extract_passport_fields(str(picture), profile)
+    assert client.post.await_count == 2
+    assert "private" not in repr(fields) and "\x00" not in str(fields.get("_raw_text", ""))
+    reason = fields[next(iter(profile["fields"]))]["llm_failure"]
+    assert "deepseek/deepseek-v4.1-flash-1214" in reason and "недопустимое число или символ" in reason
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_router_ocr_request_limits_and_fallback(picture, monkeypatch, empty):
+    from ocr_platform.services import ocr_service
+
+    calls = []
+    text = "sample" * 10000
+
+    def respond(self, request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "" if empty else text},
+                                                     "finish_reason": "stop", "index": 0}]})
+
+    monkeypatch.setenv("OCR_ROUTER_AI_BASE_URL", "https://router.invalid/v1")
+    monkeypatch.setenv("OCR_ROUTER_AI_API_KEY", "synthetic")
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    local = MagicMock(return_value="local")
+    monkeypatch.setattr(ocr_service, "run_ocr", local)
+    result = ocr_service.run_ocr_with_engine(str(picture), "image", {"provider": "router_ai", "model": "test"})
+    assert result == (("local", "ocr") if empty else (text, "router_ai"))
+    assert local.call_count == int(empty)
+    assert len(calls) == 1 and calls[0]["messages"][0]["content"][0]["type"] == "image_url"
+    assert {"max_tokens", "max_completion_tokens"}.isdisjoint(calls[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 403])
+async def test_passport_filter_error_never_resends_image(picture, transport, status):
+    profile = router.load_profile("passport_main")
+    client, _ = transport
+    client.post.return_value = httpx.Response(
+        status, request=httpx.Request("POST", "https://router.invalid"),
+        json={"error": {"code": "content_filter", "message": "private"}},
+    )
+    fields = await vision.extract_passport_fields(str(picture), profile)
+    assert client.post.await_count == 1
+    reason = fields[next(iter(profile["fields"]))]["llm_failure"]
+    assert "отказ" in reason and "private" not in reason and "deepseek/" not in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 403])
+@pytest.mark.parametrize("profile_id", ["passport_main", "passport_registration"])
+async def test_mixed_error_with_refusal(picture, transport, status, profile_id):
+    profile = router.load_profile(profile_id)
+    client, _ = transport
+    client.post.return_value = httpx.Response(
+        status, request=httpx.Request("POST", "https://router.invalid"),
+        json={"error": {"code": 403}, "choices": [
+            {"finish_reason": "content_filter", "message": {"refusal": "private"}},
+        ]},
+    )
+    fields = await vision.extract_passport_fields(str(picture), profile)
+    assert client.post.await_count == 1
+    reason = fields[next(iter(profile["fields"]))]["llm_failure"]
+    assert "отказ" in reason and "private" not in reason and "deepseek/" not in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["code", "type", "choice"])
+async def test_passport_refusal_before_choices(picture, transport, kind):
+    profile = router.load_profile("passport_main")
+    client, _ = transport
+    body = {"code": {"code": "content_filter"}, "type": {"type": "refusal", "choices": []},
+            "choice": {"choices": [None, {"message": {"refusal": "private"}}]}}[kind]
+    client.post.return_value = httpx.Response(200, request=httpx.Request("POST", "https://router.invalid"), json=body)
+    fields = await vision.extract_passport_fields(str(picture), profile)
+    assert client.post.await_count == 1
+    reason = fields[next(iter(profile["fields"]))]["llm_failure"]
+    assert "отказ" in reason and "private" not in reason and "deepseek/" not in reason

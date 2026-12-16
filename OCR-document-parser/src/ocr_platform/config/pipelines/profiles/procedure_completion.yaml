@@ -14,10 +14,10 @@ models:
   llm_extraction:
     provider: router_ai
     model: google/gemini-4-argon
+    fallback_model: deepseek/deepseek-v4.1-flash-1214
     temperature: 0.0
     reasoning_effort: low
     timeout_seconds: 180.0
-    max_tokens: 16384
 
 fields:
   document_is_completion_act: {required: true}

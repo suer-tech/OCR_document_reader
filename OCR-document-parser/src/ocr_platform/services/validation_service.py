@@ -64,6 +64,10 @@ def profile_field_issues(
     fields: dict, profile_id: str | None = None, profile_config: dict[str, Any] | None = None,
 ) -> list[ValidationIssue]:
     issues = court_field_issues(fields)
+    for name, info in fields.items():
+        if isinstance(info, dict) and info.get("llm_failure"):
+            issues.append(ValidationIssue(code="llm_extraction_failed", field_name=name,
+                                          message=info["llm_failure"], severity="error"))
     if profile_id == "rtk":
         for name in ("creditor", "creditor_inn"):
             field = fields.get(name)
@@ -114,6 +118,9 @@ def profile_field_issues(
 
 
 def review_requirement(overall: float | None, issues: list[ValidationIssue]) -> tuple[bool, str | None]:
+    failures = [issue.message for issue in issues if issue.code == "llm_extraction_failed"]
+    if failures:
+        return True, " ".join(dict.fromkeys(failures))
     if any(issue.code == COURT_ISSUE_CODE for issue in issues):
         return True, "court_field_requires_review"
     for issue in issues:
