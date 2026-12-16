@@ -19,6 +19,12 @@ PERSON = "Примерова Инна Петровна"
 OTHER = "Другая Инна Петровна"
 IND = "500100732259"
 ORG = "7707083893"
+BANK = "ПАО «Тестбанк»"
+REG = "1234567890123"
+
+
+def bank_row(ogrn=REG):
+    return {"value": BANK, "data": {"type": "LEGAL", "branch_type": "MAIN", "inn": ORG, "ogrn": ogrn}}
 
 
 def response(name, inn):
@@ -146,7 +152,7 @@ def test_native_fallback_and_valid_text(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cache", ["broken", "digits", "mixed", "missing"])
+@pytest.mark.parametrize("cache", ["broken", "digits", "mixed", "missing", "bank", "branch", "short"])
 async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
@@ -158,6 +164,16 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
     for reader in ("extract_text_from_pdf", "extract_text_with_pymupdf"):
         monkeypatch.setattr(ocr_service, reader, lambda *_: broken)
     corrected = f"Кредитор: {PERSON}\nДолжник: {OTHER}\nДело № А01-123/2026"
+    heading = BANK
+    if cache in {"bank", "short"}:
+        corrected = (f"Кредитор: ПАО «Тест\nбанк»\nпроспект Примерный, д. 20\n"
+                     f"ОГРН {REG} БИК 123456789 ИНН {ORG}\nДолжник: {OTHER} ИНН {IND}\n"
+                     f"Заявление\n{BANK} просит включить долг.\nДело № А01-123/2026")
+        if cache == "short":
+            corrected = corrected.replace(f"ИНН {ORG}", "ИНН 123456789") + f"\nРеквизиты для оплаты ИНН {ORG}"
+    elif cache == "branch":
+        heading = BANK + " в лице регионального банка ПАО «Агент»"
+        corrected = f"Кредитор: {heading} ИНН 1234567890\nДолжник: {OTHER}\nДело № А01-123/2026"
     ocr = MagicMock(return_value=(corrected, "ocr"))
     monkeypatch.setattr(ocr_service, "run_ocr_with_engine", ocr)
     missing = cache == "missing"
@@ -166,6 +182,9 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
         creditor_header=None, confidence=0.0, reasoning="нет имени")))
     monkeypatch.setattr(agent.agent_rtk_header, "run", recover)
     rtk_identity.dadata_party_suggestions.return_value = [person(OTHER)]
+    if cache in {"bank", "branch", "short"}:
+        offline.return_value = response(heading, None)
+        rtk_identity.dadata_party_suggestions.return_value = [bank_row()]
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     models.Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
@@ -195,6 +214,18 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
         sent = webhook.await_args.args[1]
         assert api_result["raw_text"] == sent["raw_text"] == corrected
         assert api_result["validation_issues"] == sent["validation_issues"]
+        if cache in {"bank", "branch", "short"}:
+            for result in (api_result, sent):
+                assert result["fields"]["creditor"]["value"] == BANK
+                assert result["fields"]["creditor_inn"]["value"] == ORG
+                assert result["fields"]["creditor_inn"]["confidence"] == (0.2 if cache == "branch" else 0.95)
+                assert result["human_review_required"] is (cache == "branch")
+                if cache == "branch":
+                    assert result["human_review_reason"] == "rtk_identity_requires_review"
+                else:
+                    assert not result["validation_issues"]
+            assert offline.await_count == 1
+            return
         if missing:
             assert recover.await_count == 3
             assert api_result["fields"]["creditor"]["value"] is None
@@ -952,3 +983,164 @@ async def test_contact_line_before_inn(offline, detail):
     assert fields["creditor_inn"]["value"] == ORG
     assert fields["creditor_inn"]["confidence"] == 0.2
     assert review_requirement(1.0, profile_field_issues(fields, "rtk")) == (True, "rtk_identity_requires_review")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heading,bic", [
+    (BANK, "123456789"),
+    ("Публичное акционерное общество «Тест\nбанк»", "12345678"),
+    ("ПАО «Tecт\nбанк»", "123456789"),
+], ids=["address", "split", "mixed"])
+async def test_bank_header(offline, heading, bic):
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [bank_row()]
+    text = (f"Кредитор: {heading}\nпроспект Примерный, д. 15, г. Тест\nТел. 12345\n"
+            f"ОГРН {REG} БИК {bic} ИНН {ORG}\nДолжник: {OTHER} ИНН {IND}\nЗаявление\n{BANK} просит включить долг.")
+    fields = await extract(offline, BANK, IND, text)
+    assert fields["creditor"]["value"] == BANK
+    assert fields["creditor_inn"]["value"] == ORG
+    assert fields["creditor_inn"]["source"] == "rtk_registry_verified"
+    assert fields["claims_amount"]["value"] == "500.00"
+    assert fields["grounds"]["value"] == "кредитный договор"
+    assert fields["case_number"]["value"] == "А01-123/2026"
+    assert not profile_field_issues(fields, "rtk")
+    lookup.assert_called_once_with(ORG, by_inn=True)
+    assert offline.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_bank_representative(offline):
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [bank_row()]
+    full = BANK + " в лице регионального банка ПАО «Агент»"
+    text = f"Кредитор (заявитель): {full} ИНН 1234567890\nДолжник: {OTHER} ИНН {IND}"
+    fields = await extract(offline, full, "1234567890", text)
+    assert fields["creditor"]["value"] == BANK
+    assert fields["creditor_inn"]["value"] == ORG
+    assert fields["creditor_inn"]["source"] == "rtk_unverified"
+    assert review_requirement(1, profile_field_issues(fields, "rtk")) == (True, "rtk_identity_requires_review")
+    assert [call.args[0] for call in lookup.call_args_list] == [BANK, ORG]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heading", [
+    "ПАО «Tecт\nбанк»\nпроспект Примерный, д. 15",
+    "ПАО «Тестбанк Проспект Севера»",
+    "ПАО «Тестбанк» в лице ПАО «Агент» и ООО «Второй»",
+    "ПАО «Другой» в лице ПАО «Тестбанк»",
+], ids=["uncorroborated", "prefix", "joint", "agent"])
+async def test_unsafe_bank_heading(offline, heading):
+    name = heading if " и ООО" in heading else BANK
+    fields = await extract(offline, name, ORG, f"Кредитор: {heading} ИНН {ORG}")
+    assert fields["creditor"]["value"] is None
+    assert fields["creditor_inn"]["value"] is None
+    rtk_identity.dadata_party_suggestions.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("match", [True, False], ids=["confirmed", "conflict"])
+async def test_short_inn_in_header(offline, match):
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [bank_row() if match else bank_row("1234567890124")]
+    body = (f"Заявитель: {BANK}\nпроспект Примерный, дом 15\nОГРН {REG} БИК 123456789 ИНН 123456789\n"
+            f"Должник: {OTHER} ИНН {IND}\nЗаявление\nРеквизиты для оплаты ИНН {ORG}")
+    fields = await extract(offline, BANK, "1234567890", body)
+    assert fields["creditor"]["value"] == BANK
+    assert fields["creditor_inn"]["value"] == (ORG if match else None)
+    if match:
+        assert fields["creditor_inn"]["source"] == "rtk_registry_verified"
+        assert fields["creditor_inn"]["confidence"] == 0.95
+        assert "validation_issue" not in fields["creditor_inn"]
+        assert not profile_field_issues(fields, "rtk")
+    else:
+        assert fields["creditor_inn"]["validation_issue"]
+    assert [call.args[0] for call in lookup.call_args_list] == [BANK, ORG]
+    assert [call.kwargs["by_inn"] for call in lookup.call_args_list] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_address_never_inherits_representative_inn(offline):
+    text = (f"Кредитор: {BANK}\nпроспект Примерный, дом 15\n"
+            f"Представитель: {OTHER} БИК 123456789 ИНН {IND}")
+    fields = await extract(offline, BANK, IND, text)
+    assert fields["creditor"]["value"] == BANK
+    assert fields["creditor_inn"]["value"] is None
+    rtk_identity.dadata_party_suggestions.assert_called_once_with(BANK, by_inn=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("support,expected", [
+    ("Включить в реестр требования ПАО «Мост-Банк»", True),
+    ("Должник: ПАО «Мост-Банк»", False),
+    ("Включить в реестр требования ПАО «Мост-Банк Плюс»", False),
+], ids=["request", "debtor", "longer"])
+async def test_hyphenated_bank(offline, support, expected):
+    name = "ПАО «Мост-Банк»"
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [{**bank_row(), "value": name}]
+    text = (f"Кредитор: ПАО «MOCT-\nБанк»\nпроспект Примерный, д. 20\n"
+            f"ОГРН {REG} БИК 123456789 ИНН {ORG}\nЗаявление\n{support}")
+    fields = await extract(offline, name, ORG, text)
+    if expected:
+        assert fields["creditor"]["value"] == name
+        assert fields["creditor_inn"]["source"] == "rtk_registry_verified"
+        lookup.assert_called_once_with(ORG, by_inn=True)
+    else:
+        assert fields["creditor"]["value"] is None
+        assert fields["creditor_inn"]["value"] is None
+        lookup.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bank_verified_inn_from_incomplete_header(offline):
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [bank_row()]
+    text = f"Кредитор: {BANK} ОГРН {REG} БИК 123456789 ИНН 123456789"
+    fields = await extract(offline, BANK, None, text)
+    assert fields["creditor_inn"]["source"] == "rtk_registry_verified"
+    assert not profile_field_issues(fields, "rtk")
+    assert fields["creditor_inn"]["value"] == ORG
+    assert lookup.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "no_ogrn", "wrong_name", "wrong_reverse_ogrn", "wrong_reverse_name", "wrong_reverse_inn",
+    "branch", "multiple", "multiple_reverse", "timeout", "empty", "two_fragments",
+])
+async def test_short_inn_requires_unique_identity(offline, case):
+    from requests.exceptions import Timeout
+
+    lookup = rtk_identity.dadata_party_suggestions
+    first, reverse = [bank_row()], [bank_row()]
+    registration = "" if case == "no_ogrn" else f"ОГРН {REG} "
+    body = f"Кредитор: {BANK} {registration}ИНН 123456789"
+    second = bank_row()
+    second["data"]["inn"] = "1234567890"
+    if case == "wrong_name":
+        first[0]["value"] = "ПАО «Другой»"
+    elif case == "wrong_reverse_ogrn":
+        reverse = [bank_row("1234567890124")]
+    elif case == "wrong_reverse_name":
+        reverse[0]["value"] = "ПАО «Другой»"
+    elif case == "wrong_reverse_inn":
+        reverse = [second]
+    elif case == "branch":
+        reverse[0]["data"]["branch_type"] = "BRANCH"
+    elif case == "multiple":
+        first.append(second)
+    elif case == "multiple_reverse":
+        reverse.append(second)
+    elif case == "timeout":
+        reverse = Timeout()
+    elif case == "empty":
+        reverse = []
+    elif case == "two_fragments":
+        body += ", ИНН 987654321"
+    lookup.side_effect = [first, reverse]
+    fields = await extract(offline, BANK, ORG, body)
+    assert fields["creditor"]["value"] == BANK
+    assert fields["creditor_inn"]["value"] is None
+    assert fields["creditor_inn"]["validation_issue"]
+    assert review_requirement(1, profile_field_issues(fields, "rtk")) == (True, "rtk_identity_requires_review")
+    assert lookup.call_count == (1 if case == "multiple" else 2)

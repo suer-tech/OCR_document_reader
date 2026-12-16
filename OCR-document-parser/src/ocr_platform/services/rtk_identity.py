@@ -61,6 +61,41 @@ def _same_name(expected: str, actual: str, personal: bool) -> bool:
     return expected == actual or bool(tax_identity(expected) and tax_identity(expected) == tax_identity(actual))
 
 
+_STREET_LINE = re.compile(
+    r"(?im)^[ \t]*(?=(?:проспект|улица|переулок|бульвар|шоссе|набережная)[ \t]+"
+    r"[^\n]{1,65}\b(?:д\.|дом)\s*\d)"
+)
+_LOOKALIKES = str.maketrans("aceopxyABCEHKMOPTXY", "асеорхуАВСЕНКМОРТХУ")
+_WRAPPED_BRAND = re.compile(
+    r'[«“"]([а-яёa-z]{3,30}-?)[ \t]*\r?\n[ \t]*([а-яёa-z]{3,30})[»”"](?=[ \t]*\r?\nадрес )', re.IGNORECASE
+)
+
+
+def _header_key(source: str, name: str, text: str) -> str:
+    # Mark address lines before _key flattens the header. A street word inside
+    # a company name is not a boundary by itself.
+    source = _STREET_LINE.sub("адрес ", source)
+    if not re.fullmatch(r"(?:пао|ао|ооо) [а-я]{3,30}-?[а-я]{3,30}", name) or not _WRAPPED_BRAND.search(source):
+        return _key(source)
+    # Require independent support in the request, not just another party's
+    # details. Never fuzzy-match people or identifiers.
+    # Keep a closing quote as a name boundary even when followed by a new
+    # paragraph, which _key would otherwise merge into the previous line.
+    body = _key(re.sub(r'[»”"](?=[ \t]*\r?\n)', ".", text[:10000]))
+    subject = re.escape(name)
+    if not (re.search(rf"(?<![\w-]){subject}\s+просит\b", body)
+            or re.search(rf"\bвключить\b.{{0,120}}\bтребован\w*\s+{subject}"
+                         r"(?=$|[.,;:(]|\s+(?:в|на|по|о|к|из|от|за|для|инн|огрн)\b)", body)):
+        return _key(source)
+    brand = name.split()[1]
+
+    def restore(match: re.Match) -> str:
+        word = "".join(match.groups()).translate(_LOOKALIKES).lower().replace("ё", "е")
+        return brand if word == brand else match[0]
+
+    return _key(_WRAPPED_BRAND.sub(restore, source))
+
+
 def _records(text: str, name: str) -> list[str]:
     """Only keep occurrences in the applicant header, never another party's details."""
     source = repair_terms(text[:10000])
@@ -70,7 +105,7 @@ def _records(text: str, name: str) -> list[str]:
     title = re.search(r"(?im)^[ \t]*заявление\b", source)
     if title and ROLE.search(source[:title.start()]):
         source = source[:title.start()]
-    header = _key(source)
+    header = _header_key(source, name, text)
     # OCR may separate groups of digits inside a labelled identifier.
     header = re.sub(r"(?<!\d)[0-9](?:\s*[0-9]){9,14}(?!\s*\d)",
                     lambda m: re.sub(r"\s+", "", m[0]), header)
@@ -156,10 +191,15 @@ def _numbers(records: list[str], personal: bool) -> tuple[set[str], set[str]]:
                 numbers.update(values)
                 return inns, ogrns
         last = 0
+        after_ogrn = False
         for match in labelled:
             # Reject an intervening name or role, even on the same line.
             gap = re.sub(r"\b(?:тел(?:ефон)?\.?|факс)\s*[:–-]?\s*[\d()+ -]+", "", tail[last:match.start()])
             gap = BASIC_DETAILS.sub("", gap)
+            if after_ogrn and match[1].startswith("инн"):
+                # A bank routing code (possibly truncated by OCR) is neither
+                # an owner change nor an identifier to use for the lookup.
+                gap = re.sub(r"\bбик\s*[:№]?\s*\d{8,9}\b", "", gap)
             gap = re.sub(r"\b(?:e-?mail|электронная почта)\s*[:–-]?\s*[\w.+-]+@[\w.-]+", "", gap)
             if re.search(r"[а-яa-z]", gap) and (
                 not ADDRESS.match(gap)
@@ -168,6 +208,7 @@ def _numbers(records: list[str], personal: bool) -> tuple[set[str], set[str]]:
             ):
                 break
             label, digits = match.groups()
+            after_ogrn = not personal and label == "огрн" and len(digits) == 13
             last = match.end()
             if label.startswith("инн") and len(digits) == (12 if personal else 10):
                 inns.add(digits)
@@ -222,9 +263,25 @@ def _review(field: dict, reason: str, candidate: str | None = None) -> None:
                  reasoning=reason, validation_issue=reason)
 
 
+def _principal(text: str, name: str) -> str:
+    parts = re.split(r"\s+в\s+лице\s+", name, flags=re.IGNORECASE)
+    if (len(parts) != 2 or not COMPANY.match(_key(parts[0]))
+            or not re.fullmatch(r'[^«»"“”„]{1,60}[«"“„][^«»"“”„]+[»"”]', parts[0])):
+        return name
+    # Require the full heading, including the representative. Only the
+    # principal may be used for a lookup. OTHER terminates its requisites.
+    if (re.search(r"\b(?:банка|филиала|отделения)\b", parts[1], re.IGNORECASE)
+            and not re.search(r"\b(?:и|или|либо|совместно с)\b|[,;]", parts[1], re.IGNORECASE)
+            and _records(text, _key(name))):
+        return parts[0]
+    return name
+
+
 async def verify_creditor(text: str, fields: dict) -> None:
     creditor = fields.setdefault("creditor", {})
     name = creditor.get("value")
+    if isinstance(name, str) and len(name) <= 200:
+        name = _principal(text, name)
     key = _key(name) if isinstance(name, str) else ""
     personal = not (COMPANY.match(key) or tax_identity(key))
     records = _records(text, key) if 3 <= len(key) <= 200 else []
@@ -238,6 +295,8 @@ async def verify_creditor(text: str, fields: dict) -> None:
         _review(creditor, "Кредитор не подтверждён в шапке заявления. Требуется сверка.")
         _review(inn_field, "Нельзя подтвердить ИНН без установленного кредитора.")
         return
+    if name != creditor.get("value"):
+        creditor.update(value=name, reasoning="В шапке указан доверитель. Реквизиты представителя исключены.")
     inns, ogrns = _numbers(records, personal)
     if len(inns) > 1 or len(ogrns) > 1:
         _review(inn_field, "В заявлении противоречивые реквизиты кредитора.")
@@ -259,6 +318,10 @@ async def verify_creditor(text: str, fields: dict) -> None:
             _review(inn_field, "Нельзя отделить наименование организации от иных данных для поиска.")
             return
     by_name = not printed
+    fragments = set()
+    if by_name and not personal:
+        fragments = {value for record in records for value in re.findall(r"\bинн\W*([0-9]{9})\b", record)}
+    recovered = False
     with timeline.stage("directory_search", private={"by_name": by_name}):
         rows = await asyncio.to_thread(_registry, printed or " ".join(name.split()), bool(printed))
         found, matched = _candidates(rows, key, personal, ogrns)
@@ -271,12 +334,18 @@ async def verify_creditor(text: str, fields: dict) -> None:
                 # Check the proposed number even for a weak name match. The
                 # reverse lookup cannot by itself prove a person's identity.
                 rows = await asyncio.to_thread(_registry, candidate, True)
-                _, verified = _candidates(rows, key, personal, ogrns)
+                reverse_found, verified = _candidates(rows, key, personal, ogrns)
+                # Require the same unique legal entity in both directions.
+                # Intersection alone would hide an ambiguous reverse lookup.
+                recovered = (len(fragments) == 1 and len(ogrns) == 1
+                             and matched == verified == reverse_found == {candidate})
                 matched &= verified
         timeline.event("directory_results", private={"count": len(found), "matching": len(matched)})
     if not candidate:
         _review(inn_field, "Нет однозначного ИНН кредитора. Нужна ручная сверка.")
-    elif not printed and re.search(r"(?<![0-9])" + r"\s*".join(candidate) + r"(?![0-9])", text):
+    elif fragments and not recovered:
+        _review(inn_field, "Неполный ИНН в шапке. Не удалось однозначно сверить название и ОГРН в обоих запросах.")
+    elif by_name and not recovered and re.search(r"(?<![0-9])" + r"\s*".join(candidate) + r"(?![0-9])", text):
         _review(inn_field, "Найденный номер встречается вне подтверждённых реквизитов кредитора.")
     elif any((m[2] != candidate if m[1].startswith("инн") else m[2] not in ogrns)
              for record in records for m in REQUISITES.finditer(record)):
@@ -289,5 +358,7 @@ async def verify_creditor(text: str, fields: dict) -> None:
         _review(inn_field, "Номер найден только по наименованию. Сверьте реквизиты организации вручную.", candidate)
     else:
         _reset(inn_field)
+        reason = ("ИНН восстановлен по названию и ОГРН кредитора и подтверждён обратным запросом DaData."
+                  if recovered else "Реквизиты кредитора сверены с записью DaData по ИНН.")
         inn_field.update(value=candidate, confidence=0.95, source="rtk_registry_verified",
-                         reasoning="Реквизиты кредитора сверены с записью DaData по ИНН.")
+                         reasoning=reason)
