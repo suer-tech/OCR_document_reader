@@ -13,6 +13,7 @@ import httpx
 from requests.exceptions import ConnectionError, RequestException, Timeout
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
 
+from ocr_platform.services.split_terms import literal_pattern, repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
@@ -245,6 +246,9 @@ def _case_in_quote(value: str, quote: str, *, main_case: bool = False) -> bool:
 def _model_fact(
     name: str, fact: Fact | None, text: str, creditor: str | None, tax_subject: str | None = None,
 ) -> str | None:
+    if fact and fact.quote:
+        text = repair_terms(text)
+        fact = fact.model_copy(update={"quote": repair_terms(fact.quote)})
     if not fact or not fact.value or not quoted(fact.quote, text):
         return None
     if name == "creditor":
@@ -1091,7 +1095,8 @@ async def _clarify_evidence(text, profile, context, response, fields, claims):
 async def extract_fields(
     text: str, profile: dict, *, document_id: str | None = None, pipeline_run_id: str | None = None,
 ) -> dict:
-    text = remove_currency_page_marker(text)
+    original = remove_currency_page_marker(text)
+    text = repair_terms(original)
     candidates = extract_candidates(text, include_claims=False)
     context = {"profile_id": "rtk3", "document_id": document_id, "pipeline_run_id": pipeline_run_id}
     timeline.snapshot("regex_candidates", candidates.fields)
@@ -1180,4 +1185,13 @@ async def extract_fields(
             route = response.get("_pledge_route", response.get("_route", "gemini_argon"))
             fields["pledge_resolution"] = _field(status, quote=pledge.quote, route=route)
             fields["secured_by_pledge"] = _field(status == "yes", quote=pledge.quote, route="computed")
+    if text != original:
+        # Keep verbatim grounds and cited fragments in the source spelling.
+        for name, item in fields.items():
+            for key in (("reasoning", "value") if name == "grounds_ocr" else ("reasoning",)):
+                quote = item.get(key)
+                if isinstance(quote, str) and quote.strip() and quote not in original:
+                    match = re.search(literal_pattern(quote), original)
+                    if match:
+                        item[key] = match[0]
     return {name: fields[name] for name in profile["fields"] if name in fields}

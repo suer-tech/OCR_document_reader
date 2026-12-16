@@ -14,6 +14,7 @@ import httpx
 import pymupdf
 from PIL import Image, ImageOps, ImageSequence
 
+from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
@@ -49,7 +50,7 @@ def _normalize_passport_value(name: str, value: str) -> str | None:
                            value, flags=re.IGNORECASE)
         return value or None
     if name in {"birth_date", "issue_date"}:
-        value = value.strip()
+        value = re.sub(r"[ \u00a0\u202f]+", "", value.strip())
         if not re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}", value):
             return None
         try:
@@ -61,7 +62,9 @@ def _normalize_passport_value(name: str, value: str) -> str | None:
         return {
             "мужской": "Мужской", "муж": "Мужской", "муж.": "Мужской", "м": "Мужской",
             "женский": "Женский", "жен": "Женский", "жен.": "Женский", "ж": "Женский",
-        }.get(value.strip().casefold())
+        }.get(re.sub(r"[ \u00a0\u202f]+", "", value.strip()).casefold())
+    if name in {"street", "registration_address"}:
+        value = repair_terms(value, address=True)
     if name == "street":
         value = re.sub(r"\s+", " ", value).strip()
         # Do not guess where the street ends by cutting at the first number:

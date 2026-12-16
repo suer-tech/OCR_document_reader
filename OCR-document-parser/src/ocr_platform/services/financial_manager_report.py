@@ -13,6 +13,7 @@ import re
 import pymupdf
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 
+from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.services.ocr_service import damaged_pdf_layer
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID, extraction_config
@@ -200,7 +201,7 @@ def _fact(fact: Fact, page_count: int, field: str | None = None) -> tuple[object
 
 def _normalize(text: str) -> str:
     text = re.sub(r"[‐‑‒–—−]", "-", text.casefold().replace("ё", "е"))
-    return " ".join(text.split())
+    return " ".join(repair_terms(text).split())
 
 
 def _case_text(text: str) -> str:

@@ -26,6 +26,7 @@ from ocr_platform.services.llm_gateway import LlmJsonResult, call_llm_json_with_
 from ocr_platform.services.model_json import describe_error
 from ocr_platform.services.rtk3_evidence import money, normalize_case
 from ocr_platform.services.rtk3_requisites import creditor_value, date_value
+from ocr_platform.services.split_terms import literal_pattern, repair_terms
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 PROFILE = "procedure_completion"
@@ -225,10 +226,9 @@ creditor_name=null, если лицо не названо. creditor_inn и amoun
 
 
 def _literal(text: str, quote: str) -> re.Match | None:
-    words = quote.split()
-    if not words:
+    if not quote.strip():
         return None
-    return re.search(r"\s+".join(re.escape(word) for word in words), text)
+    return re.search(literal_pattern(quote), text)
 
 
 def _without_page_stamps(text: str) -> str:
@@ -255,6 +255,7 @@ def _operative_text(text: str, span: Span) -> str | None:
 
 
 def _date_supported(value: str, quote: str) -> bool:
+    quote = repair_terms(quote)
     try:
         iso = date.fromisoformat(value)
     except ValueError:
@@ -282,6 +283,7 @@ def _complete_paragraph(text: str, match: re.Match) -> bool:
 
 def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: dict) -> None:
     rows = []
+    matching_text = repair_terms(operative)
     for item in items:
         restriction = _literal(operative, item.restriction_text)
         if restriction is None:
@@ -290,14 +292,15 @@ def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: d
         quote = restriction[0]
         basis = _literal(operative, item.basis_text)
         basis_text = basis[0] if basis else quote
-        name = creditor_value(item.creditor_name, quote, operative).value if item.creditor_name else None
+        matching_quote = repair_terms(quote)
+        name = creditor_value(item.creditor_name, matching_quote, matching_text).value if item.creditor_name else None
         if item.creditor_name and name is None:
             output["validation_issue"] = "Наименование кредитора не подтверждено текстом исключения."
         if name and re.fullmatch(r"ПАО\s+«?Сбербанк(?: России)?»?", name, re.IGNORECASE):
             name = "ПАО Сбербанк"
         inn = item.creditor_inn
         if inn and (not re.fullmatch(r"(?:[0-9]{10}|[0-9]{12})", inn) or
-                    not re.search(rf"\bИНН\s*[:№]?\s*{inn}(?![0-9])", quote, re.IGNORECASE)):
+                    not re.search(rf"\bИНН\s*[:№]?\s*{inn}(?![0-9])", matching_quote, re.IGNORECASE)):
             inn = None
         amount = money(item.amount)
         cited_amounts = {money(match[0].replace("₽", "руб.")) for match in RUBLE_AMOUNT.finditer(quote)}
@@ -381,10 +384,10 @@ def _finalize_outcome(fields: dict, evidence: CompletionEvidence, text: str, ope
     completion = fields["completion_result"]
     procedure = fields["completed_procedure_type"]
     if completion["value"] == TRANSITION:
-        explicit = evidence.explicit_completion_quote
+        explicit = repair_terms(evidence.explicit_completion_quote)
         direct = bool(_literal(operative or "", explicit) and RD_NAME.search(explicit)
                       and RD_COMPLETION_ORDER.search(explicit))
-        prior = evidence.prior_restructuring_quote
+        prior = repair_terms(evidence.prior_restructuring_quote)
         indirect = bool(_literal(text, prior) and RD_NAME.search(prior) and PRIOR_RD_ORDER.search(prior))
         if not (direct or indirect) or procedure["value"] != "restructuring" or fields["next_procedure_type"]["value"] != "realization":
             reason = "Не удалось подтвердить завершение действовавшей реструктуризации при введении реализации имущества."
@@ -444,7 +447,7 @@ def build_fields(evidence: CompletionEvidence, text: str, model: str) -> dict:
                                 text, operative, model)
         start = fields["new_procedure_start_date"]
         if duration["value"] is not None:
-            selected = extract_procedure_duration(duration["evidence"]).selected
+            selected = extract_procedure_duration(repair_terms(duration["evidence"])).selected
             cited_duration = selected.value if selected else None
             if start["value"] and cited_duration == duration["value"] and 1 <= cited_duration <= 120:
                 reason = f"К дате начала {start['value']} прибавлено {cited_duration} мес. по цитате: «{duration['evidence']}»."

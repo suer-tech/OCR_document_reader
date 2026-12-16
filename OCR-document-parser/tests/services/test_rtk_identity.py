@@ -678,6 +678,59 @@ async def test_company_name_only(offline):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("applicant", "other"), [
+    ("Заяв итель", "Долж ник"),
+    ("Кре\u00a0дитор", "Дол ж н и к"),
+    ("Взыс катель", "Ответ чик"),
+    ("ИС ТЕЦ", "Предста витель"),
+    ("Заяв итель (кре дитор)", "Финансовый управ ляющий"),
+], ids=["applicant", "creditor", "claimant", "plaintiff", "combined"])
+async def test_split_role_labels(offline, applicant, other):
+    name = "ООО Пример"
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [{"value": name, "data": {"type": "LEGAL", "branch_type": "MAIN", "inn": ORG}}]
+    text = (f"В арбитражный суд\n  {applicant}: {name}\nИНН {ORG}\n"
+            f"{other}: ООО Другое ИНН 1234567890\nЗаявление\nКредитор: ООО Третье")
+    fields = await extract(offline, name, ORG, text)
+    lookup.assert_called_once_with(ORG, by_inn=True)
+    assert fields["creditor"]["value"] == name
+    assert fields["creditor_inn"]["value"] == ORG
+    assert fields["creditor_inn"]["source"] == "rtk_registry_verified"
+    assert not profile_field_issues(fields, "rtk")
+    assert offline.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_split_case_label(offline):
+    body = f"Де ло № А01-123/2026\nКре дитор: ООО Пример И НН {ORG}"
+    offline.return_value = response("ООО Пример", ORG)
+    profile = load_profile("rtk")
+    fields = await agent.run_agent_extraction(body, profile["fields"], "rtk", profile)
+    assert fields["case_number"]["value"] == "А01-123/2026"
+    rtk_identity.dadata_party_suggestions.assert_called_once_with(ORG, by_inn=True)
+
+
+@pytest.mark.asyncio
+async def test_split_debtor_inn_never_confirms_applicant(offline):
+    name = "ООО Пример"
+    lookup = rtk_identity.dadata_party_suggestions
+    lookup.return_value = [{"value": name, "data": {"type": "LEGAL", "branch_type": "MAIN", "inn": ORG}}]
+    fields = await extract(offline, name, ORG, f"В суд\nЗаяв итель: {name}\nДолж ник: ООО Другое ИНН {ORG}")
+    assert fields["creditor"]["value"] == name
+    assert fields["creditor_inn"]["value"] is None
+    assert fields["creditor_inn"]["validation_issue"]
+    lookup.assert_any_call(name, by_inn=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["Бывший кре дитор", "Представитель заяв ителя", "Заяв ители"])
+async def test_split_role_not_current_applicant(offline, label):
+    fields = await extract(offline, "ООО Пример", ORG, f"В суд\n{label}: ООО Пример ИНН {ORG}")
+    assert fields["creditor"]["value"] is None
+    rtk_identity.dadata_party_suggestions.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_spaced_debtor_inn(offline):
     lookup = rtk_identity.dadata_party_suggestions
     name = "ООО Пример"

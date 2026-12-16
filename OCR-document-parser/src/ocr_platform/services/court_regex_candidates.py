@@ -4,8 +4,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, is_dataclass, replace
 import importlib
 import re
+from bisect import bisect_right
 from typing import Any
 
+from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.services import court_decision_legacy_rules as legacy
 from ocr_platform.services.court_decision_dates import extract_decision_date_candidates
 from ocr_platform.services.court_decision_sections import extract_motivating_part, extract_resolutive_part
@@ -120,6 +122,9 @@ def _next_session_candidate(text: str, end_value: str | None, is_calculated: boo
 
 
 def extract_court_candidates(text: str, field_names: list[str]) -> CourtCandidates:
+    original = text
+    removed = []
+    text = repair_terms(original, removed=removed)
     fields, problems = {}, {}
     date_result = extract_decision_date_candidates(text)
     end_value, is_calculated = legacy.extract_procedure_end_date_with_meta(text)
@@ -201,6 +206,13 @@ def extract_court_candidates(text: str, field_names: list[str]) -> CourtCandidat
         else:
             problem = "extractor_not_registered"
         if candidate is not None:
+            if removed:
+                # The verifier and public evidence use the original document's offsets.
+                start = candidate.start + bisect_right(removed, candidate.start)
+                end = candidate.end + bisect_right(removed, candidate.end)
+                quote = original[start:end]
+                value = quote if name in {"motivating_part", "resolutive_part"} else candidate.value
+                candidate = replace(candidate, start=start, end=end, quote=quote, value=value)
             fields[name] = replace(candidate, value=normalize_court_value(name, candidate.value))
         else:
             problems[name] = problem or "invalid_or_missing_source_span"

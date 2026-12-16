@@ -6,6 +6,7 @@ import re
 
 from requests.exceptions import RequestException
 
+from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services.rtk3_requisites import LEGAL_FORMS, TAX_OFFICE, private_or_mixed_subject, tax_identity
@@ -62,7 +63,7 @@ def _same_name(expected: str, actual: str, personal: bool) -> bool:
 
 def _records(text: str, name: str) -> list[str]:
     """Only keep occurrences in the applicant header, never another party's details."""
-    source = text[:10000]
+    source = repair_terms(text[:10000])
     # "От" is a role only at the start of a header line. Never treat
     # references such as "договор от 01.01.2020" as a new applicant.
     source = re.sub(r"(?im)^[ \t]*от\b[ \t]*[:–—-]?[ \t]*(?=[а-яё])", "Кредитор: ", source, count=1)

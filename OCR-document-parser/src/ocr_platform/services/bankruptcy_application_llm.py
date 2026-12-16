@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from typing import Literal
 
+from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
@@ -86,6 +87,7 @@ region, city, street: только из выбранного registration_addres
 
 
 def _canonical(text: str) -> str:
+    text = repair_terms(text)
     # A model may replace a line break by a space ("р-\nн." -> "р- н.").
     # Treat both representations equally without changing the printed letters.
     text = re.sub(r"(?<=\w)-\s+(?=\w)", "-", text)
@@ -117,6 +119,7 @@ def _supports_value(name: str, value: str, evidence: str) -> bool:
     if name == "gender":
         return True  # The cited FIO may support an inference rather than a literal sex label.
     if name in {"birth_date", "issue_date"}:
+        evidence = repair_terms(evidence)
         dates = re.findall(r"(?<![0-9])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.\s*([0-9]{4})(?![0-9])", evidence)
         if value in {f"{int(d):02}.{int(m):02}.{y}" for d, m, y in dates}:
             return True
@@ -185,6 +188,7 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                      "input_mode": "vision" if vision else "text"}
               for name in profile["fields"]}
     header, kind = None, "unknown"
+    original_header = ""
     required = required_names(profile["fields"])
     failure_details, error = {}, ""
     for attempt in range(MAX_EMPTY_FIELD_RETRIES + 1):
@@ -254,13 +258,15 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                 timeline.rejection("field_evidence")
             for info in candidate.values():
                 info.update(prompt_version=prompt_version, input_mode="vision" if vision else "text")
+            if header is None:
+                original_header = data.debtor_header
             header, kind = candidate_header, candidate_kind
             if not attempt:
                 fields.update(candidate)
             else:
                 for name in merge_missing(fields, candidate, pending):
                     fields[name]["empty_field_retries"] = attempt
-            fields["passport_number"].update(passport_kind=kind, header_quote=header)
+            fields["passport_number"].update(passport_kind=kind, header_quote=original_header)
         except (ValueError, ValidationError, TypeError, httpx.HTTPError) as exc:
             error = str(exc)[:500]
             logger.warning("bankruptcy_llm_response_rejected", attempt=attempt, error=type(exc).__name__,
@@ -273,5 +279,5 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                                 validation_issue="Компонент адреса не подтверждён выбранной регистрацией.")
     if vision:
         fields["passport_number"]["validation_issue"] = "Шапка прочитана моделью по изображению; требуется визуальная сверка."
-        fields["_raw_text"] = header or ""
+        fields["_raw_text"] = original_header
     return fields

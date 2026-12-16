@@ -1493,7 +1493,9 @@ async def _run_agent_extraction_impl(
 
             results["case_number"] = case_field(text)
         elif pattern := fields_config["case_number"].get("regex_pattern"):
-            match = re.search(pattern, text, re.IGNORECASE)
+            from ocr_platform.services.split_terms import repair_terms
+
+            match = re.search(pattern, repair_terms(text), re.IGNORECASE)
             results["case_number"] = {"value": match.group(1) if match else None, "source": "regex",
                                       "confidence": 1.0 if match else 0.0, "reasoning": "Regex match"}
 

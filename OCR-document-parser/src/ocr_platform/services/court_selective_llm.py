@@ -9,6 +9,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, ValidationError, create_model
 
+from ocr_platform.services.split_terms import literal_pattern
 from ocr_platform.observability.langfuse_prompts import get_field_instruction
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.court_decision_additional import CourtField
@@ -105,10 +106,9 @@ def _validate_value(name: str, value: Any) -> Any:
 
 
 def _source_matches(quote: str, text: str) -> list[re.Match]:
-    tokens = re.split(r"\s+", quote.strip())
     if not quote.strip():
         return []
-    return list(re.finditer(r"\s+".join(re.escape(token) for token in tokens), text))
+    return list(re.finditer(literal_pattern(quote), text))
 
 
 def _section_from_anchors(value: SectionBoundary, text: str) -> tuple[str, int, int]:

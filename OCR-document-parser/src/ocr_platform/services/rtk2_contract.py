@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
 from ocr_platform.services.court_decision_legacy_rules import CASE_NUMBER_RE, MONTHS, extract_case_number
 from ocr_platform.services.rtk3_requisites import tax_identity
@@ -75,7 +76,7 @@ def date_value(value: str) -> str | None:
 
 
 def header(text: str) -> str:
-    text = text[:2000]
+    text = repair_terms(text[:2000])
     boundary = _BODY.search(text)
     return text[:boundary.start()] if boundary else text
 
@@ -110,7 +111,7 @@ def _set(info: dict, value, reason: str, source: str, *, issue: str | None = Non
 
 
 def _quote(info: dict, text: str) -> str:
-    quote = compact(info.get("evidence_quote") or "")
+    quote = compact(repair_terms(info.get("evidence_quote") or ""))
     return quote if quote and quote in compact(text) else ""
 
 
@@ -131,6 +132,7 @@ def _creditor_in_quote(name: str, quote: str) -> bool:
 
 def guard_contract(text: str, fields: dict[str, dict]) -> dict[str, dict]:
     """Validate evidence before storage; preserve unrelated legacy fields."""
+    text = repair_terms(text)
     if "case_number" in fields:
         fields["case_number"] = case_field(text)
 
