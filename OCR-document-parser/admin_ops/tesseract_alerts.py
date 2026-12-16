@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine, text
 
+from admin_ops import review_store
 from admin_ops.incident_text import incident
 
 logger = logging.getLogger(__name__)
@@ -100,22 +101,9 @@ def run_tag(db, run_id):
 
 def enqueue(path, rows, admins, zone):
     with closing(sqlite3.connect(path)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS tesseract_delivery(
-                    event_id TEXT, recipient INTEGER, body TEXT, retry_at REAL DEFAULT 0,
-                    PRIMARY KEY(event_id,recipient))""")
-        db.execute("""CREATE TABLE IF NOT EXISTS ocr_alert_runs(
-                    number INTEGER PRIMARY KEY, pipeline_run_id TEXT NOT NULL UNIQUE)""")
+        review_store.attach(db, path)
         for row in rows:
-            body = None
-            key = row["event_id"] or str(row["row_id"])
-            for admin in admins:
-                if db.execute("SELECT 1 FROM tesseract_delivery WHERE event_id=? AND recipient=?",
-                              (key, admin)).fetchone():
-                    continue
-                if body is None:
-                    body = run_tag(db, row.get("pipeline_run_id")) + format_event(row, zone)
-                db.execute("INSERT OR IGNORE INTO tesseract_delivery(event_id,recipient,body) VALUES(?,?,?)",
-                           (key, admin, body))
+            review_store.monitor(db, row, admins, zone, run_tag, format_event)
         return db.execute("""SELECT event_id,recipient,body FROM tesseract_delivery
                              WHERE body IS NOT NULL AND retry_at<=? ORDER BY retry_at,rowid""",
                           (time.time(),)).fetchall()
