@@ -477,7 +477,7 @@ def _manual_review(fields: dict, reason: str) -> dict:
 
 def _validate_reply(
     result: LlmJsonResult, schema: type[BaseModel], data: dict | None, fields: dict, text: str,
-) -> tuple[dict | None, dict | None, str | None]:
+) -> tuple[dict | None, dict | None, str | None, str | None]:
     try:
         patch = schema.model_validate(result.parsed).model_dump()
         merged = {**(data or {}), **patch}
@@ -487,16 +487,16 @@ def _validate_reply(
         error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
         name = next(iter(error["loc"]), None)
         target = name if name in schema.model_fields else "ответ"
-        return None, None, f"нарушена схема JSON ({target}, {error['type']}, ошибок: {exc.error_count()})"
+        return None, None, "invalid_schema", f"нарушена схема JSON ({target}, {error['type']}, ошибок: {exc.error_count()})"
     candidate = build_fields(evidence, text, result.winner_model)
     if all(empty_value(item["value"]) for item in candidate.values()):
-        return None, None, "ни одно поле не подтверждено"
+        return None, None, "empty_fields", "ни одно поле не подтверждено"
     for name, old in fields.items():
         if not preserves_values(old["value"], candidate[name]["value"]):
-            return None, None, f"повтор изменил подтверждённое поле {name}"
+            return None, None, "invalid_schema", f"повтор изменил подтверждённое поле {name}"
         if name not in patch and old.get("model") and old["value"] == candidate[name]["value"]:
             candidate[name]["model"] = old["model"]
-    return merged, candidate, None
+    return merged, candidate, None, None
 
 
 async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline_run_id: str) -> dict:
@@ -510,6 +510,7 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
     pending = required.copy()
     data = None
     failures = []
+    signals = []
     # Missing-field retries are distinct from a single technical fallback.
     for attempt in range(MAX_EMPTY_FIELD_RETRIES + 2):
         fallback = bool(failures)
@@ -547,10 +548,12 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
         )
         if result is None:
             error = describe_error(failure)
+            code = failure.get("code", "model_error")
         else:
-            merged, candidate, error = _validate_reply(result, schema, data, fields, text)
+            merged, candidate, code, error = _validate_reply(result, schema, data, fields, text)
         if error:
             timeline.event("completion_validation", "error", retry=attempt, private={"model": model, "cause": error})
+            timeline.model_outcome("completion", signals, model, error=code)
             failures.append(f"{model}: {error}")
             if fallback or failure.get("terminal"):
                 break
@@ -560,14 +563,17 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
         pending = {name for name in required if empty_value(fields[name]["value"])}
         timeline.event("completion_validation", retry=attempt, private={"model": model, "pending": sorted(pending)})
         if not pending:
+            timeline.model_outcome("completion", signals, model)
             return fields
         if fallback:
+            timeline.model_outcome("completion", signals, model, error="incomplete_fields")
             failures.append(f"{model}: неполный ответ")
             break
         if attempt == MAX_EMPTY_FIELD_RETRIES:
             return fields
 
     reason = ". ".join(failures) + ". Не подтверждены: " + ", ".join(sorted(pending)) + "."
+    timeline.model_outcome("completion", signals, model, exhausted=True)
     return _manual_review(fields, reason)
 
 

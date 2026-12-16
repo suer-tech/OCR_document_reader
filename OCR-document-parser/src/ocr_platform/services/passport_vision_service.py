@@ -238,6 +238,9 @@ def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = Fa
         }
     if any(f["value"] for f in results.values()) and not raw_text.strip():
         raise ValueError("Passport vision returned fields without reviewable raw_text")
+    for name, original in data.items():
+        if isinstance(original, str) and original.strip() and results[name]["value"] is None:
+            timeline.rejection("field_evidence", field_name=name)
     results["_raw_text"] = raw_text
     return results
 
@@ -306,6 +309,7 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
     async def read_fields(client, request_payload, requested_profile):
         nonlocal transcription
         reasons = []
+        failures = []
         for model in dict.fromkeys((config["model"], FALLBACK_MODEL)):
             if reasons:
                 timeline.event("model_fallback", retry=1, private={"model": model, "cause": reasons[-1]})
@@ -329,14 +333,17 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
                     if name != "post_index"
                 ):
                     raise LlmResponseFailure("empty_fields")
+                timeline.model_outcome("passport", failures, model)
                 return fields
             except (ValueError, httpx.HTTPError, RecursionError) as exc:
                 details = failure_info(exc, envelope=content is None)
                 if details["code"] == "ValueError":
                     details["code"] = "invalid_schema"
+                timeline.model_outcome("passport", failures, model, error=details["code"])
                 reasons.append(f"{model}: {describe_error(details)}")
                 if details["terminal"]:
                     break
+        timeline.model_outcome("passport", failures, model, exhausted=True)
         recovery.stop(reasons)
         return None
 

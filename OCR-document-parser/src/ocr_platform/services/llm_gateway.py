@@ -203,6 +203,7 @@ def call_llm_json_with_fallback(
             failure_details.update(code="exhausted", terminal=True)
         return None
     reasons = []
+    failures = []
     if recovery and models and provider == "router_ai" and FALLBACK_MODEL not in models:
         models = [*models, FALLBACK_MODEL]
     resolved_api_key, resolved_base_url = _resolve_provider_credentials(
@@ -224,6 +225,9 @@ def call_llm_json_with_fallback(
         timeout_seconds=timeout_seconds,
     )
     if not resolved_api_key or not resolved_base_url or not models:
+        if not completion:
+            timeline.model_outcome("gateway", failures, None, error="missing_configuration")
+            timeline.model_outcome("gateway", failures, None, exhausted=True, review=bool(recovery))
         if recovery:
             recovery.stop(["Нет настроек подключения к модели"], terminal=True)
         if (completion or recovery) and failure_details is not None:
@@ -332,6 +336,7 @@ def call_llm_json_with_fallback(
                         },
                     }
                 )
+                timeline.model_outcome("gateway", failures, model_name)
                 timeline.event("model_parsed", private={"model": model_name, "result": parsed})
                 inc_llm_attempt(
                     task_name=task_name, provider=provider, status="success"
@@ -414,6 +419,9 @@ def call_llm_json_with_fallback(
             except Exception as exc:
                 details = failure_info(exc, envelope=not response_text)
                 code = details["code"]
+                # Procedure completion owns its fallback across separate gateway calls.
+                if not completion:
+                    timeline.model_outcome("gateway", failures, model_name, error=code)
                 error = code if recovery or completion or normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
                 if recovery:
                     reasons.append(f"{model_name}: {describe_error(details)}")
@@ -431,7 +439,7 @@ def call_llm_json_with_fallback(
                 )
                 inc_llm_attempt(task_name=task_name, provider=provider, status="error")
                 logger.warning(
-                    "llm_attempt_failed",
+                    "llm_attempt_failed", error_code=code,
                     task_name=task_name,
                     provider=provider,
                     request_type=request_type,
@@ -447,6 +455,8 @@ def call_llm_json_with_fallback(
                 if details["terminal"]:
                     break
 
+    if not completion:
+        timeline.model_outcome("gateway", failures, model_name, exhausted=True, review=bool(recovery))
     if recovery:
         recovery.stop(reasons, terminal=details["terminal"])
         if failure_details is not None:

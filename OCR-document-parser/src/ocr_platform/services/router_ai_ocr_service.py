@@ -8,7 +8,7 @@ import httpx
 from pathlib import Path
 from openai import OpenAI
 
-from ocr_platform.observability import trace_http
+from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
 
@@ -116,10 +116,13 @@ def run_router_ai_ocr(file_path: str, ocr_config: dict | None = None) -> str:
             cleaned = _clean_ocr_output(extracted)
             logger.info("router_ai_ocr_succeeded", file_path=file_path, text_length=len(cleaned))
             return cleaned
+        timeline.model_outcome("ocr", [], model, error="empty_content")
         logger.warning("router_ai_ocr_empty_response", file_path=file_path)
         return ""
     except Exception as e:
-        logger.exception("router_ai_ocr_api_failed", file_path=file_path, error=str(e))
+        code = timeline.vision_error(e, locals().get("resp"))
+        timeline.model_outcome("ocr", [], model, error=code)
+        logger.exception("router_ai_ocr_api_failed", error_code=code, file_path=file_path, error=str(e))
         raise RuntimeError(f"RouterAI OCR failed: {e}") from e
     finally:
         http_client.close()

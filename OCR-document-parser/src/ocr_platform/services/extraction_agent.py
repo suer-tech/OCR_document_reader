@@ -1065,12 +1065,15 @@ async def _correct_text_via_vision(storage_path: str, model: str = "google/gemin
             if corrected and corrected.strip():
                 logger.info("vision_fallback_succeeded", text_length=len(corrected))
                 return corrected.strip()
+            timeline.model_outcome("correction", [], model, error="empty_content")
             logger.warning("vision_fallback_empty_response")
             return None
         finally:
             await http_client.aclose()
     except Exception as e:
-        logger.error("vision_fallback_api_failed", error=str(e))
+        code = timeline.vision_error(e, locals().get("resp"))
+        timeline.model_outcome("correction", [], model, error=code)
+        logger.error("vision_fallback_api_failed", error_code=code, error=str(e))
         return None
 
 
@@ -1438,6 +1441,7 @@ async def run_agent_extraction(
                 and not _vision_fallback_used):
             from ocr_platform.services.rtk_identity import verify_creditor
 
+            timeline.snapshot("before_rtk_guard", result)
             await verify_creditor(result.get("_raw_text") or text, result)
         if profile_id == "rtk2":
             from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results

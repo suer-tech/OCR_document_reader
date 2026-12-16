@@ -60,12 +60,13 @@ def test_loki(monkeypatch):
     def respond(request):
         query = request.url.params["query"]
         assert "[600s]" in query
-        rows = [{"value": [0, "2"]}] if "empty_content" in query else []
+        assert "empty_content" not in query and "timeout" not in query
+        rows = [{"value": [0, "2"]}] if "llm_call_failed" in query else []
         return httpx.Response(200, json={"status": "success", "data": {"resultType": "vector", "result": rows}})
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond)))
     result = asyncio.run(monitor.log_counts("http://mock", datetime.now(timezone.utc), 600))
-    assert result["empty_model"] == 2 and result["timeout"] == 0
+    assert result["exhausted"] == 2 and "timeout" not in result and "empty_model" not in result
 
 
 def test_partial_outage(monkeypatch):

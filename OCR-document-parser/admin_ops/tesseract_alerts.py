@@ -1,4 +1,4 @@
-"""Critical Tesseract and model protocol alerts, independent of aggregate alarms and their cooldown."""
+"""Per-event OCR notifications, independent of aggregate alarms and their cooldown."""
 import asyncio
 import logging
 import re
@@ -10,7 +10,13 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine, text
 
+from admin_ops.incident_text import incident
+
 logger = logging.getLogger(__name__)
+DOCUMENT_TYPES = {
+    "court_decision", "rtk", "rtk2", "rtk3", "passport_main", "passport_registration",
+    "bankruptcy_application", "procedure_completion", "financial_manager_report", "unknown",
+}
 REASONS = {
     "direct": "прямой вызов",
     "configured": "локальный движок выбран конфигурацией",
@@ -22,6 +28,8 @@ REASONS = {
 def format_event(row, zone):
     def attr(key):
         value = row.get(key)
+        if key == "document_type" and value not in DOCUMENT_TYPES:
+            return "—"
         return str(value) if value is not None and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", str(value)) else "—"
 
     def stamp(key):
@@ -31,7 +39,10 @@ def format_event(row, zone):
     kind, _, reason = attr("route").partition("_")
     start = row["started_at"] or row["received"]
     elapsed = (row["detected"] - start).total_seconds()
-    if row.get("route") == "model_http200":
+    if row.get("route") in {"gateway_failed", "exhausted", "recovered",
+                              "vision_failed", "empty_result", "all_rejected", "required_rejected"}:
+        header = incident(row) + f"{stamp('detected')} ({zone}) · этап {attr('service')}\n"
+    elif row.get("route") == "model_http200":
         model = row.get("model")
         if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,140}", model):
             model = "—"
@@ -64,12 +75,16 @@ def format_event(row, zone):
     )
 
 
-def fetch(engine, *, model_errors=False):
+def fetch(engine, *, model_errors=False, quality=False):
     with engine.begin() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         conn.execute(text("SET LOCAL statement_timeout = '3s'"))
         query = ("SELECT * FROM ops_model_http200_events ORDER BY detected" if model_errors
                  else "SELECT * FROM ops_tesseract_events ORDER BY detected")
+        if quality:
+            query = """SELECT * FROM ops_quality_signals
+                       WHERE route IN ('gateway_failed','exhausted','recovered','vision_failed','all_rejected',
+                                       'required_rejected','empty_result') ORDER BY detected"""
         return conn.execute(text(query)).mappings().all()
 
 
@@ -81,6 +96,9 @@ def enqueue(path, rows, admins, zone):
         for row in rows:
             key = row["event_id"] or str(row["row_id"])
             for admin in admins:
+                if db.execute("SELECT 1 FROM tesseract_delivery WHERE event_id=? AND recipient=?",
+                              (key, admin)).fetchone():
+                    continue
                 db.execute("INSERT OR IGNORE INTO tesseract_delivery(event_id,recipient,body) VALUES(?,?,?)",
                            (key, admin, format_event(row, zone)))
         return db.execute("""SELECT event_id,recipient,body FROM tesseract_delivery
@@ -127,6 +145,10 @@ async def monitor_tesseract(bot):
                 rows.extend(await asyncio.to_thread(fetch, engine, model_errors=True))
             except Exception as exc:  # noqa: BLE001 - preserve independent Tesseract delivery
                 logger.warning("model_http200_source_failed %s", type(exc).__name__)
+            try:
+                rows.extend(await asyncio.to_thread(fetch, engine, quality=True))
+            except Exception as exc:  # noqa: BLE001 - preserve other incident sources
+                logger.warning("quality_signal_source_failed %s", type(exc).__name__)
             try:
                 await deliver(bot, rows)
             except Exception as exc:  # noqa: BLE001 - state may be temporarily locked

@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from typing import Literal
 
+from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
 from ocr_platform.services.model_json import recover_fields, validate_fields_reply
@@ -95,14 +96,18 @@ def _validated_header(quote: str, text: str) -> str:
     header = _canonical(quote)
     source = _canonical(text)
     if not header or header not in source:
+        timeline.rejection("header_quote")
         raise ValueError("Верни дословную цитату блока должника, сохраняя буквы и регистр исходника.")
     if not re.match(r"(?:должник|заявитель(?:\s*\(должник\))?)\s*:", header, re.I):
+        timeline.rejection("header_label")
         raise ValueError("Цитата шапки должна начинаться с подписи Должник/Заявитель.")
     if re.search(r"адрес\s+для\s+(?:почтовой\s+)?корреспонденции|кредитор\w*\s*(?:[0-9]+)?\s*:|"
                  r"в\s+лице\s+представителя|фактическ\w*\s+(?:адрес|проживание)", header, re.I):
+        timeline.rejection("header_other_party")
         raise ValueError("В блок должника попали данные корреспонденции/других лиц.")
     title = re.search(r"\bзаявление\b", source, re.I)
     if title and source.index(header) >= title.start():
+        timeline.rejection("header_body")
         raise ValueError("Выбрана цитата из тела заявления вместо шапки.")
     return header
 
@@ -240,10 +245,13 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
             if kind == "unknown":
                 if data.passport_kind.value != "unknown" and (not data.passport_kind.evidence.strip()
                         or _canonical(data.passport_kind.evidence) not in candidate_header):
+                    timeline.rejection("passport_kind")
                     raise ValueError("Вид паспорта не подтверждён цитатой шапки.")
                 candidate_kind = data.passport_kind.value
             candidate = {name: _field(name, getattr(data, name), candidate_header, candidate_kind, response.winner_model)
                          for name in names}
+            if any(info.get("validation_issue") for info in candidate.values()):
+                timeline.rejection("field_evidence")
             for info in candidate.values():
                 info.update(prompt_version=prompt_version, input_mode="vision" if vision else "text")
             header, kind = candidate_header, candidate_kind

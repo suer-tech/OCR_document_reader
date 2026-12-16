@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from ocr_platform.config.settings import get_settings
 from ocr_platform.observability.logging import get_logger
+from ocr_platform.observability.quality_signals import Diagnostics, category, model_id
 from ocr_platform.storage import trace_store
 
 log = get_logger(__name__)
@@ -27,6 +28,7 @@ class Context:
     delivery: str
     document: str | None = None
     parent: str | None = None
+    diagnostics: Diagnostics = dataclasses.field(default_factory=Diagnostics, compare=False)
 
 
 _current: ContextVar[Context | None] = ContextVar("ocr_run_context", default=None)
@@ -48,6 +50,8 @@ def public_log(_logger, _method, data: dict) -> dict:
         value = data.get(key)
         if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", value):
             result[key] = value
+    if isinstance(data.get("error_code"), str):
+        result["error_code"] = category(data["error_code"])
     result.setdefault("event", "pipeline_diagnostic")
     for key, value in data.items():
         if isinstance(value, (int, float)) and (key in _PUBLIC or key in {
@@ -105,6 +109,39 @@ def bind(document: str) -> None:
         _current.set(replace(context, document=document))
 
 
+def rejection(reason, *, field_name=None):
+    context = _current.get()
+    if context and reason in {"header_quote", "header_label", "header_other_party", "header_body",
+                              "passport_kind", "field_evidence", "identity_check", "schema_guard"}:
+        context.diagnostics.reasons.add(reason)
+        if field_name in context.diagnostics.configured:
+            context.diagnostics.candidates.add(field_name)
+
+
+def vision_error(exc, reply):
+    if reply is not None and getattr(reply, "error", None):
+        return "provider_error"
+    if reply is not None and not getattr(reply, "choices", None):
+        return "empty_choices"
+    return type(exc).__name__
+
+
+def model_outcome(stage, failures, model, *, error=None, exhausted=False, review=True):
+    """Only fixed service names, model identifiers and normalized categories are public."""
+    if error is not None:
+        failures.append((model_id(model), category(error)))
+        status = "vision_failed" if stage in ("ocr", "correction") else "attempt_failed"
+    elif not failures:
+        return
+    else:
+        status = "recovered"
+        if exhausted:
+            status = "exhausted" if review else "gateway_failed"
+    event("quality_signal", status, service=stage, model=model_id(model),
+          primary=failures[0][0], codes=[failures[0][1], failures[-1][1]],
+          retry=len(failures) - int(exhausted or error is not None))
+
+
 def event(name: str, status: str = "ok", *, private=None, span_id=None, **metrics):
     context = _current.get()
     if not context:
@@ -129,6 +166,12 @@ def event(name: str, status: str = "ok", *, private=None, span_id=None, **metric
             code = metrics.get("provider_code")
             if type(code) is int or (isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", code)):
                 payload["provider_code"] = code
+        if name == "quality_signal":
+            for key in ("service", "model", "primary", "codes", "names", "before", "after", "review"):
+                if metrics.get(key) is not None:
+                    payload[key] = metrics[key]
+        if name == "json_repair" and isinstance(private, dict):
+            payload["model"] = model_id(private.get("model"))
         record = dict(pipeline_run_id=context.run, step_name=name, status=status,
                       created_at=datetime.utcnow().isoformat(), payload=payload)
         data = None
@@ -139,6 +182,10 @@ def event(name: str, status: str = "ok", *, private=None, span_id=None, **metric
                 payload["artifact"] = "lost"
                 trace_store.failure("encode", exc, context.run)
         trace_store.append(record, data)
+        if name in {"profile", "model_parsed", "fields", "extraction_review"} and isinstance(private, dict):
+            signal = context.diagnostics.observe(name, private)
+            if signal:
+                event("quality_signal", signal.pop("outcome"), **signal)
         log.info("trace_event", pipeline_run_id=context.run, document_id=context.document,
                  step=name, status=status, attempt=context.attempt, event_id=event_id)
     except Exception as exc:

@@ -30,6 +30,26 @@ SELECT count(*) FILTER (WHERE step_name='response' AND e.status='error') AS no_r
 FROM pipeline_events e JOIN pipeline_runs r ON r.id=e.pipeline_run_id
 WHERE r.finished_at >= :start AND r.finished_at < :end
 """
+DIAGNOSTICS = """
+WITH signals AS (
+    SELECT route, codes->>-1 AS reason FROM ops_quality_signals
+    WHERE detected >= :start AND detected < :end
+)
+SELECT count(*) FILTER (WHERE route='json_ok') AS json_repaired,
+       count(*) FILTER (WHERE route='json_error') AS json_broken,
+       count(*) FILTER (WHERE route='recovered') AS recovered,
+       count(*) FILTER (WHERE route='exhausted') AS review_count,
+       count(*) FILTER (WHERE route='gateway_failed') AS gateway_failed,
+       count(*) FILTER (WHERE route='all_rejected') AS all_rejected,
+       count(*) FILTER (WHERE route='required_rejected') AS required_rejected,
+       count(*) FILTER (WHERE route IN ('attempt_failed','vision_failed')
+                       AND reason IN ('timeout','connection')) AS timeout,
+       count(*) FILTER (WHERE route IN ('attempt_failed','vision_failed')
+                       AND reason IN ('empty_fields','empty_choices','empty_content')) AS empty_model,
+       count(*) FILTER (WHERE route IN ('attempt_failed','vision_failed')
+                       AND reason='invalid_schema') AS invalid_schema
+FROM signals
+"""
 VOLUME = """
 SELECT count(*) FILTER (WHERE created_at >= :start AND created_at < :end) AS arrivals,
        count(*) FILTER (WHERE finished_at >= :start AND finished_at < :end AND status='failed') AS failed,
@@ -48,7 +68,7 @@ def load_signals(url, start, end):
     result = {}
     try:
         with engine.connect() as conn:
-            for query in (VOLUME, EVENTS, QUALITY):
+            for query in (VOLUME, EVENTS, QUALITY, DIAGNOSTICS):
                 try:
                     with conn.begin():
                         conn.execute(text("SET TRANSACTION READ ONLY"))
@@ -62,8 +82,6 @@ def load_signals(url, start, end):
 
 
 LOG_FILTERS = {
-    "empty_model": r'{job="ocr-app",event=~"llm_attempt_failed|router_ai_ocr_empty_response|vision_fallback_empty_response"} |~ "(?i)empty_content|empty_response|empty_choices|no_choices"',
-    "timeout": r'{job="ocr-app",event=~"llm_attempt_failed|router_ai_ocr_api_failed|vision_fallback_api_failed"} |~ "(?i)timeout|timed out|connecterror|readerror"',
     "exhausted": '{job="ocr-app",event="llm_call_failed"}',
     "retry_failures": '{job="ocr-app",event=~"agent_empty_fields_retry_failed|passport_empty_fields_retry_failed"}',
     "empty_retry": '{job="ocr-app",event=~"agent_empty_fields_retry|passport_empty_fields_retry"}',
@@ -108,7 +126,7 @@ LABELS = {
     "rejected": "Неуспешные HTTP-ответы внешних сервисов",
     "trace_missing": "Ответ отсутствует в трассировке",
     "model_errors": "Ошибки попыток модели",
-    "empty_model": "Пустые ответы модели по журналу",
+    "empty_model": "Пустые ответы модели по трассировке",
     "timeout": "Таймаут или потеря связи с моделью",
     "exhausted": "Сбои вызова модели после попыток",
     "retry_failures": "Ошибка повторного извлечения полей",
@@ -143,9 +161,15 @@ def describe(data):
             f"Частые пропуски по YAML: {data.get('gaps') or ('нет' if 'gaps' in data else 'н/д')}. "
             "Допустимый null требует сверки с источником.\n"
             f"Внешние вызовы завершённых запусков по трассировке: ошибки связи {val('no_response')}, "
-            f"HTTP-отказы {val('rejected')}, ошибки попыток модели {val('model_errors')}.\n"
-            f"По журналу модели: пустые ответы {val('empty_model')}, повторы из-за полей {val('empty_retry')}, "
-            f"ошибки повторов {val('retry_failures')}, таймауты/связь {val('timeout')}, сбои вызова {val('exhausted')}. Попытки могут завершиться успешным повтором.")
+            f"отказы провайдера {val('rejected')}, ошибки попыток модели {val('model_errors')}.\n"
+            f"По трассировке: пустые ответы {val('empty_model')}, повторы из-за полей {val('empty_retry')}, "
+            f"ошибки повторов {val('retry_failures')}, таймауты/связь {val('timeout')}.\n"
+            f"🟡 JSON восстановлен {val('json_repaired')}, не исправлен {val('json_broken')}, "
+            f"ошибки схемы {val('invalid_schema')}.\n"
+            f"🟠 Успешный повтор {val('recovered')}, потеря обязательных полей {val('required_rejected')}.\n"
+            f"🔴 Требуется проверка после отказа {val('review_count')}, "
+            f"сбои вызова без результата {val('gateway_failed')}, "
+            f"потеря всех значений {val('all_rejected')}. События могут относиться к одному документу.")
 
 
 async def traffic(url):

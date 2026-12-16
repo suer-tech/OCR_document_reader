@@ -362,6 +362,7 @@ async def agent_completion(client, kwargs, recovery: Recovery, result_type):
     from openai.types.chat import ChatCompletion
 
     reasons = []
+    failures = []
     for model in dict.fromkeys((kwargs["model"], FALLBACK_MODEL)):
         if reasons:
             timeline.event("model_fallback", retry=1, private={"model": model, "cause": reasons[-1]})
@@ -405,17 +406,21 @@ async def agent_completion(client, kwargs, recovery: Recovery, result_type):
                         function.arguments = _agent_result(function.arguments, model, result_type)
                     else:
                         function.arguments = json.dumps(parse_model_json(function.arguments, model), ensure_ascii=False)
+                timeline.model_outcome("agent", failures, model)
                 return response
             if not message.content:
                 raise LlmResponseFailure("empty_content")
             if kwargs.get("tool_choice") in ("required", "auto"):
                 raise LlmResponseFailure("missing_result_tool")
             message.content = _agent_result(message.content, model, result_type)
+            timeline.model_outcome("agent", failures, model)
             return response
         except (ValueError, APIError, httpx.HTTPError, RecursionError) as exc:
             details = failure_info(exc)
+            timeline.model_outcome("agent", failures, model, error=details["code"])
             reasons.append(f"{model}: {describe_error(details)}")
             if details["terminal"]:
                 break
+    timeline.model_outcome("agent", failures, model, exhausted=True)
     recovery.stop(reasons, terminal=details["terminal"])
     raise ExtractionStopped(recovery.error)
