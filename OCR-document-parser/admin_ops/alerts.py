@@ -27,11 +27,19 @@ class AlertTracker:
         self.cooldown_seconds = cooldown_seconds
 
     def observe(self, metrics: dict[str, float | None], now: float | None = None) -> list[str]:
+        names = self.pending(critical_conditions(metrics), now)
+        self.confirm(names, now)
+        return names
+
+    def confirm(self, names, now=None):
+        for name in names:
+            self.last_sent[name] = time.monotonic() if now is None else now
+
+    def pending(self, conditions, now=None):
         current = time.monotonic() if now is None else now
         firing: list[str] = []
-        for name, active in critical_conditions(metrics).items():
+        for name, active in conditions.items():
             self.streaks[name] = self.streaks[name] + 1 if active else 0
             if self.streaks[name] >= 2 and current - self.last_sent.get(name, float("-inf")) >= self.cooldown_seconds:
                 firing.append(name)
-                self.last_sent[name] = current
         return firing

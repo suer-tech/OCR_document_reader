@@ -119,6 +119,16 @@ def event(name: str, status: str = "ok", *, private=None, span_id=None, **metric
             "revision": get_settings().trace_revision,
         }
         payload.update({k: v for k, v in metrics.items() if k in _PUBLIC and isinstance(v, (int, float))})
+        if name == "response" and metrics.get("failure_kind") in ("model_unavailable", "provider_error"):
+            model = metrics.get("model")
+            if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,140}", model):
+                payload["model"] = model
+            if metrics.get("service") in ("ocr", "agent", "correction", "llm_gateway", "passport_vision"):
+                payload["service"] = metrics["service"]
+            payload["failure_kind"] = metrics["failure_kind"]
+            code = metrics.get("provider_code")
+            if type(code) is int or (isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", code)):
+                payload["provider_code"] = code
         record = dict(pipeline_run_id=context.run, step_name=name, status=status,
                       created_at=datetime.utcnow().isoformat(), payload=payload)
         data = None

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+from admin_ops.quality_monitor import describe, snapshot
 from admin_ops.stats import prometheus_snapshot
 from ocr_platform.storage.models import Document, PipelineRun
 
@@ -23,6 +24,9 @@ TYPE_NAMES = {
     "court_decision": "Решения суда", "court_decision_ru": "Решения суда",
     "court_order": "Судебные приказы", "court_order_ru": "Судебные приказы",
     "passport_main": "Паспорта", "passport_registration": "Регистрация",
+    "bankruptcy_application": "Заявление о банкротстве",
+    "procedure_completion": "Завершение процедуры",
+    "financial_manager_report": "Отчёт финансового управляющего",
     "rtk": "РТК", "rtk2": "РТК-2", "rtk3": "РТК-3", "unknown": "Не определён",
 }
 
@@ -137,15 +141,21 @@ async def build_summary(settings, end: datetime, now: datetime) -> str:
     results = await asyncio.gather(
         asyncio.to_thread(load_summary, settings.database_url, start, end),
         prometheus_snapshot(settings.prometheus_url, include_history=False),
+        snapshot(settings, start, end),
         return_exceptions=True,
     )
-    report, metrics = results
+    report, metrics, signals = results
     if isinstance(report, Exception):
         logger.warning("daily_summary_statistics_unavailable: %s", type(report).__name__)
         report = None
     if isinstance(metrics, Exception):
         metrics = {}
-    return format_summary(report, metrics, start, end, now)
+    body = format_summary(report, metrics, start, end, now)
+    if isinstance(signals, dict) and signals:
+        body += "\n" + describe(signals)
+    else:
+        body += "\nДополнительный мониторинг недоступен."
+    return body
 
 
 class DailySummaries:

@@ -42,6 +42,31 @@ def _metrics(body, model: str | None) -> dict:
     return result
 
 
+def _embedded_failure(body):
+    """Check provider envelopes, never parse model-generated content as transport errors."""
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    if not error:
+        choices = body.get("choices")
+        for choice in choices if isinstance(choices, list) else ():
+            if not isinstance(choice, dict):
+                continue
+            error = choice.get("error")
+            if error or choice.get("finish_reason") == "error" or choice.get("native_finish_reason") == "error":
+                error = error or True
+                break
+    if not error and body.get("type") != "error" and body.get("status") not in ("failed", "error"):
+        return None
+    details = error if isinstance(error, dict) else body
+    code = details.get("code")
+    if isinstance(code, str) and code.isascii() and code.isdigit() and len(code) <= 9:
+        code = int(code)
+    message = details.get("message") or (error if isinstance(error, str) else "")
+    unavailable = isinstance(message, str) and "no longer available to new users" in message.lower()
+    return {"provider_code": code, "failure_kind": "model_unavailable" if unavailable else "provider_error"}
+
+
 @contextmanager
 def exchange(service: str, request_body):
     if not timeline.active():
@@ -68,7 +93,11 @@ def exchange(service: str, request_body):
             response = result[0]
             status = response.status_code
             body = _payload(response.content)
-            timeline.event("response", "ok" if 200 <= status < 300 else "rejected",
+            failure_info = None
+            if service in ("ocr", "agent", "correction", "llm_gateway", "passport_vision") and status == 200:
+                failure_info = _embedded_failure(body)
+            timeline.event("response", "ok" if 200 <= status < 300 and not failure_info else "rejected",
+                           model=model, service=service, **(failure_info or {}),
                            private={"body": body, "service": service}, http_status=status,
                            http_ms=round((perf_counter() - started) * 1000, 2), **_metrics(body, model))
         except Exception as exc:

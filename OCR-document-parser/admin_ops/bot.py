@@ -11,12 +11,12 @@ from pathlib import Path
 
 import httpx
 
-from admin_ops.alerts import AlertTracker
 from admin_ops.config import OpsSettings, get_ops_settings
 from admin_ops.daily_summary import DailySummaries, build_summary
 from admin_ops.github import PublicationError, create_draft_pr
 from admin_ops.hr_daily_summary import HrDailySummaries
 from admin_ops.hr_incidents import HrIncidentMonitor
+from admin_ops.quality_monitor import notify
 from admin_ops.read_tools import ReadTools
 from admin_ops.release import (
     ReleaseError,
@@ -26,6 +26,7 @@ from admin_ops.release import (
     reconciled_merge_sha,
 )
 from admin_ops.stats import load_daily_report, prometheus_snapshot, trace_summary
+from admin_ops.tesseract_alerts import monitor_tesseract
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,7 @@ class AdminBot:
         self.history: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=6))
         self.dialog_queues: dict[int, deque[tuple[str, str]]] = {}
         self.dialog_tasks: dict[int, asyncio.Task] = {}
-        self.alert_tracker = AlertTracker()
+        self.alert_trackers = {}
         # Telegram URLs contain the bot token. Never emit HTTP request/debug logs.
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -256,6 +257,8 @@ class AdminBot:
                 json={"chat_id": chat_id, "text": text[index:index + 3500], "disable_web_page_preview": True},
             )
             response.raise_for_status()
+            if response.json().get("ok") is not True:
+                raise RuntimeError("Telegram rejected message")
 
     async def worker(self, url: str, payload: dict) -> dict:
         if url == f"{self.settings.pulse_url}/pulse":
@@ -570,6 +573,7 @@ class AdminBot:
         init_state(self.settings.state_path)
         offset = get_offset(self.settings.state_path)
         alert_task = asyncio.create_task(self.monitor_alerts())
+        tesseract_task = asyncio.create_task(monitor_tesseract(self))
         deployment_task = asyncio.create_task(self.monitor_deployments())
         summary_task = asyncio.create_task(DailySummaries(self.settings, self.send).run())
         hr_monitor_task = asyncio.create_task(HrIncidentMonitor(self.settings, self.send).run())
@@ -597,11 +601,12 @@ class AdminBot:
                     await asyncio.sleep(5)
         finally:
             alert_task.cancel()
+            tesseract_task.cancel()
             deployment_task.cancel()
             summary_task.cancel()
             hr_monitor_task.cancel()
             hr_summary_task.cancel()
-            await asyncio.gather(alert_task, deployment_task, summary_task, hr_monitor_task, hr_summary_task,
+            await asyncio.gather(alert_task, tesseract_task, deployment_task, summary_task, hr_monitor_task, hr_summary_task,
                                  return_exceptions=True)
             await self.aclose()
 
@@ -610,9 +615,7 @@ class AdminBot:
             await asyncio.sleep(60)
             try:
                 metrics = await prometheus_snapshot(self.settings.prometheus_url, include_history=False)
-                for name in self.alert_tracker.observe(metrics):
-                    for admin_id in self.settings.allowed_admin_ids:
-                        await self.send(admin_id, f"⚠️ OCR: {name}. Проверьте /health и Grafana.")
+                await notify(self, metrics)
             except Exception:  # noqa: BLE001 - alerts must survive transient failures
                 logger.error("critical_alert_delivery_failed")
 

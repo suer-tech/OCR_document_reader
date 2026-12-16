@@ -126,8 +126,8 @@ def load_daily_report(database_url: str, timezone_name: str) -> dict:
 
 async def prometheus_snapshot(url: str, *, include_history: bool = True) -> dict:
     queries = {
-        "api_up": 'up{job="ocr-api"}',
-        "worker_up": 'up{job="ocr-worker"}',
+        "api_up": 'min(up{job="ocr-api"})',
+        "worker_up": 'min(up{job="ocr-worker"})',
         "request_rate_5m": "sum(rate(ocr_http_requests_total[5m]))",
         "error_rate_5m": 'sum(rate(ocr_http_requests_total{status_code=~"5.."}[5m]))',
         "http_p95_seconds_5m": "histogram_quantile(0.95, sum by (le) (rate(ocr_http_request_duration_seconds_bucket[5m])))",
@@ -149,6 +149,6 @@ async def prometheus_snapshot(url: str, *, include_history: bool = True) -> dict
                 # Prometheus encodes NaN/Inf as strings. Preserve missing-data
                 # semantics and keep snapshots compatible with strict JSON.
                 result[key] = value if value is not None and isfinite(value) else None
-            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError):
                 result[key] = None
     return result

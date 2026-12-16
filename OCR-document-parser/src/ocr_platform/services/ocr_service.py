@@ -132,7 +132,16 @@ def extract_text_with_pymupdf(file_path: str) -> str:
         return ""
 
 
-def run_ocr(file_path: str, content_type: ContentType) -> str:
+def _tesseract_start(kind: str, reason: str, pages: int) -> None:
+    try:
+        from ocr_platform.observability import timeline
+
+        timeline.event("tesseract", f"{kind}_{reason}", count=pages)
+    except Exception as exc:  # noqa: BLE001 - telemetry must never interrupt recognition
+        logger.warning("tesseract_trace_unavailable", error_type=type(exc).__name__)
+
+
+def run_ocr(file_path: str, content_type: ContentType, *, reason: str = "direct") -> str:
     """
     OCR для PDF (страницы → изображения → Tesseract) и изображений.
     Вызывается, когда текстовый слой отсутствует или пуст.
@@ -169,6 +178,8 @@ def run_ocr(file_path: str, content_type: ContentType) -> str:
             )
             return ""
         text_parts: list[str] = []
+        if images:
+            _tesseract_start('pdf', reason, len(images))
         for i, img in enumerate(images):
             try:
                 page_text = pytesseract.image_to_string(img, lang=TESSERACT_LANG)
@@ -188,6 +199,7 @@ def run_ocr(file_path: str, content_type: ContentType) -> str:
     if content_type == "image":
         try:
             img = Image.open(path)
+            _tesseract_start("image", reason, 1)
             return pytesseract.image_to_string(img, lang=TESSERACT_LANG).strip()
         except Exception as exc:
             logger.exception(
@@ -219,14 +231,17 @@ def run_ocr_with_engine(file_path: str, content_type: ContentType, ocr_config: d
         engine = settings.ocr_engine.lower()
 
     # Ступень 1: RouterAI OCR (API Gemini 2.5)
+    reason = "configured"
     if engine == "router_ai":
         try:
             from ocr_platform.services.router_ai_ocr_service import run_router_ai_ocr
             text = run_router_ai_ocr(file_path, ocr_config)
             if text.strip():
                 return text, "router_ai"
+            reason = "empty"
             logger.warning("router_ai_ocr_returned_empty_text", file_path=file_path)
         except Exception as exc:
+            reason = "error"
             logger.warning(
                 "router_ai_ocr_failed_falling_back_to_tesseract",
                 file_path=file_path,
@@ -236,7 +251,7 @@ def run_ocr_with_engine(file_path: str, content_type: ContentType, ocr_config: d
         engine = "tesseract"
 
     # Ступень 3: Tesseract (легкий локальный OCR)
-    return run_ocr(file_path, content_type), "ocr"
+    return run_ocr(file_path, content_type, reason=reason), "ocr"
 
 
 def extract_text_at_ingest(

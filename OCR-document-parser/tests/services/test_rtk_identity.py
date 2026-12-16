@@ -481,7 +481,7 @@ def test_corrupt_layer_ocr_fallback(tmp_path, monkeypatch, reply):
     cfg = load_profile("rtk")["models"]["ocr"]
     result = ocr_service.extract_text_at_ingest(str(path), "pdf", ocr_config=cfg)
     router.assert_called_once_with(str(path), cfg)
-    local.assert_called_once_with(str(path), "pdf")
+    local.assert_called_once_with(str(path), "pdf", reason="empty" if reply == "" else "error")
     assert result[:2] == (PERSON, True)
     assert result[-1] == "ocr"
 
