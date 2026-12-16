@@ -231,6 +231,7 @@ async def _extract_verified_court_fields(
         COURT_REGEX_JEV_FIELDS_COUNT.labels(field="financial_manager_full_name", status="source_conflict_review").inc()
         logger.warning("court_manager_source_conflict", document_id=document_id, pipeline_run_id=pipeline_run_id,
                        field="financial_manager_full_name", problem="source_conflict_manager_is_debtor")
+    await _verify_report_flag(output, text, verification)
     _validate_relationships(output, text)
     for name, item in output.items():
         if fields_config[name].get("required", False) and item.get("value") in (None, "", []):
@@ -241,6 +242,27 @@ async def _extract_verified_court_fields(
                 approved_fields=[name for name in requested if name in accepted],
                 llm_fields=list(fallback_fields), jev_calls=int(bool(questions)), duration_seconds=duration)
     return output
+
+
+async def _verify_report_flag(output, text, config):
+    from ocr_platform.services import ambiguity_jev as jev
+    from ocr_platform.services.court_regex_report_deadline import (
+        extract_report_deadline_candidates,
+    )
+
+    name = "early_report_required"
+    flag = output.get(name, {})
+    if not isinstance(flag.get("value"), bool) or "early_report_deadline" not in output:
+        return
+    source = extract_report_deadline_candidates(text, output.get("next_session_date", {}).get("value"))
+    if source.problem != "conflicting_explicit_report_dates":
+        return
+    options = source.explicit_dates
+    quote = text[min(o.start for o in options):max(o.end for o in options)]
+    item = jev.Candidate(name, flag["value"], quote)
+    scores = await jev.verify("court_decision_ru", config, {name: item})
+    if name in scores:
+        flag.update(source="court_ambiguity_jev", confidence=scores[name])
 
 
 def _validate_relationships(output: dict[str, dict], text: str | None = None) -> None:
@@ -307,8 +329,10 @@ def _validate_relationships(output: dict[str, dict], text: str | None = None) ->
         source = extract_report_deadline_candidates(text, output.get('next_session_date', {}).get('value'))
         if source.problem in {'unresolved_report_date_reference', 'conflicting_explicit_report_dates'}:
             reason = 'Неоднозначная ссылка или противоречие в сроке отчёта; требуется ручная проверка'
-            reject('early_report_deadline', reason)
-            reject('early_report_required', reason)
+            for name in ("early_report_deadline", "early_report_required"):
+                if (source.problem != "conflicting_explicit_report_dates"
+                        or output.get(name, {}).get("source") != "court_ambiguity_jev"):
+                    reject(name, reason)
             return
     if report.get('value') is not None:
         if text is not None:

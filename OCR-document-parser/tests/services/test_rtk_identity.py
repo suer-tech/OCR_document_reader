@@ -39,6 +39,9 @@ def response(name, inn):
 
 @pytest.fixture
 def offline(monkeypatch):
+    from ocr_platform.services import ambiguity_jev
+    monkeypatch.setattr(ambiguity_jev, "call_llm_json_with_fallback", lambda **kwargs: None)
+
     def forbidden(*args, **kwargs):
         pytest.fail("Запрещён неконтролируемый поиск через инструменты модели")
 

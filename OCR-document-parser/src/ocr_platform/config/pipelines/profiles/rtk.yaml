@@ -10,6 +10,11 @@ applicable_sources:
 document_type: rtk
 
 models:
+  verification:
+    provider: router_ai
+    model: typesafe/jev-1.14
+    timeout_seconds: 40.0
+    threshold: 0.6
   ocr:
     provider: router_ai
     model: google/gemini-3.5-flash-lite

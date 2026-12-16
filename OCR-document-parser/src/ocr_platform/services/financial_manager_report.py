@@ -13,6 +13,7 @@ import re
 import pymupdf
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 
+from ocr_platform.services import ambiguity_jev as jev
 from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.services.ocr_service import damaged_pdf_layer
 from ocr_platform.api.schemas import ValidationIssue
@@ -241,9 +242,7 @@ def _matches_header(name: str, value: str, quote: str, page: str | None) -> bool
     if name == "debtor_inn":
         return value == re.sub(r"\D", "", quote)
     if name == "procedure_type":
-        patterns = {"ри": r"\b(?:ри|реализаци\w*\s+имуществ\w*)\b",
-                    "рд": r"\b(?:рд|реструктуризаци\w*\s+долг\w*)\b"}
-        return [key for key, pattern in patterns.items() if re.search(pattern, quote)] == [value]
+        return [key for key, pattern in _PROCEDURES.items() if re.search(pattern, quote)] == [value]
     if name in {"report_date", "inventory_date"}:
         year, month, day = value.split("-")
         months = ("января февраля марта апреля мая июня июля августа сентября октября ноября декабря").split()
@@ -268,7 +267,7 @@ MONEY_COLUMNS = {
     "appraiser_valuation": r"\bоценщик\w*",
     "contract_price": r"\bдоговор\w*",
     "paid_amount": r"\b(?:оплачен\w*|оплат\w*|погаш\w*|уплачен\w*)",
-    "included_amount": r"\b(?:включ\w*|признанн\w*)",
+    "included_amount": r"\b(?:включ\w*|признанн\w*|требовани\w* (?:кредиторов )?(?:по |в |согласно )?реестр\w*)",
     "obligation_amount": r"\b(?:размер|сумма)\s+(?:текущ\w+\s+)?обязательств\w*",
     "unpaid_balance": r"\b(?:непогаш\w*|остат\w*|неоплачен\w*)",
 }
@@ -365,6 +364,7 @@ class _PrintedRow:
     labels: set[str]
     anchors: dict[str, str]
     amounts: dict[str, list[str]]
+    fragment: str
 
 
 class PageAmounts:
@@ -393,6 +393,7 @@ class PageAmounts:
                 header = {i: key for i, c in enumerate(cells) if (key := _money_column(c))}
                 if header:
                     columns, width = header, len(cells)
+                    heading = line
                     fields = frozenset(columns.values())
                     # paid_amount is shared by several sections. The other headers identify them.
                     fields = fields - {"paid_amount"} or fields
@@ -412,7 +413,8 @@ class PageAmounts:
             amounts: dict[str, list[str]] = {}
             for i, field in columns.items():
                 amounts.setdefault(field, []).append(cells[i])
-            self.rows.append(_PrintedRow(fields, labels, {k: cells[i] for i, k in anchors.items()}, amounts))
+            self.rows.append(_PrintedRow(fields, labels, {k: cells[i] for i, k in anchors.items()},
+                                         amounts, heading + "\n" + line))
 
     def confirms(self, row: BaseModel, field: str, source: dict, value: str) -> bool:
         if _normalize(source["quote"]).replace(" ", "") not in self.tokens:
@@ -453,15 +455,93 @@ class PageAmounts:
         return not relevant_table or bool(matches) and all(_quoted_money(cell, value) for cell in matches)
 
 
+_PROCEDURES = {"ри": r"\b(?:ри|реализаци\w*\s+имуществ\w*)\b",
+               "рд": r"\b(?:рд|реструктуризаци\w*\s+долг\w*)\b"}
+
+
+def _header_option(name, value, quote):
+    if name == "procedure_type":
+        options = {k: m[0] for k, pattern in _PROCEDURES.items() if (m := re.search(pattern, quote, re.IGNORECASE))}
+        return options.get(value.lower()) if len(options) > 1 else None
+    if name == "debtor_inn":
+        inns = set(re.findall(r"(?<!\d)\d{10}(?:\d\d)?(?!\d)", quote))
+        return value if value in inns and len(inns) > 1 else None
+    return None
+
+
+def _cell_option(section, row, field, fact, source, page):
+    quote = source.get("quote", "")
+    if (not quote or not page or not all(source.get(key) for key in CELL_LABELS)
+            or _money_column(source["column"]) != field or _quoted_money(quote, fact.value)):
+        return None
+    amounts = [m[0].strip() for m in _PRINTED_MONEY.finditer(quote)]
+    matches = [a for a in amounts if _quoted_money(a, fact.value)]
+    if not matches or not any(not _quoted_money(a, fact.value) for a in amounts):
+        return None
+    # Equal amounts can occur in two columns. Bind the literal to the requested column.
+    if not page.confirms(row, field, {**source, "quote": matches[0]}, fact.value):
+        return None
+    # Require the actual header and row, never assemble a table from model-supplied labels.
+    spans = [r for r in page.rows if field in r.amounts and _normalize(source["row"]) in r.labels
+             and _normalize(quote) in _normalize(r.fragment)
+             and any(_quoted_money(v, fact.value) for v in r.amounts[field])]
+    if len(spans) == 1:
+        column = spans[0].amounts[field]
+        if len(column) == 1:
+            for cell in matches:
+                if _normalize(cell) == column[0]:
+                    return jev.Candidate(f"{section}.{field}", fact.value, spans[0].fragment, source["row"]), cell
+    return None
+
+
+async def _verify_report(nodes, texts, printed, config, cache):
+    pending = []
+    for name, node in nodes:
+        if isinstance(node, Fact) and node.value and node.source and node.source.quote:
+            quote = node.source.quote
+            span = _header_option(name, node.value, quote)
+            page = texts.get(node.source.page)
+            if span and page and _contains_quote(_normalize(page), _normalize(quote)):
+                pending.append((node, jev.Candidate(name, node.value, quote), span))
+        elif isinstance(node, Section):
+            for row in node.rows:
+                for field, fact in row:
+                    if not isinstance(fact, Fact[Money]) or fact.value is None:
+                        continue
+                    source = _source(fact.source, len(texts)) or {}
+                    option = _cell_option(name, row, field, fact, source, printed.get(source.get("page")))
+                    if option:
+                        pending.append((fact, *option))
+    await _resolve_pending(pending, config, cache)
+
+
+async def _resolve_pending(pending, config, cache):
+    unseen = list(dict.fromkeys(item for _, item, _ in pending if item not in cache))
+    candidates = {f"fact_{i}": item for i, item in enumerate(unseen)}
+    accepted = await jev.verify(PROFILE_ID, config, candidates)
+    cache.update({item: key in accepted for key, item in candidates.items()})
+    for fact, item, span in pending:
+        if cache[item]:
+            fact.source = fact.source.model_copy(update={"quote": span})
+
+
 async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], config: dict,
-                       printed: dict[int, PageAmounts], **context) -> None:
+                       printed: dict[int, PageAmounts], *, verification=None, cache=None, **context) -> None:
     pending = _money_retry_targets(report, len(pages))
     if not pending:
         return
     targets = dict(enumerate(pending, 1))
     requested_pages = set().union(*(target.pages for target in pending))
 
-    def accepted_cells(cells):
+    def option(target, fact):
+        source = _source(fact.source, len(pages)) or {}
+        if (fact.value is None or source.get("page") not in target.pages
+                or any(_normalize(source.get(k, "")) != label for k, label in target.labels.items())):
+            return None
+        return _cell_option(target.context["section"], target.row, target.field, fact,
+                            source, printed.get(source["page"]))
+
+    def accepted_cells(cells, *, preview=False):
         # Use the same targets, evidence and column checks before accepting a
         # model reply and before applying it. Validation must not mutate rows.
         accepted = []
@@ -469,6 +549,9 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
         for cell in cells:
             target = targets.get(cell.target_id)
             if target is None or counts[cell.target_id] != 1:
+                continue
+            if preview and verification and option(target, cell.fact):
+                accepted.append((target, cell))
                 continue
             value, source, _ = _fact(cell.fact, len(pages))
             if (value is None or source["page"] not in target.pages
@@ -483,7 +566,7 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
 
     response = await _ask(
         MoneyRetry, RETRY_MONEY, [page for page in pages if page.number in requested_pages], config,
-        task="financial_manager_report_money_retry", accepted_cells=accepted_cells, **context,
+        task="financial_manager_report_money_retry", accepted_cells=lambda cells: accepted_cells(cells, preview=True), **context,
         targets=[
             {"target_id": target_id, "field": target.field, "pages": sorted(target.pages),
              "location": target.labels, **target.context}
@@ -494,6 +577,10 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
         response = MoneyRetry.model_validate(response)
     except ValidationError:
         return
+    if verification:
+        disputed = [(cell.fact, *candidate) for target, cell in accepted_cells(response.cells, preview=True)
+                    if (candidate := option(target, cell.fact))]
+        await _resolve_pending(disputed, verification, cache if cache is not None else {})
     for target, cell in accepted_cells(response.cells):
         setattr(target.row, target.field, cell.fact)
 
@@ -753,6 +840,9 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
     remaining = MAX_REQUIRED_RETRIES
     # In a scan a field and the page that proves it can arrive on separate attempts.
     proposals: dict[str, list[object]] = {}
+    verification = profile.get("models", {}).get("verification", {})
+    cache = {}
+    await _verify_report(report, texts, printed, verification, cache)
     while remaining:
         pending = _missing_fields(report, profile, texts, printed)
         # A scan can need both text and fields. Share one budget and request only missing page IDs.
@@ -779,6 +869,8 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
             printed = _page_amounts(text_pages, incomplete)
         # Re-read pages can both confirm old fields and expose clipped values.
         # Keep their original sources when confirmed and retry newly missing fields.
+        if missing:
+            await _verify_report(report, texts, printed, verification, cache)
         still_missing = _missing_fields(report, profile, texts, printed)
         if not pending and not still_missing:
             break
@@ -787,11 +879,12 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
                 proposed = _parse_report_fields(FinancialManagerReport, {name: payload[name]})
                 proposals.setdefault(name, []).extend(proposed.values())
             for node in proposals.get(name, ()):
+                await _verify_report([(name, node)], texts, printed, verification, cache)
                 if _has_required_value(name, node, texts, printed):
                     setattr(report, name, node)
                     break
     if remaining:
-        await _retry_money(report, inputs, config, printed, **context)
+        await _retry_money(report, inputs, config, printed, verification=verification, cache=cache, **context)
     return build_fields(report, len(pages), profile, texts=texts, printed=printed), text_pages, incomplete
 
 

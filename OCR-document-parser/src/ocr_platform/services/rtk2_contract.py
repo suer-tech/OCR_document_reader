@@ -22,7 +22,7 @@ _OPERATIVE = re.compile(r"\bо\s*п\s*р\s*е\s*д\s*е\s*л\s*и\s*л[аи]?\s*
 _SCHEDULE = re.compile(
     r"(?:назначить[^.;]{0,140}?(?:рассмотрение\s+требования|судебное\s+заседание|судебном\s+заседании)|"
     r"(?:судебное\s+заседание|рассмотрение\s+требования)[^.;]{0,120}?"
-    r"(?:назначить|назначено|состоится))[^.;]{0,100}?\bна\s*", re.I,
+    r"(?:назначить|назначено|состоится))[^.;]{0,100}?\bна\s*(?=[«\"]?\d)", re.I,
 )
 _RECIPIENT = re.compile(r"\b(?:должник[ау]?|(?:финансов\w*|арбитражн\w*)\s+управляющ\w*)\b", re.I)
 _SUBMIT = re.compile(r"\b(?:представить|предоставить|направить)\b", re.I)
@@ -81,7 +81,11 @@ def header(text: str) -> str:
     return text[:boundary.start()] if boundary else text
 
 
-def case_field(text: str) -> dict:
+def bounded_header(text: str) -> str:
+    return header(text) if _BODY.search(text[:2000]) else ""
+
+
+def case_candidates(text: str) -> set[str]:
     current_header = header(text)
     numbers = [match[1] for match in CASE_NUMBER_RE.finditer(current_header)]
     first = extract_case_number(current_header)
@@ -93,6 +97,11 @@ def case_field(text: str) -> dict:
         match = re.match(r"(А\d{1,3}-\d+)(?:-\d+)?(/\d{4})(?!\d)", normalize_court_case_number(number))
         if match:
             bases.add(match[1] + match[2])
+    return bases
+
+
+def case_field(text: str) -> dict:
+    bases = case_candidates(text)
     value = bases.pop() if len(bases) == 1 else None
     return {
         "value": value, "confidence": 1.0 if value else 0.0,
@@ -130,19 +139,33 @@ def _creditor_in_quote(name: str, quote: str) -> bool:
     return bool(words) and all(word[:-1] in quote.lower() for word in words)
 
 
-def guard_contract(text: str, fields: dict[str, dict]) -> dict[str, dict]:
+def _ambiguous_date(pending: dict | None, key: str, info: dict, dates: set, quote: str, **context) -> None:
+    """Only an existing, grounded candidate can be submitted for a second opinion."""
+    raw = info.get("value")
+    if pending is None or len(dates) < 2 or not isinstance(raw, str):
+        return
+    value = date_value(raw)
+    if value in dates and DATE.fullmatch(compact(raw)):
+        pending[key] = {"value": value, "quote": quote, **context}
+
+
+def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
     """Validate evidence before storage; preserve unrelated legacy fields."""
     text = repair_terms(text)
     if "case_number" in fields:
         fields["case_number"] = case_field(text)
 
     if "decision_date" in fields:
-        dates = {date_value(m[0]) for m in DATE.finditer(header(text))} - {None}
+        heading = header(text)
+        dates = {date_value(m[0]) for m in DATE.finditer(heading)} - {None}
         info = fields["decision_date"]
         if len(dates) == 1:
             _set(info, dates.pop(), "Дата текущего определения указана в шапке.", "header")
             info["confidence"] = 1.0
         else:
+            # Without a header boundary the fallback window may contain the entire document.
+            if _BODY.search(text[:2000]):
+                _ambiguous_date(pending_dates, "decision_date", info, dates, heading)
             _set(info, None, "Дата текущего определения не установлена однозначно по шапке.", "header",
                  issue="Неоднозначная или отсутствующая дата текущего определения.")
 
@@ -174,8 +197,12 @@ def guard_contract(text: str, fields: dict[str, dict]) -> dict[str, dict]:
                  "rtk2_evidence_guard", issue="Входящая дата не подтверждает дату подачи заявления; требуется ручная проверка.")
         elif raw_value is None:
             pass
-        elif not value or dates != {value} or not name or not _creditor_in_quote(name, quote) or not action or not claim:
+        elif not value or not name or not _creditor_in_quote(name, quote) or not action or not claim:
             _set(filing, None, "Дата не подтверждена цитатой о подаче заявления именно этим кредитором.", "rtk2_evidence_guard",
+                 issue="Не подтверждена дата подачи заявления текущим кредитором.")
+        elif dates != {value}:
+            _ambiguous_date(pending_dates, "creditor_application_date", filing, dates, quote, creditor_name=name)
+            _set(filing, None, "Дата подачи не установлена однозначно по цитате.", "rtk2_evidence_guard",
                  issue="Не подтверждена дата подачи заявления текущим кредитором.")
         else:
             _set(filing, value, f'Дата подачи заявления кредитором. Цитата: «{quote}».', "rtk2_combined")
@@ -185,15 +212,20 @@ def guard_contract(text: str, fields: dict[str, dict]) -> dict[str, dict]:
     operative = compact(operative)
     if "hearing_date" in fields:
         dates = set()
+        appointments = []
         for scheduled in _SCHEDULE.finditer(operative):
             match = DATE.match(operative, scheduled.end())
             if match and date_value(match[0]):
                 dates.add(date_value(match[0]))
+                # The claim can be identified after the date, within the same order.
+                tail = re.split(r"[.;](?=\s|$)", operative[match.end():match.end() + 200], maxsplit=1)[0]
+                appointments.append(operative[scheduled.start():match.end()] + tail)
         info = fields["hearing_date"]
         if len(dates) == 1:
             _set(info, dates.pop(), "Явно назначенная дата заседания в резолютивной части.", "resolutive_part")
             info["confidence"] = 1.0
         else:
+            _ambiguous_date(pending_dates, "hearing_date", info, dates, "\n".join(appointments))
             _set(info, None, "Однозначная дата судебного заседания не назначена; сроки отзыва и рассмотрения не являются датой СЗ.",
                  "resolutive_part", issue="Указаны разные даты заседания; требуется проверка." if len(dates) > 1 else None)
 

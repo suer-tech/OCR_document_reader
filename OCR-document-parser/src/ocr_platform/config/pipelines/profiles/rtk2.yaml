@@ -20,6 +20,11 @@ models:
     temperature: 0.0
     timeout_seconds: 180.0
     reasoning_effort: low
+  verification:
+    provider: router_ai
+    model: typesafe/jev-1.14
+    timeout_seconds: 40.0
+    threshold: 0.6
 
 thresholds:
   technical_quality_min: 0.6

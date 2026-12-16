@@ -11,6 +11,7 @@ from typing import Generic, Literal, TypeVar
 
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.observability import timeline
+from ocr_platform.services import ambiguity_jev as jev
 from ocr_platform.services.court_decision_legacy_rules import (
     _OPERATIVE_HEADING,
     _add_months,
@@ -313,6 +314,27 @@ def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: d
     output["value"] = rows
 
 
+async def _verify_amounts(data, fields, config):
+    rows = fields.get("excluded_creditors", {}).get("value") or []
+    items = (data or {}).get("excluded_creditors", {}).get("value") or []
+    if not rows or len(rows) != len(items):
+        return  # A missing restriction invalidates the association by index.
+    candidates = {}
+    for i, (row, item) in enumerate(zip(rows, items)):
+        name, quote = row["creditor_name"], row["restriction_text"]
+        amount = money(item["amount"])
+        if not name or row["amount"] is not None or amount is None:
+            continue
+        amounts = {money(m[0].replace("₽", "руб.")) for m in RUBLE_AMOUNT.finditer(quote)}
+        amounts.discard(None)
+        if len(amounts) > 1 and amount in amounts:
+            candidates[f"row_{i}"] = jev.Candidate("excluded_creditors[].amount", format(amount, ".2f"), quote, name)
+    accepted = await jev.verify(PROFILE, config, candidates)
+    for i, row in enumerate(rows):
+        if f"row_{i}" in accepted:
+            row["amount"] = candidates[f"row_{i}"].value
+
+
 def _fact_output(name: str, fact: Fact, text: str, operative: str | None, model: str) -> dict:
     value = fact.value
     if isinstance(value, str):
@@ -567,13 +589,16 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
         timeline.event("completion_validation", retry=attempt, private={"model": model, "pending": sorted(pending)})
         if not pending:
             timeline.model_outcome("completion", signals, model)
-            return fields
+            break
         if fallback:
             timeline.model_outcome("completion", signals, model, error="incomplete_fields")
             failures.append(f"{model}: неполный ответ")
             break
         if attempt == MAX_EMPTY_FIELD_RETRIES:
-            return fields
+            break
+    await _verify_amounts(data, fields, profile["models"].get("verification", {}))
+    if not pending or not failures:
+        return fields
 
     reason = ". ".join(failures) + ". Не подтверждены: " + ", ".join(sorted(pending)) + "."
     timeline.model_outcome("completion", signals, model, exhausted=True)

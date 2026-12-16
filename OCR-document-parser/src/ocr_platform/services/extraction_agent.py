@@ -1447,12 +1447,19 @@ async def run_agent_extraction(
             from ocr_platform.services.rtk_identity import verify_creditor
 
             timeline.snapshot("before_rtk_guard", result)
-            await verify_creditor(result.get("_raw_text") or text, result)
+            verification = (profile_config or {}).get("models", {}).get("verification")
+            await verify_creditor(result.get("_raw_text") or text, result, verification=verification)
         if profile_id == "rtk2":
+            from ocr_platform.services.rtk2_jev import verify_fields
             from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results
 
             timeline.snapshot("before_rtk2_guard", result)
-            return guard_rtk2_results(result.get("_raw_text") or text, result)
+            pending_dates = {}
+            guarded = guard_rtk2_results(result.get("_raw_text") or text, result, pending_dates=pending_dates)
+            verification = (profile_config or {}).get("models", {}).get("verification")
+            if verification and not (recovery and recovery.error):
+                await verify_fields(guarded, pending_dates, verification, result.get("_raw_text") or text)
+            return guarded
         return result
     finally:
         _active_model.reset(token)

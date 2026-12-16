@@ -8,6 +8,11 @@ applicable_sources: [crm, email, portal, external, other]
 quality: {score_required_values: true}
 
 models:
+  verification:
+    provider: router_ai
+    model: typesafe/jev-1.14
+    timeout_seconds: 40.0
+    threshold: 0.6
   llm_extraction:
     provider: router_ai
     model: google/gemini-4-argon

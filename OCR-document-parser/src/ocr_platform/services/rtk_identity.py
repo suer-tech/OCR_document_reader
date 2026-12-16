@@ -277,7 +277,31 @@ def _principal(text: str, name: str) -> str:
     return name
 
 
-async def verify_creditor(text: str, fields: dict) -> None:
+async def _resolve_inn(name, records, inns, value, personal, config):
+    from ocr_platform.services import ambiguity_jev as jev
+
+    size = 12 if personal else 10
+    if not isinstance(value, str) or value not in inns or any(len(n) != size for n in inns):
+        return False
+    # Keep both labels and corrections, without unrelated contact details.
+    spans = []
+    for record in records:
+        labels = list(REQUISITES.finditer(record))
+        if not labels:
+            continue
+        if any(m[1].startswith("огрн") for m in labels):
+            return False  # _numbers can stop at the first conflict, before checking the OGRN.
+        start = max(0, labels[0].start() - 40)
+        end = labels[-1].end()
+        spans.append(_key(name) + " " + record[start:end].strip())
+    quote = "\n".join(spans)
+    if {m[2] for m in REQUISITES.finditer(quote)} != inns:
+        return False
+    item = jev.Candidate("creditor_inn", value, quote, name)
+    return bool(await jev.verify("rtk", config, {"creditor_inn": item}))
+
+
+async def verify_creditor(text: str, fields: dict, *, verification: dict | None = None) -> None:
     creditor = fields.setdefault("creditor", {})
     name = creditor.get("value")
     if isinstance(name, str) and len(name) <= 200:
@@ -298,10 +322,13 @@ async def verify_creditor(text: str, fields: dict) -> None:
     if name != creditor.get("value"):
         creditor.update(value=name, reasoning="В шапке указан доверитель. Реквизиты представителя исключены.")
     inns, ogrns = _numbers(records, personal)
-    if len(inns) > 1 or len(ogrns) > 1:
+    resolved = False
+    if len(inns) > 1 and not ogrns and verification:
+        resolved = await _resolve_inn(name, records, inns, inn_field.get("value"), personal, verification)
+    if (len(inns) > 1 and not resolved) or len(ogrns) > 1:
         _review(inn_field, "В заявлении противоречивые реквизиты кредитора.")
         return
-    printed = next(iter(inns), None)
+    printed = inn_field["value"] if resolved else next(iter(inns), None)
     # Search by the document name if no labelled INN was found. Results are
     # candidates only. A matching personal name cannot prove identity.
     if not printed and not personal and not COMPANY.match(key) and not re.fullmatch(TAX_OFFICE, name, re.I):
@@ -341,13 +368,15 @@ async def verify_creditor(text: str, fields: dict) -> None:
                              and matched == verified == reverse_found == {candidate})
                 matched &= verified
         timeline.event("directory_results", private={"count": len(found), "matching": len(matched)})
-    if not candidate:
+    if resolved and candidate not in matched:
+        _review(inn_field, "Спорный ИНН не подтверждён реестром для указанного кредитора.")
+    elif not candidate:
         _review(inn_field, "Нет однозначного ИНН кредитора. Нужна ручная сверка.")
     elif fragments and not recovered:
         _review(inn_field, "Неполный ИНН в шапке. Не удалось однозначно сверить название и ОГРН в обоих запросах.")
     elif by_name and not recovered and re.search(r"(?<![0-9])" + r"\s*".join(candidate) + r"(?![0-9])", text):
         _review(inn_field, "Найденный номер встречается вне подтверждённых реквизитов кредитора.")
-    elif any((m[2] != candidate if m[1].startswith("инн") else m[2] not in ogrns)
+    elif any((m[2] != candidate and not resolved if m[1].startswith("инн") else m[2] not in ogrns)
              for record in records for m in REQUISITES.finditer(record)):
         _review(inn_field, "Номер в шапке не удалось однозначно связать с кредитором. Сверьте вручную.", candidate)
     elif candidate not in matched:

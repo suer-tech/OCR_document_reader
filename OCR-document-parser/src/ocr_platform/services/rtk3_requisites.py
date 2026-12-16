@@ -467,7 +467,7 @@ GENERAL_SANCTIONS_NOTICE = re.compile(
 )
 
 
-def explicit_ground_category(quote: str, creditor: str | None = None) -> str | None:
+def ground_categories(quote: str, creditor: str | None = None) -> set[str]:
     """Classify the quoted origin of the obligation, including how bank financing was used."""
     quote = GENERAL_SANCTIONS_NOTICE.sub(" ", re.sub(r"\s+", " ", quote))
     categories = {
@@ -488,13 +488,18 @@ def explicit_ground_category(quote: str, creditor: str | None = None) -> str | N
     if credit_use and not NEGATED_GROUND.search(quote[max(0, credit_use.start() - 45):credit_use.start()]):
         categories.add("Кредитный договор")
     if categories == {"Кредитный договор", "Договор займа"}:
-        return "Кредитный договор"
+        return {"Кредитный договор"}
     if (not categories and creditor and re.search(r"банк\b", creditor, re.I)
             and creditor_value(creditor, quote, quote).value
             and re.search(r"основн\w*\s+(?:долг|задолженн)", quote, re.I) and re.search(r"\bпроцент", quote, re.I)
             and not re.search(r"ст\.?\s*395|чужими\s+денежными|неосновательн|неустойк\w*\s+в\s+процент|"
                               r"аренд|подряд|поставк|оплат\w*\s+услуг|комисси|приобретенн\w*\s+прав|уступк|цессии", quote, re.I)):
-        return "Кредитный договор"
+        return {"Кредитный договор"}
+    return categories
+
+
+def explicit_ground_category(quote: str, creditor: str | None = None) -> str | None:
+    categories = ground_categories(quote, creditor)
     return next(iter(categories)) if len(categories) == 1 else None
 
 

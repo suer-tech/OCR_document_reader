@@ -16,7 +16,7 @@ _SURNAME_AND_INITIALS = re.compile(
 )
 
 
-def guard_rtk2_results(text: str, fields: dict[str, dict]) -> dict[str, dict]:
+def guard_rtk2_results(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
     """Keep a missing hearing and a partial name from becoming factual fields."""
     hearing = fields.get("hearing_date")
     if (
@@ -48,4 +48,4 @@ def guard_rtk2_results(text: str, fields: dict[str, dict]) -> dict[str, dict]:
                 ),
                 source="rtk2_partial_name_guard",
             )
-    return guard_contract(text, fields)
+    return guard_contract(text, fields, pending_dates=pending_dates)

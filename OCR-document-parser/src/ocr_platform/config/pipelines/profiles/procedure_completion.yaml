@@ -9,6 +9,11 @@ applicable_sources: [crm, email, portal, external, other]
 quality: {score_required_fields: true}
 
 models:
+  verification:
+    provider: router_ai
+    model: typesafe/jev-1.14
+    timeout_seconds: 40.0
+    threshold: 0.6
   ocr:
     skip_page_numbers: true
   llm_extraction:

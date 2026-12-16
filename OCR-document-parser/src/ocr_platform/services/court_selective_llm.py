@@ -9,6 +9,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, ValidationError, create_model
 
+from ocr_platform.services import ambiguity_jev as jev
 from ocr_platform.services.split_terms import literal_pattern
 from ocr_platform.observability.langfuse_prompts import get_field_instruction
 from ocr_platform.observability.logging import get_logger
@@ -148,7 +149,7 @@ def _validate_section_boundaries(name: str, start: int, end: int, text: str) -> 
         raise ValueError("Пропущены заключительные абзацы части; end_anchor должен включать её конец: " + hint)
 
 
-def _field_output(name: str, raw: Any, text: str) -> dict:
+def _field_output(name: str, raw: Any, text: str, *, confirmed=False) -> dict:
     item = field_result_model(name).model_validate(raw)
     if item.value is None and (not item.reasoning.strip() or item.confidence == 0) and not item.ambiguous:
         raise ValueError("Пустой ответ без обоснования отсутствия не является извлечением; проверь документ и объясни null")
@@ -177,11 +178,11 @@ def _field_output(name: str, raw: Any, text: str) -> dict:
     if name == "next_session_date" and value is not None and item.selection_basis == "not_found":
         raise ValueError("Непустая дата требует selection_basis explicit_appointment или procedure_end_fallback")
     output["value"] = value
-    if name == "resolutive_part_date" and value is not None:
+    if name == "resolutive_part_date" and value is not None and not confirmed:
         source = extract_resolutive_part_date_candidates(text)
         if source.selected is None or source.selected.value != value:
             raise ValueError("Отдельная дата резолютивной части не подтверждена; дату полного акта не подставлять")
-    if name == "early_report_deadline" and value is not None:
+    if name == "early_report_deadline" and value is not None and not confirmed:
         from ocr_platform.services.court_regex_report_deadline import extract_report_deadline_candidates
 
         deadline = extract_report_deadline_candidates(text, None)
@@ -198,6 +199,55 @@ def _field_output(name: str, raw: Any, text: str) -> dict:
             raise ValueError("Значение не подтверждено дословной цитатой документа")
         start, end = spans[0].span()
         output.update(evidence=text[start:end], evidence_start=start, evidence_end=end)
+    return output
+
+
+async def _checked_output(name, raw, text, config, cache):
+    from ocr_platform.services import court_decision_dates as dates
+    from ocr_platform.services.court_regex_report_deadline import (
+        extract_report_deadline_candidates,
+    )
+
+    if name not in {"resolutive_part_date", "early_report_deadline"}:
+        return _field_output(name, raw, text)
+    if name == "resolutive_part_date":
+        source = extract_resolutive_part_date_candidates(text)
+        if source.problem != "conflicting_resolutive_dates":
+            return _field_output(name, raw, text)
+        options = source.candidates
+    else:
+        source = extract_report_deadline_candidates(text, None)
+        if source.problem != "conflicting_explicit_report_dates":
+            return _field_output(name, raw, text)
+        options = source.explicit_dates
+    # Validate type, calendar, non-ambiguity and literal evidence before asking.
+    output = _field_output(name, raw, text, confirmed=True)
+    value = output["value"]
+    if value is None:
+        return output
+    if name == "early_report_deadline" and output["deadline_basis"] != "explicit_date":
+        raise ValueError("Нужен явный срок отчёта, без расчёта")
+    if name == "resolutive_part_date":
+        act = dates.extract_decision_date_candidates(text)
+        def date_key(raw_date):
+            return tuple(map(int, reversed(raw_date.split("."))))
+
+        if act.problem in {"invalid_full_text_date", "conflicting_full_text_dates"} or any(
+                d.role == "full_text" and date_key(d.value) < date_key(value)
+                for d in act.candidates):
+            raise ValueError("Противоречие с датой полного текста")
+    if not any(o.value == value and any(
+            dates._value(m) == value for m in dates._DATE.finditer(
+                text[max(o.start, output["evidence_start"]):min(o.end, output["evidence_end"])]
+            )) for o in options):
+        raise ValueError("В цитате нет подтверждённого кандидата даты")
+    quote = text[min(o.start for o in options):max(o.end for o in options)]
+    item = jev.Candidate(name, value, quote)
+    if item not in cache:
+        cache[item] = await jev.verify("court_decision_ru", config, {name: item})
+    if name not in cache[item]:
+        raise ValueError("Не подтверждена однозначная дата по цитате")
+    output.update(source="court_ambiguity_jev", confidence=cache[item][name])
     return output
 
 
@@ -225,6 +275,8 @@ async def extract_court_llm_fields(
     failure_details = {}
     absent = {}
     optional_failed = {}
+    verification = profile_config.get("models", {}).get("verification", {})
+    cache = {}
     for attempt in range(MAX_EMPTY_FIELD_RETRIES + 1):
         if attempt:
             for name in set(pending) - required_names(fields_config):
@@ -331,7 +383,7 @@ async def extract_court_llm_fields(
         order = {'procedure_end_date': 0, 'next_session_date': 1}
         for name in sorted(pending, key=lambda field: order.get(field, 2)):
             try:
-                output = _field_output(name, result.parsed.get(name), text)
+                output = await _checked_output(name, result.parsed.get(name), text, verification, cache)
                 if name == 'next_session_date' and not output.get('validation_issue'):
                     end = (reference_fields or {}).get('procedure_end_date', results.get('procedure_end_date', {})).get('value')
                     appointment = extract_next_session_date_candidates(text)
@@ -340,7 +392,8 @@ async def extract_court_llm_fields(
                             and (output.get('value') != end or output.get('selection_basis') != 'procedure_end_fallback')):
                         raise ValueError('Явное заседание не назначено; используй подтверждённое окончание процедуры '
                                          + end + ' и selection_basis=procedure_end_fallback')
-                if name == "early_report_deadline" and output.get("value") is not None:
+                if (name == "early_report_deadline" and output.get("value") is not None
+                        and output["source"] != "court_ambiguity_jev"):
                     from ocr_platform.services.court_report_validation import validate_report_deadline
 
                     validate_report_deadline(text, output['value'], output['deadline_basis'], output.get('evidence'),

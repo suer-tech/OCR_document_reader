@@ -229,6 +229,21 @@ async def test_combined_extraction_requests_new_fields_and_guards_stale_remote_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("review", [True, False, None])
 async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, tmp_path, review):
+    original = guard_contract(TEXT, fields())
+    original["review_required"] = {"value": review, "confidence": .95,
+                                   "reasoning": "Неоднозначно" if review is None else "Цитата из акта"}
+    from ocr_platform.services import document_intel_service
+
+    monkeypatch.setattr(document_intel_service, "simple_extract_fields", AsyncMock(return_value=copy.deepcopy(original)))
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT)
+    assert returned["human_review_required"] is (review is None)
+    assert returned["validation_status"] == ("errors" if review is None else "ok")
+    assert returned["fields"]["review_required"]["value"] is review
+    assert set(original) <= set(returned["fields"])
+    assert stored == {**original, "processing_started_at": sent["fields"]["processing_started_at"]["value"]}
+
+
+async def worker_result(monkeypatch, tmp_path, text):
     from fastapi.testclient import TestClient
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -236,9 +251,6 @@ async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, t
     from ocr_platform.storage import models, repository
     from ocr_platform.orchestration import run_processor as worker
 
-    original = guard_contract(TEXT, fields())
-    original["review_required"] = {"value": review, "confidence": .95,
-                                   "reasoning": "Неоднозначно" if review is None else "Цитата из акта"}
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     models.Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
@@ -248,11 +260,10 @@ async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, t
     monkeypatch.setattr(worker, "mlflow_run", lambda *a, **kw: nullcontext())
     for name in ["mlflow_set_tag", "mlflow_log_metric", "mlflow_log_param", "mlflow_log_text"]:
         monkeypatch.setattr(worker, name, MagicMock())
-    monkeypatch.setattr(worker.document_intel_service, "simple_extract_fields", AsyncMock(return_value=copy.deepcopy(original)))
     webhook = AsyncMock()
     monkeypatch.setattr(worker, "_trigger_webhook_safely", webhook)
     path = tmp_path / "ruling.txt"
-    path.write_text(TEXT, encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
     with sessions() as session:
         session.add(models.Document(id="doc-rtk2", source_type="external", document_type="rtk2"))
         session.add(models.DocumentFile(document_id="doc-rtk2", storage_path=str(path), file_type="text"))
@@ -261,6 +272,8 @@ async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, t
         session.commit()
     try:
         await worker._process_pipeline_run_impl("run-rtk2")
+        await worker._process_pipeline_run_impl("run-rtk2")
+        webhook.assert_awaited_once()
         sent = webhook.await_args.args[1]
         from ocr_platform.api.main import app
         with TestClient(app) as client:
@@ -269,12 +282,8 @@ async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, t
         returned = response.json()
         for key in ["validation_status", "validation_issues", "human_review_required", "human_review_reason"]:
             assert sent[key] == returned[key]
-        assert returned["human_review_required"] is (review is None)
-        assert returned["validation_status"] == ("errors" if review is None else "ok")
-        assert returned["fields"]["review_required"]["value"] is review
-        assert set(original) <= set(returned["fields"])
         with sessions() as session:
-            assert session.query(models.StructuredVersion).one().data == {
-                **original, "processing_started_at": sent["fields"]["processing_started_at"]["value"]}
+            assert session.query(models.PipelineRun).one().status == "done"
+            return returned, sent, session.query(models.StructuredVersion).one().data
     finally:
         engine.dispose()

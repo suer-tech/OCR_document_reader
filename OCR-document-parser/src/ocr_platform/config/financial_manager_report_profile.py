@@ -28,7 +28,12 @@ def extraction_config(profile: dict) -> dict:
     if not isinstance(model, str) or not model or any(char.isspace() for char in model):
         raise ValueError(f"{expected}. Укажите непустой models.llm_extraction.model без пробелов.")
     extra_options = set(config) & ALTERNATIVE_MODEL_OPTIONS
-    extra_model_blocks = set(models) - {"llm_extraction"}
+    extra_model_blocks = set(models) - {"llm_extraction", "verification"}
+    if "verification" in models:
+        verifier = models["verification"]
+        if (not isinstance(verifier, dict) or verifier.get("provider") != PROVIDER
+                or verifier.get("model") != "typesafe/jev-1.14" or set(verifier) & ALTERNATIVE_MODEL_OPTIONS):
+            raise ValueError(f"{PROFILE_ID}: неверная конфигурация models.verification")
     if extra_options or extra_model_blocks:
         raise ValueError(
             f"{expected}. Параметры альтернативных моделей {sorted(extra_options)!r} "

@@ -17,7 +17,7 @@ from ocr_platform.services.split_terms import literal_pattern, repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
-from ocr_platform.services import rtk3_requisites as req
+from ocr_platform.services import rtk3_ambiguity, rtk3_requisites as req
 from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
 from ocr_platform.services.field_retries import preserves_values
@@ -245,6 +245,7 @@ def _case_in_quote(value: str, quote: str, *, main_case: bool = False) -> bool:
 
 def _model_fact(
     name: str, fact: Fact | None, text: str, creditor: str | None, tax_subject: str | None = None,
+    *, confirmed: bool = False,
 ) -> str | None:
     if fact and fact.quote:
         text = repair_terms(text)
@@ -269,7 +270,8 @@ def _model_fact(
         length = 12 if name == "debtor_inn" else len(fact.value)
         if length not in {10, 12} or not re.fullmatch(r"[0-9]+", fact.value) or len(fact.value) != length:
             return None
-        if set(req.INN.findall(fact.quote)) != {fact.value}:
+        inns = set(req.INN.findall(fact.quote))
+        if fact.value not in inns or (len(inns) > 1 and not confirmed):
             return None
         if name == "creditor_inn":
             if req.tax_identity(creditor or ""):
@@ -289,7 +291,7 @@ def _model_fact(
             names = list(req.persons(fact.quote))
             quoted_names = {req.person_key(match) for match in names}
             if len(quoted_names) > 1:
-                prefix = fact.quote[:req.INN.search(fact.quote).start()]
+                prefix = fact.quote[:next(m.start() for m in req.INN.finditer(fact.quote) if m[1] == fact.value)]
                 owners = list(req.persons(prefix))
                 if not owners or req.person_key(owners[-1]) not in anchors:
                     return None
@@ -297,11 +299,27 @@ def _model_fact(
         if re.search(r"должник|граждан|банкрот", fact.quote, re.I) and not re.search(
                 r"поручител|управляющ|супруг|заявител", fact.quote, re.I):
             return fact.value
-    elif name == "grounds" and req.explicit_ground_category(fact.quote, creditor) == fact.value:
+    elif name == "grounds" and (req.explicit_ground_category(fact.quote, creditor) == fact.value
+                                or confirmed and fact.value in req.ground_categories(fact.quote, creditor)):
         return fact.value
     elif name == "grounds_ocr" and quoted(fact.value, fact.quote):
         return fact.value
     return None
+
+
+async def _resolve_fact(name, fact, fields, text, config, subject=None):
+    if not fact or not fact.value or not quoted(fact.quote, text):
+        return
+    creditor = subject or fields.get("creditor", {}).get("value")
+    options = (req.ground_categories(fact.quote, creditor) if name == "grounds"
+               else set(req.INN.findall(fact.quote)))
+    if len(options) < 2 or fact.value not in options:
+        return
+    if not _model_fact(name, fact, text, creditor, subject, confirmed=True):
+        return
+    target = creditor if name == "creditor_inn" else ""
+    if await rtk3_ambiguity.confirm(name, fact.value, fact.quote, target, config):
+        fields[name] = _field(fact.value, quote=fact.quote, route="rtk3_jev")
 
 
 def _same_tax_owner(creditor: str, subject: str | None) -> bool:
@@ -996,6 +1014,7 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
             continue
         if not patch.complete:
             continue
+        patch = await rtk3_ambiguity.resolve_patch(patch, current, text, profile["models"]["verification"])
         expected = "sanctions" if field == "financial_sanctions" else "separate_duty"
         absent = set(confirmed_absence)
         if any(not quoted(item.quote, anchor) or not amount_supported(item.amount, item.quote, anchor, act=act, ranges=ranges)
@@ -1072,6 +1091,8 @@ async def _clarify_evidence(text, profile, context, response, fields, claims):
         if value := _model_fact("grounds", patch, text, fields.get("creditor", {}).get("value")):
             fields["grounds"] = _field(value, quote=patch.quote, route=patches.get("_route", "gemini_argon"))
             response["grounds"] = patch
+        else:
+            await _resolve_fact("grounds", patch, fields, text, profile["models"]["verification"])
     if single and (salary := patches.get("claim_1_is_salary_or_severance")) and salary.value is not None:
         updated = [evidence[0].model_copy(update={"is_salary_or_severance": salary.value, "salary_quote": salary.quote})]
         candidate = _model_claims(text, profile, {**response, "claims": updated}, fields, previous=claims, patch=patches)
@@ -1113,6 +1134,10 @@ async def extract_fields(
     fields = _scalar_fields(
         text, profile["fields"], verified, response, candidates.fields, candidates.creditor_tax_subject,
     )
+    verification = profile["models"]["verification"]
+    for name in ("debtor_inn", "grounds"):
+        if name in fields and not fields[name]["value"] and name not in verified:
+            await _resolve_fact(name, response.get(name), fields, text, verification)
     timeline.snapshot("before_creditor_lookup", fields)
     unresolved = await _enrich_creditor_inn(fields, text, candidates.creditor_tax_subject,
                                             candidate=candidates.fields.get("creditor"))
@@ -1123,12 +1148,16 @@ async def extract_fields(
         value = _model_fact("creditor_inn", fact, text, unresolved, unresolved)
         if value:
             fields["creditor_inn"] = _field(value, quote=fact.quote, route=answer.get("_route", "gemini_argon"))
+        else:
+            await _resolve_fact("creditor_inn", fact, fields, text, verification, unresolved)
     debtor_inn = fields.get("debtor_inn", {}).get("value")
     if debtor_inn and debtor_inn == fields.get("creditor_inn", {}).get("value"):
         fields["creditor_inn"] = _field(
             issue="Один ИНН указан у двух разных участников.", route=fields["creditor_inn"]["extraction_route"],
         )
 
+    if response.get("claims"):
+        response["claims"] = [await rtk3_ambiguity.resolve_claim(c, text, verification) for c in response["claims"]]
     claims = _model_claims(text, profile, response, fields)
     claims = await _clarify_evidence(text, profile, context, response, fields, claims)
     rows = claims["claims"]["value"]
@@ -1146,6 +1175,8 @@ async def extract_fields(
             patch = patches.get(key)
             current = response["claims"][i]
             absent = set(confirmed_absence)
+            if patch and patch.items:
+                patch = await rtk3_ambiguity.resolve_patch(patch, current, text, verification)
             if patch and not patch.items and _confirmed_no_principal(patch, current, rows[i], anchors[i].quote, text):
                 absent.add((i, "principal_debt"))
             elif not _itemized_principal(patch, anchors[i], text):
