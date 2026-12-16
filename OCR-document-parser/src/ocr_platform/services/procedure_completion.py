@@ -24,7 +24,7 @@ from ocr_platform.services.field_retries import (
     required_names,
 )
 from ocr_platform.services.llm_gateway import LlmJsonResult, call_llm_json_with_fallback
-from ocr_platform.services.model_json import describe_error
+from ocr_platform.services.model_json import describe_error, refusal_scope
 from ocr_platform.services.rtk3_evidence import money, normalize_case
 from ocr_platform.services.rtk3_requisites import creditor_value, date_value
 from ocr_platform.services.split_terms import literal_pattern, repair_terms
@@ -329,10 +329,12 @@ async def _verify_amounts(data, fields, config):
         amounts.discard(None)
         if len(amounts) > 1 and amount in amounts:
             candidates[f"row_{i}"] = jev.Candidate("excluded_creditors[].amount", format(amount, ".2f"), quote, name)
-    accepted = await jev.verify(PROFILE, config, candidates)
+    unique = {item: key for key, item in candidates.items()}
+    accepted = await jev.verify(PROFILE, config, {key: item for item, key in unique.items()})
     for i, row in enumerate(rows):
-        if f"row_{i}" in accepted:
-            row["amount"] = candidates[f"row_{i}"].value
+        item = candidates.get(f"row_{i}")
+        if item and unique[item] in accepted:
+            row["amount"] = item.value
 
 
 def _fact_output(name: str, fact: Fact, text: str, operative: str | None, model: str) -> dict:
@@ -517,6 +519,8 @@ def _validate_reply(
     if all(empty_value(item["value"]) for item in candidate.values()):
         return None, None, "empty_fields", "ни одно поле не подтверждено"
     for name, old in fields.items():
+        if name == "case_number_raw" and not fields["case_number"]["value"] and candidate["case_number"]["value"]:
+            continue
         if not preserves_values(old["value"], candidate[name]["value"]):
             return None, None, "invalid_schema", f"повтор изменил подтверждённое поле {name}"
         if name not in patch and old.get("model") and old["value"] == candidate[name]["value"]:
@@ -524,6 +528,47 @@ def _validate_reply(
     return merged, candidate, None, None
 
 
+async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
+    from ocr_platform.services.case_lookup import CASE_MODEL, case_header
+
+    schema = create_model("MissingCase", __base__=StrictModel,
+                          case_number_raw=(CompletionEvidence.model_fields["case_number_raw"].annotation, ...))
+    prompt = INSTRUCTION + "\nВерни только case_number_raw. JSON Schema ответа:\n" + json.dumps(
+        schema.model_json_schema(), ensure_ascii=False,
+    )
+    def check_case(payload):
+        from ocr_platform.services.case_lookup import court_case_supported
+
+        fact = schema.model_validate(payload).case_number_raw
+        if fact.value is not None:
+            raw = _fact_output("case_number_raw", fact, text, None, CASE_MODEL)
+            if (not normalize_case(raw["value"])[1]
+                    or not court_case_supported(fact.value, fact.quote, text)):
+                raise ValueError("unsupported case")
+
+    failure = {}
+    reply = await asyncio.to_thread(
+        call_llm_json_with_fallback, task_name=PROMPT_VERSION, failure_details=failure, provider=config["provider"],
+        request_type="procedure_completion_fields", profile_id=PROFILE, document_id=document_id,
+        pipeline_run_id=pipeline_run_id, models=[CASE_MODEL], timeout_seconds=config["timeout_seconds"],
+        system_prompt=prompt, user_content=case_header(text, "court_decision_ru"),
+        temperature=0, response_schema={"type": "json_object"},
+        check_case=check_case,
+    )
+    if failure.get("terminal"):
+        return data, _manual_review(fields, f"{CASE_MODEL}: {describe_error(failure)}"), True
+    if reply is not None:
+        from ocr_platform.services.case_lookup import court_case_supported
+
+        merged, candidate, _, error = _validate_reply(reply, schema, data, fields, text)
+        if not error and candidate["case_number"]["value"] and court_case_supported(
+            candidate["case_number_raw"]["value"], candidate["case_number_raw"]["evidence"], text,
+        ):
+            return merged, candidate, False
+    return data, fields, False
+
+
+@refusal_scope
 async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline_run_id: str) -> dict:
     config = profile["models"]["llm_extraction"]
     text = _without_page_stamps(text)
@@ -547,7 +592,7 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
         schema = CompletionEvidence
         system = INSTRUCTION
         if data is not None:
-            raw_names = (pending - {"case_number"}) | ({"case_number_raw"} if "case_number" in pending else set())
+            raw_names = pending - {"case_number"}
             schema = create_model("MissingCompletionFields", __base__=StrictModel, **{
                 name: (CompletionEvidence.model_fields[name].annotation, ...) for name in sorted(raw_names)
             })
@@ -584,8 +629,15 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
                 break
             continue
 
+        initial = data is None
         data, fields = merged, candidate
+        if initial and empty_value(fields["case_number"]["value"]):
+            data, fields, terminal = await _retry_case(text, config, data, fields, document_id, pipeline_run_id)
+            if terminal:
+                return fields
         pending = {name for name in required if empty_value(fields[name]["value"])}
+        if pending == {"case_number"} and not fallback:
+            break
         timeline.event("completion_validation", retry=attempt, private={"model": model, "pending": sorted(pending)})
         if not pending:
             timeline.model_outcome("completion", signals, model)

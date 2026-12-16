@@ -155,7 +155,7 @@ def test_native_fallback_and_valid_text(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cache", ["broken", "digits", "mixed", "missing", "bank", "branch", "short"])
+@pytest.mark.parametrize("cache", ["broken", "digits", "mixed", "missing", "bank", "branch", "short", "no_case"])
 async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
@@ -177,6 +177,12 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
     elif cache == "branch":
         heading = BANK + " в лице регионального банка ПАО «Агент»"
         corrected = f"Кредитор: {heading} ИНН 1234567890\nДолжник: {OTHER}\nДело № А01-123/2026"
+    if cache == "no_case":
+        from ocr_platform.services import case_lookup
+
+        corrected = corrected.split("Дело")[0]
+        lookup = MagicMock(return_value=None)
+        monkeypatch.setattr(case_lookup, "call_llm_json_with_fallback", lookup)
     ocr = MagicMock(return_value=(corrected, "ocr"))
     monkeypatch.setattr(ocr_service, "run_ocr_with_engine", ocr)
     missing = cache == "missing"
@@ -217,6 +223,13 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
         sent = webhook.await_args.args[1]
         assert api_result["raw_text"] == sent["raw_text"] == corrected
         assert api_result["validation_issues"] == sent["validation_issues"]
+        if cache == "no_case":
+            lookup.assert_called_once()
+            assert lookup.call_args.kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]
+            for payload in (api_result, sent):
+                assert payload["validation_status"] == "errors" and payload["human_review_required"]
+                assert sum(i["field_name"] == "case_number" for i in payload["validation_issues"]) == 1
+            return
         if cache in {"bank", "branch", "short"}:
             for result in (api_result, sent):
                 assert result["fields"]["creditor"]["value"] == BANK

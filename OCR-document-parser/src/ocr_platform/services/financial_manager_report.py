@@ -103,7 +103,7 @@ def _numbered_text(pages: list[ReportPage]) -> str:
 
 
 async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run_id, targets=None,
-               transcript_pages=None, accepted_cells=None) -> dict:
+               transcript_pages=None, accepted_cells=None, case_failure=None) -> dict:
     numbers = ", ".join(str(page.number) for page in pages)
     images = [page.image for page in pages if page.image is not None]
     if images:
@@ -142,6 +142,22 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
             if (fallback or any(cell.fact.value is not None for cell in cells)) and not accepted_cells(cells):
                 raise LlmResponseFailure("invalid_schema")
 
+    def check_case(payload):
+        from ocr_platform.services.case_lookup import court_case_supported
+
+        case = schema.model_validate(payload).case_number
+        if case is None or case.value is None:
+            return
+        if (not case.source or case.source.page != pages[0].number or not case.source.quote
+                or not _header_fact("case_number", case, pages[0].number, {pages[0].number: pages[0].native_text})[0]
+                or not court_case_supported(case.value, case.source.quote, pages[0].native_text, PROFILE_ID)):
+            raise ValueError("unsupported case")
+
+    case_retry = task == "financial_manager_report_case_retry"
+    recovery = current_recovery.get()
+    if case_retry and recovery and recovery.blocked:
+        return {}
+    failure = case_failure if case_failure is not None else {}
     response = await asyncio.to_thread(
         call_llm_json_with_fallback, provider=config["provider"], models=[config["model"]],
         task_name=task, request_type=task, profile_id=PROFILE_ID, document_id=document_id,
@@ -149,11 +165,17 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
         timeout_seconds=float(config.get("timeout_seconds", 180)),
         reasoning_effort=config.get("reasoning_effort", "low"),
         system_prompt=system_prompt, user_content=user_content, image_parts=images or None,
-        validate_reply=validate_response,
+        # A malformed case reply must not block independent page/field retries.
+        validate_reply=None if case_retry else validate_response, failure_details=failure,
+        check_case=check_case if case_retry else None,
         response_schema={"type": "json_object"},
     )
     if response is not None and isinstance(response.parsed, dict):
         return response.parsed
+    if case_retry and recovery and failure.get("terminal"):
+        from ocr_platform.services.model_json import describe_error
+
+        recovery.stop([f"{config['model']}: {describe_error(failure)}"], terminal=True)
     logger.warning("financial_manager_report_invalid_model_response", task=task,
                    document_id=document_id, pipeline_run_id=pipeline_run_id)
     return {}
@@ -364,7 +386,15 @@ class _PrintedRow:
     labels: set[str]
     anchors: dict[str, str]
     amounts: dict[str, list[str]]
-    fragment: str
+    heading: str
+    line: str
+
+    @property
+    def fragment(self) -> str:
+        # Keep a single reference to a potentially long table heading per row.
+        if len(self.heading) + len(self.line) + 1 > jev.MAX_QUOTE:
+            return ""
+        return self.heading + "\n" + self.line
 
 
 class PageAmounts:
@@ -414,7 +444,7 @@ class PageAmounts:
             for i, field in columns.items():
                 amounts.setdefault(field, []).append(cells[i])
             self.rows.append(_PrintedRow(fields, labels, {k: cells[i] for i, k in anchors.items()},
-                                         amounts, heading + "\n" + line))
+                                         amounts, heading, line))
 
     def confirms(self, row: BaseModel, field: str, source: dict, value: str) -> bool:
         if _normalize(source["quote"]).replace(" ", "") not in self.tokens:
@@ -838,6 +868,7 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
     printed = _page_amounts(text_pages, incomplete)
     inputs = scans if scanned else text_pages
     remaining = MAX_REQUIRED_RETRIES
+    case_failure = {}
     # In a scan a field and the page that proves it can arrive on separate attempts.
     proposals: dict[str, list[object]] = {}
     verification = profile.get("models", {}).get("verification", {})
@@ -849,6 +880,9 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
         missing = incomplete if scanned else []
         if not pending and not missing:
             break
+        # Recover an entire missing response or an unread scan with the original
+        # multimodal contract. A selective case lookup only receives page text.
+        separate_case = bool(report.model_fields_set) and not missing and "case_number" in pending
         remaining -= 1
         if not pending:
             payload = await _ask(Transcription, TRANSCRIBE_PAGES, missing, config,
@@ -859,9 +893,14 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
                 pending["pages"] = (list[PageText], ...)
                 ids = ", ".join(str(p.number) for p in missing)
                 prompt += TRANSCRIBE_PAGES + f"\nВ массив pages включи только страницы с номерами {ids}."
-            schema = create_model("MissingRequiredReportFields", __base__=ReportModel, **pending)
-            payload = await _ask(schema, prompt, inputs, config, transcript_pages=missing,
-                                 task="financial_manager_report_required_retry", **context)
+            payload = {}
+            others = {name: v for name, v in pending.items() if not separate_case or name != "case_number"}
+            if others:
+                schema = create_model("MissingRequiredReportFields", __base__=ReportModel, **others)
+                payload = await _ask(schema, prompt, inputs, config, transcript_pages=missing,
+                                     task="financial_manager_report_required_retry", **context)
+                if separate_case:
+                    payload = {k: v for k, v in payload.items() if k != "case_number"}
         if missing:
             _merge_transcripts(parsed, missing, payload)
             text_pages, incomplete = _assemble(pages, parsed)
@@ -874,6 +913,29 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
         still_missing = _missing_fields(report, profile, texts, printed)
         if not pending and not still_missing:
             break
+        if separate_case and not case_failure and "case_number" in still_missing and any(t.strip() for t in texts.values()):
+            from ocr_platform.services.case_lookup import (
+                CASE_MODEL,
+                case_header,
+                court_case_supported,
+                has_case_candidate,
+            )
+
+            # A cover sheet or an unreadable page may precede the report.
+            headings = (ReportPage(p.number, case_header(p.native_text, PROFILE_ID), None)
+                        for p in text_pages if p.native_text.strip())
+            first = next((p for p in headings if has_case_candidate(p.native_text)), None)
+            if first is None:
+                page = next(p for p in text_pages if p.native_text.strip())
+                first = ReportPage(page.number, case_header(page.native_text, PROFILE_ID), None)
+            case_schema = create_model("MissingCaseNumber", __base__=ReportModel, case_number=pending["case_number"])
+            answer = await _ask(case_schema, EXTRACT_REPORT + RETRY_REQUIRED, [first],
+                                {**config, "model": CASE_MODEL}, task="financial_manager_report_case_retry",
+                                case_failure=case_failure, **context)
+            case = _parse_report_fields(case_schema, answer).get("case_number")
+            if (case and case.source and case.source.page == first.number and case.value and case.source.quote
+                    and court_case_supported(case.value, case.source.quote, first.native_text, PROFILE_ID)):
+                payload["case_number"] = answer["case_number"]
         for name in still_missing:
             if name in pending and name in payload:
                 proposed = _parse_report_fields(FinancialManagerReport, {name: payload[name]})

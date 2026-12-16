@@ -56,7 +56,7 @@ def court_field_issues(fields: dict) -> list[ValidationIssue]:
         for name, info in fields.items()
         if isinstance(info, dict) and info.get("validation_issue") and (
             name in ADDITIONAL_FIELDS or (name in COURT_FIELDS and (info.get("extraction_method") or info.get("source")) in {
-                "regex_jev", "court_llm_fallback"}))
+                "regex_jev", "court_llm_fallback", "court_ambiguity_jev"}))
     ]
 
 
@@ -69,6 +69,11 @@ def profile_field_issues(
             issues.append(ValidationIssue(code="llm_extraction_failed", field_name=name,
                                           message=info["llm_failure"], severity="error"))
     if profile_id == "rtk":
+        case = fields.get("case_number")
+        if ((isinstance(case, dict) and not str(case.get("value") or "").strip())
+                or ("case_number" not in fields and {"grounds", "claims_amount"} <= fields.keys())):
+            issues.append(ValidationIssue(code="missing_required_field", field_name="case_number",
+                                          message="Отсутствует обязательное поле: case_number", severity="error"))
         for name in ("creditor", "creditor_inn"):
             field = fields.get(name)
             if isinstance(field, dict) and field.get("validation_issue"):
@@ -145,6 +150,8 @@ def review_requirement(overall: float | None, issues: list[ValidationIssue]) -> 
     if any(issue.code == "rtk3_external_data_required" and issue.field_name in {"debtor_inn", "creditor_inn"}
            for issue in issues):
         return True, "rtk3_external_data_required"
+    if any(issue.code == "missing_required_field" and issue.field_name == "case_number" for issue in issues):
+        return True, "missing_required_field"
     if overall is not None and overall >= 0.75:
         return False, None
     return True, "low_quality_or_missing_fields"
@@ -191,7 +198,9 @@ def validate_fields(
             "inclusion_date", "creditor", "secured_by_pledge"}]
 
     for name in required_fields:
-        if any(issue.code == "rtk_identity_requires_review" and issue.field_name == name for issue in issues):
+        if any(issue.field_name == name and issue.code in {
+            "rtk_identity_requires_review", "required_field_retry_exhausted", "missing_required_field", COURT_ISSUE_CODE,
+        } for issue in issues):
             continue
         if name not in fields or fields[name].get("value") in (None, "", []):
             issues.append(

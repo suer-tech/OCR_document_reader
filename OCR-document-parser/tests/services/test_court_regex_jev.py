@@ -387,3 +387,16 @@ def test_required_absence_cannot_be_approved(monkeypatch):
 def test_invalid_threshold_fails_before_request(threshold):
     with pytest.raises(ValueError, match="threshold"):
         run(["case_number"], {"threshold": threshold})
+
+def test_missing_case_goes_to_llm(monkeypatch):
+    calls = []
+
+    async def lookup(text, names, profile, **kwargs):
+        calls.append((list(names), profile["models"]["llm_extraction"]["model"]))
+        return {"case_number": {"value": "А01-123/2026", "source": "court_llm_fallback"}}
+
+    setup(monkeypatch, {}, {})
+    monkeypatch.setattr(service, "extract_court_llm_fields", lookup)
+    result = run(["case_number"])
+    assert calls == [(["case_number"], "deepseek/deepseek-v4.1-flash-1214")]
+    assert result["case_number"]["value"] == "А01-123/2026"

@@ -653,9 +653,13 @@ def test_missing_required_values_recovered_selectively_through_api(local_api, mo
         calls.append(kwargs)
         if len(calls) == 1:
             return SimpleNamespace(parsed=original)
+        if kwargs["task_name"] == "financial_manager_report_case_retry":
+            assert requested_fields(kwargs) == {"case_number"} and not kwargs["image_parts"]
+            assert kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]
+            return SimpleNamespace(parsed={"case_number": full["case_number"]})
         assert kwargs["task_name"] == "financial_manager_report_required_retry"
         schema = json.loads(kwargs["system_prompt"].rsplit("\nJSON Schema ответа:\n", 1)[1])
-        assert set(schema["properties"]) == missing
+        assert set(schema["properties"]) == missing - {"case_number"}
         assert kwargs["models"] == [MODEL] and kwargs["provider"] == "router_ai"
         assert not kwargs["image_parts"] and "NATIVE PAGE 2" in kwargs["user_content"]
         return SimpleNamespace(parsed={
@@ -671,7 +675,7 @@ def test_missing_required_values_recovered_selectively_through_api(local_api, mo
     assert response.status_code == 202
     asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
     result = client.get(f"/documents/{response.json()['document_id']}/result").json()
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert result["fields"] == webhook.await_args.args[1]["fields"]
     assert result["human_review_required"] is False
     fields = result["fields"]
@@ -876,6 +880,8 @@ def test_case_number_requires_value_quote_and_matching_page(local_api, monkeypat
     asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
     result = client.get(f"/documents/{response.json()['document_id']}/result").json()
     assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{"case_number"}] * 2
+    assert all(call.kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]
+               and not call.kwargs["image_parts"] for call in gateway.call_args_list[1:])
     for payload in (result, webhook.await_args.args[1]):
         assert payload["validation_status"] == "errors" and payload["human_review_required"]
         assert payload["human_review_reason"] == service.REVIEW_CODE
@@ -928,7 +934,7 @@ def test_retry_narrows_and_keeps_recovered_sources(monkeypatch):
     profile = load_profile(service.PROFILE_ID)
     fields = asyncio.run(service.extract_fields("report.txt", profile, source_text=REPORT_TEXT))
     assert [requested_fields(c.kwargs) for c in gateway.call_args_list[1:]] == [
-        {"case_number", "report_date"}, {"case_number"},
+        {"report_date"}, {"case_number"},
     ]
     assert fields["case_number"]["value"] == "A01-42/2026"
     assert fields["report_date"]["evidence"]["quote"] == "Дата отчёта 19.11.2026"
@@ -1650,3 +1656,68 @@ def test_case_number_separator_between_fields(monkeypatch, printed, accepted):
     assert ("validation_issue" in fields["case_number"]) is not accepted
     if accepted:
         assert fields["case_number"]["evidence"]["quote"] == "Дело А01-42/2026"
+
+
+def test_bad_case_does_not_block_independent_retry(monkeypatch):
+    from ocr_platform.services.model_json import current_recovery
+
+    full = model_report(page=1)
+    original = {k: v for k, v in full.items() if k not in {"case_number", "report_date"}}
+    attempts = []
+
+    def gateway(**kwargs):
+        if not attempts:
+            attempts.append("primary")
+            return SimpleNamespace(parsed=original)
+        assert not current_recovery.get().blocked
+        name, = requested_fields(kwargs)
+        attempts.append(name)
+        if name == "case_number":
+            assert kwargs["validate_reply"] is None and not kwargs.get("image_parts")
+            return None
+        return SimpleNamespace(parsed={name: full[name] if attempts.count(name) == 2 else fact()})
+
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_TEXT))
+    assert attempts == ["primary", "report_date", "case_number", "report_date", "case_number"]
+    assert fields["report_date"]["value"] == "2026-11-19"
+    assert fields["case_number"]["value"] is None and fields["case_number"]["validation_issue"]
+
+
+@pytest.mark.parametrize("foreign_page", [1, 2])
+def test_foreign_case_in_report(monkeypatch, foreign_page):
+    original = model_report(page=1)
+    original.pop("case_number")
+    foreign = "По решению суда по делу А02-2/2024"
+    source = REPORT_TEXT + ("\n" if foreign_page == 1 else "\f") + foreign
+    answer = {"case_number": fact("А02-2/2024", src(foreign_page, foreign))}
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=item) for item in (original, answer, answer)])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=source))
+    assert fields["case_number"]["value"] is None and fields["case_number"]["validation_issue"]
+    assert fields["report_date"]["value"] == "2026-11-19"
+    assert gateway.call_count == 3
+
+
+def test_report_case_after_judge(monkeypatch):
+    original = model_report(page=1)
+    reply = {"case_number": original.pop("case_number")}
+    text = "Отчёт финансового управляющего\nСудья Тестов И.И.\n" + REPORT_TEXT
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=item) for item in (original, reply)])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=text))
+    assert fields["case_number"]["value"] == "А01-42/2026"
+    assert gateway.call_count == 2
+
+
+def test_report_case_after_cover(monkeypatch):
+    original = json.loads(json.dumps(model_report(page=1)).replace('"page": 1', '"page": 2'))
+    original.pop("case_number")
+    original_case = fact("А01-42/2026", src(2, "Дело А01-42/2026"))
+    pages = [service.ReportPage(1, "Сопроводительный лист", None), service.ReportPage(2, REPORT_TEXT, None)]
+    monkeypatch.setattr(service, "read_pdf", lambda path: pages)
+    gateway = Mock(side_effect=[SimpleNamespace(parsed=original), SimpleNamespace(parsed={"case_number": original_case})])
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = asyncio.run(service.extract_fields("report.pdf", load_profile(service.PROFILE_ID)))
+    assert fields["case_number"]["value"] == "А01-42/2026" and fields["case_number"]["evidence"]["page"] == 2
+    assert "Сопроводительный лист" not in gateway.call_args.kwargs["user_content"]

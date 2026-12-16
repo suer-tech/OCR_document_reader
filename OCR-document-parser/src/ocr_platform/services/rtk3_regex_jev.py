@@ -1112,7 +1112,25 @@ async def _clarify_evidence(text, profile, context, response, fields, claims):
     return claims
 
 
+async def _recover_numbers(text: str, config: dict, fields: dict) -> None:
+    from ocr_platform.services.case_lookup import recover_case
+
+    found = {}
+    await recover_case(text, "rtk3", found, config)
+    if not found:
+        return
+    info = found["case_number"]
+    document, main = normalize_case(info["value"])
+    pair = {"document_case_number": document, "case_number": main}
+    if not main or any(fields.get(k, {}).get("value") not in (None, v) for k, v in pair.items()):
+        return
+    for key, value in pair.items():
+        if key in fields and not fields[key]["value"]:
+            fields[key] = _field(value, quote=info["evidence"], route="deepseek")
+
+
 @recover_fields
+@rtk3_ambiguity.bounded_verification
 async def extract_fields(
     text: str, profile: dict, *, document_id: str | None = None, pipeline_run_id: str | None = None,
 ) -> dict:
@@ -1123,7 +1141,9 @@ async def extract_fields(
     timeline.snapshot("regex_candidates", candidates.fields)
     verified = await _verify(text, candidates, profile["models"]["verification"], context)
     timeline.snapshot("verified", verified)
-    types = _fallback_schema([], verified, set(profile["fields"]) - {"creditor_inn"})
+    types = _fallback_schema([], verified, set(profile["fields"]) - {
+        "creditor_inn", "case_number", "document_case_number",
+    })
     response = await _gemini(text, profile["models"]["llm_extraction"], context, types, [], verified) if text.strip() else {}
     if text.strip() and not response:
         # A truncated list of contracts must not lose the independent document facts.
@@ -1134,6 +1154,8 @@ async def extract_fields(
     fields = _scalar_fields(
         text, profile["fields"], verified, response, candidates.fields, candidates.creditor_tax_subject,
     )
+    if any(key in fields and not fields[key]["value"] for key in ("case_number", "document_case_number")):
+        await _recover_numbers(text, profile["models"]["llm_extraction"], fields)
     verification = profile["models"]["verification"]
     for name in ("debtor_inn", "grounds"):
         if name in fields and not fields[name]["value"] and name not in verified:

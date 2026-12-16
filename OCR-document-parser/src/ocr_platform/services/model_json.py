@@ -7,6 +7,7 @@ import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
+from threading import Event
 from typing import Any
 
 import httpx
@@ -45,7 +46,7 @@ def _is_refusal(error: Any) -> bool:
 def chat_response_text(data: Any) -> str:
     if not isinstance(data, dict):
         raise LlmResponseFailure("invalid_response")
-    _check_finish(_refused_envelope(data), None, None)
+    _check_finish(refused_envelope(data), None, None)
     if data.get("error"):
         raise LlmResponseFailure("provider_error")
     choices = data.get("choices")
@@ -63,7 +64,7 @@ def chat_response_text(data: Any) -> str:
     return content
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
+def unique_object(pairs: list[tuple[str, Any]]) -> dict:
     obj = dict(pairs)
     if len(obj) != len(pairs):
         raise LlmResponseFailure("duplicate_key")
@@ -86,7 +87,7 @@ def parse_model_json(text: str, model: str) -> dict:
     edits = []
     while True:
         try:
-            parsed = json.loads(text, object_pairs_hook=_unique_object)
+            parsed = json.loads(text, object_pairs_hook=unique_object)
             break
         except json.JSONDecodeError as exc:
             pos = exc.pos
@@ -169,12 +170,12 @@ def failure_info(exc: Exception, *, envelope: bool = False) -> dict:
             body = response.json()
         except (ValueError, RecursionError, httpx.ResponseNotRead):
             body = None
-        if isinstance(body, dict) and _refused_envelope(body):
+        if isinstance(body, dict) and refused_envelope(body):
             details.update(code="provider_refusal", terminal=True)
     return details
 
 
-def _refused_envelope(body: dict) -> bool:
+def refused_envelope(body: dict) -> bool:
     # A generic error must not mask a refusal in the same response, including
     # non-2xx envelopes handled before decoding the normal chat result.
     if (body.get("refusal") or _is_refusal(body) or _is_refusal(body.get("error"))
@@ -271,6 +272,8 @@ class Recovery:
     terminal: bool = False
 
     def stop(self, reasons: list[str], *, terminal: bool = False) -> None:
+        if terminal and (signal := refusal_signal.get()):
+            signal.set()
         self.blocked = True
         self.terminal = self.terminal or terminal
         self.error = (self.error + " " + ". ".join(reasons) + ". Требуется ручная проверка.").strip()
@@ -299,6 +302,24 @@ class ExtractionStopped(RuntimeError):
 current_recovery: ContextVar[Recovery | None] = ContextVar("document_model_recovery", default=None)
 
 
+# Separate selective calls can have independent recovery budgets, but must
+# share a provider refusal across this document, including to_thread calls.
+refusal_signal: ContextVar[Event | None] = ContextVar("refusal_signal", default=None)
+
+
+def refusal_scope(func):
+    @wraps(func)
+    async def scoped(*args, **kwargs):
+        if refusal_signal.get() is not None:
+            return await func(*args, **kwargs)
+        token = refusal_signal.set(Event())
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            refusal_signal.reset(token)
+    return scoped
+
+
 def recover_fields(func):
     @wraps(func)
     async def wrapped(*args, **kwargs):
@@ -314,7 +335,7 @@ def recover_fields(func):
             return state.finish(fields)
         finally:
             current_recovery.reset(token)
-    return wrapped
+    return refusal_scope(wrapped)
 
 
 agent_result_type: ContextVar[Any] = ContextVar("agent_result_type", default=None)
@@ -384,7 +405,7 @@ async def agent_completion(client, kwargs, recovery: Recovery, result_type, *, a
             response = await client.chat.completions.create(**request)
             error = getattr(response, "error", None)
             raw = response.model_dump(warnings=False) if isinstance(response, ChatCompletion) else {}
-            if _refused_envelope(raw):
+            if refused_envelope(raw):
                 raise LlmResponseFailure("provider_refusal", terminal=True)
             choices = getattr(response, "choices", None)
             if not isinstance(choices, list) or not choices:

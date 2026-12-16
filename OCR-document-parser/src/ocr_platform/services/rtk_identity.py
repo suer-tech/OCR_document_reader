@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from itertools import pairwise
 
 from requests.exceptions import RequestException
 
@@ -291,9 +292,18 @@ async def _resolve_inn(name, records, inns, value, personal, config):
             continue
         if any(m[1].startswith("огрн") for m in labels):
             return False  # _numbers can stop at the first conflict, before checking the OGRN.
-        start = max(0, labels[0].start() - 40)
-        end = labels[-1].end()
-        spans.append(_key(name) + " " + record[start:end].strip())
+        # Conflict detection in _numbers returns early. Check ownership before
+        # trimming the prefix, otherwise a neighbouring party can be lost.
+        if _numbers([record[:labels[0].end()]], personal)[0] != {labels[0][2]}:
+            return False
+        # Only pass correction language and requisites, never adjacent contacts.
+        start = labels[0].start()
+        for left, right in pairwise(labels):
+            gap = record[left.end():right.start()]
+            if re.sub(r"\b(?:исправленн\w*|верн\w*|правильн\w*|уточн\w*|ошибочн\w*|вместо|или|и)\b"
+                      r"|[\s,;:.()–—-]", "", gap, flags=re.IGNORECASE):
+                return False
+        spans.append(_key(name) + " " + record[start:labels[-1].end()].strip())
     quote = "\n".join(spans)
     if {m[2] for m in REQUISITES.finditer(quote)} != inns:
         return False

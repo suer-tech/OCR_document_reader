@@ -604,7 +604,8 @@ async def test_argon_incomplete_reply_keeps_rtk3_evidence_and_requests_review(
             expected_calls.append("rtk3_document_facts_retry")
         assert [call["request_type"] for call in calls] == expected_calls
         request = calls[1]["response_schema"]["json_schema"]["schema"]["properties"]
-        assert {"document_case_number", "inclusion_date", "grounds_ocr"} <= request.keys()
+        assert {"inclusion_date", "grounds_ocr"} <= request.keys()
+        assert "document_case_number" not in request
         assert "claim_1_financial_sanctions" not in request
         assert "claims" in request
         assert "case_number" not in request

@@ -18,7 +18,8 @@ from langfuse._client.get_client import get_client as _get_langfuse_client
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.services.model_json import (
     FALLBACK_MODEL, chat_response_text as _chat_response_text, current_recovery, describe_error, failure_info, parse_model_json,
-    LlmResponseFailure,  # noqa: F401 - compatibility with existing imports from llm_gateway
+    refusal_signal, refused_envelope, unique_object,
+    LlmResponseFailure,
 )
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID as REPORT_PROFILE_ID
 from ocr_platform.config.settings import get_settings
@@ -190,6 +191,7 @@ def call_llm_json_with_fallback(
     mlflow_tags: dict[str, str] | None = None,
     mlflow_params: dict[str, Any] | None = None,
     validate_reply: Callable[[dict, bool], None] | None = None,
+    check_case: Callable[[dict], None] | None = None,
     decisions_questions: dict[str, dict[str, Any]] | None = None,
     decisions_state: str | dict[str, Any] | None = None,
     failure_details: dict[str, Any] | None = None,
@@ -198,6 +200,13 @@ def call_llm_json_with_fallback(
     recovery = current_recovery.get() if validate_reply is not None and decisions_questions is None else None
     if failure_details is not None:
         failure_details.clear()
+    signal = refusal_signal.get()
+    if signal is not None and signal.is_set():
+        if failure_details is not None:
+            failure_details.update(code="provider_refusal", terminal=True)
+        if recovery and not recovery.terminal:
+            recovery.stop([describe_error({"code": "provider_refusal"})], terminal=True)
+        return None
     if recovery and recovery.blocked:
         if failure_details is not None:
             failure_details.update(code="exhausted", terminal=True)
@@ -212,7 +221,14 @@ def call_llm_json_with_fallback(
     attempts: list[dict[str, Any]] = []
     call_started = perf_counter()
     normalized_profile_id = profile_id or "all"
-    completion = profile_id == "procedure_completion" and request_type == "procedure_completion_fields"
+    # Only JEV and the dedicated case-number lookup repeat the same model.
+    # General extraction keeps its separate primary/backup policy.
+    targeted = decisions_questions is not None or check_case is not None
+    if targeted and models:
+        models = [models[0], models[0]]
+    refused = False
+    decisions = {}
+    completion = not targeted and profile_id == "procedure_completion" and request_type == "procedure_completion_fields"
     logger.info(
         "llm_call_started",
         task_name=task_name,
@@ -266,9 +282,17 @@ def call_llm_json_with_fallback(
     }
 
     with httpx.Client(timeout=timeout_seconds) as client:
-        trace_http.instrument(client, "llm_gateway")
+        trace_http.instrument(client, "llm_gateway", targeted=targeted)
         for model_name in models:
-            if recovery and reasons:
+            if signal is not None and signal.is_set():
+                details = {"code": "provider_refusal", "terminal": True}
+                reasons.append(describe_error(details))
+                if failure_details is not None:
+                    failure_details.update(details)
+                break
+            if targeted and attempts:
+                timeline.event("model_retry", retry=1, private={"model": model_name, "task": task_name})
+            elif recovery and reasons:
                 timeline.event("model_fallback", retry=len(attempts), private={
                     "model": model_name, "cause": reasons[-1], "task": task_name,
                 })
@@ -306,18 +330,38 @@ def call_llm_json_with_fallback(
                     headers=headers,
                 )
                 response.raise_for_status()
-                data = response.json()
+                data = response.json(object_pairs_hook=unique_object) if targeted else response.json()
+                if targeted and isinstance(data, dict):
+                    if refused_envelope(data):
+                        raise LlmResponseFailure("provider_refusal", terminal=True)
+                    if trace_http.embedded_failure(data):
+                        raise LlmResponseFailure("provider_error")
                 if decisions_questions is not None:
                     if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
                         raise ValueError("Decisions response must contain an answers object")
-                    parsed = data
+                    scores = decision_probabilities(data, list(decisions_questions))
+                    # An answer and its uniqueness check must come from one
+                    # attempt. Never replace an already complete verdict.
+                    for name in scores:
+                        base = name.removesuffix("_unique")
+                        pair = {base, base + "_unique"} & decisions_questions.keys()
+                        if pair <= scores.keys():
+                            decisions.setdefault(name, data["answers"][name])
+                    if not decisions or len(decisions) != len(decisions_questions):
+                        raise LlmResponseFailure("incomplete_fields" if scores else "empty_fields")
+                    parsed = {**data, "answers": decisions}
                     response_text = json.dumps(data, ensure_ascii=False)
                 else:
                     response_text = _chat_response_text(data)
                     parsed = (parse_model_json(response_text, model_name)
-                              if completion or recovery else json.loads(response_text))
+                              if completion or recovery or targeted else json.loads(response_text))
                     if recovery:
                         validate_reply(parsed, model_name == FALLBACK_MODEL)
+                    if check_case is not None:
+                        try:
+                            check_case(parsed)
+                        except (ValueError, KeyError, TypeError) as error:
+                            raise LlmResponseFailure("invalid_schema") from error
                 usage = _extract_token_usage(data)
 
                 attempt_latency_ms = round((perf_counter() - attempt_started) * 1000, 2)
@@ -422,7 +466,7 @@ def call_llm_json_with_fallback(
                 # Procedure completion owns its fallback across separate gateway calls.
                 if not completion:
                     timeline.model_outcome("gateway", failures, model_name, error=code)
-                error = code if recovery or completion or normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
+                error = code if targeted or recovery or completion or normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
                 if recovery:
                     reasons.append(f"{model_name}: {describe_error(details)}")
                 if failure_details is not None:
@@ -452,7 +496,21 @@ def call_llm_json_with_fallback(
                     "error": type(exc).__name__, "model": model_name,
                     "terminal": details["terminal"],
                 })
-                if details["terminal"]:
+                refused |= code == "provider_refusal"
+                if targeted and len(attempts) == 1:
+                    status = details.get("http_status", 0)
+                    if refused or not (400 <= status < 500) or status in (403, 408, 425, 429):
+                        continue
+                    break
+                if refused:
+                    # Even a failed retry of another kind cannot reopen the document.
+                    details["terminal"] = True
+                    if failure_details is not None:
+                        failure_details.update(terminal=True, code="provider_refusal")
+                    if signal is not None:
+                        signal.set()
+                    if decisions_questions is not None and (state := current_recovery.get()):
+                        state.stop([describe_error({"code": "provider_refusal"})], terminal=True)
                     break
 
     if not completion:
@@ -495,7 +553,9 @@ def call_llm_json_with_fallback(
         tags=mlflow_tags or {},
         params=mlflow_params or {},
     )
-
+    if decisions:
+        return LlmJsonResult(parsed={"answers": decisions}, winner_model=model_name, attempts=attempts,
+                             total_latency_ms=total_latency_ms, token_usage=None, avg_total_tokens=None)
     return None
 
 

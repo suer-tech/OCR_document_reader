@@ -277,7 +277,23 @@ async def extract_court_llm_fields(
     optional_failed = {}
     verification = profile_config.get("models", {}).get("verification", {})
     cache = {}
-    for attempt in range(MAX_EMPTY_FIELD_RETRIES + 1):
+    from ocr_platform.services.case_lookup import (
+        CASE_MODEL,
+        case_header,
+        court_case_supported,
+    )
+
+    case_only = set(pending) == {"case_number"} and models == [CASE_MODEL]
+    request_text = case_header(text, "court_decision_ru") if case_only else text
+
+    def check_case(payload):
+        schema_model.model_validate(payload)
+        output = _field_output("case_number", payload["case_number"], text)
+        if output.get("value") and not court_case_supported(output["value"], output.get("evidence"), text):
+            raise ValueError("unsupported case")
+
+    # The gateway owns the single retry of a dedicated lookup, including bad evidence.
+    for attempt in range(1 if case_only else MAX_EMPTY_FIELD_RETRIES + 1):
         if attempt:
             for name in set(pending) - required_names(fields_config):
                 optional_failed[name] = pending.pop(name)
@@ -366,7 +382,8 @@ async def extract_court_llm_fields(
             validate_reply=lambda data, fallback, contract=schema_model, retry=bool(attempt): validate_fields_reply(
                 data, contract, partial=True, allow_absent=not fallback and (retry or not required_names(pending)),
             ),
-            models=models, system_prompt=system, user_content=text, response_schema=schema,
+            models=models, system_prompt=system, user_content=request_text, response_schema=schema,
+            check_case=check_case if case_only else None,
             temperature=float(config.get("temperature", 0)), reasoning_effort=config.get("reasoning_effort"),
             mlflow_params={"requested_fields": ",".join(pending), "validation_attempt": attempt + 1},
             failure_details=failure_details,
@@ -384,6 +401,8 @@ async def extract_court_llm_fields(
         for name in sorted(pending, key=lambda field: order.get(field, 2)):
             try:
                 output = await _checked_output(name, result.parsed.get(name), text, verification, cache)
+                if case_only and output.get("value") and not court_case_supported(output["value"], output.get("evidence"), text):
+                    raise ValueError("Номер дела не подтверждён в шапке судебного акта.")
                 if name == 'next_session_date' and not output.get('validation_issue'):
                     end = (reference_fields or {}).get('procedure_end_date', results.get('procedure_end_date', {})).get('value')
                     appointment = extract_next_session_date_candidates(text)

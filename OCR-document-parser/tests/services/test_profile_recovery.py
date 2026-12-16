@@ -51,8 +51,13 @@ async def test_profile_failure(replies, profile, reply):
     groups = {}
     for request in calls:
         groups.setdefault(str(request["messages"]), []).append(request["model"])
-    assert all(group == [config["models"]["llm_extraction"]["model"], BACKUP] for group in groups.values())
-    assert len(calls) == 2 or (profile == "court_decision_ru" and len(calls) == 4)
+    primary = config["models"]["llm_extraction"]["model"]
+    for messages, group in groups.items():
+        if profile == "court_decision_ru" and "case_number" in messages:
+            assert group == [BACKUP, BACKUP]
+        else:
+            assert group == [primary, BACKUP]
+    assert len(calls) == 2 or (profile == "court_decision_ru" and 3 <= len(calls) <= 5)
     review, reason = review_requirement(1, profile_field_issues(fields, profile))
     assert review and BACKUP in reason and "private" not in reason and "synthetic" not in reason
     assert "JSON" in reason or "пол" in reason
@@ -811,7 +816,7 @@ async def test_empty_component_patch(replies, kind):
         patch = {"claim_1_financial_sanctions": {**empty, "relation": "unknown"}}
     else:
         order = ORDER + (" Госпошлина не взыскивается." if kind == "absent" else " Взыскать госпошлину 5 руб.")
-        text = "ОПРЕДЕЛИЛ:\n" + order
+        text = "Арбитражный суд\nОПРЕДЕЛИЛ:\n" + order
         claim = {**MODEL_CLAIM, "decision_quote": order}
         if kind == "absent":
             claim.update(components_complete=False, complete_categories=["principal_debt", "financial_sanctions"])
@@ -820,11 +825,18 @@ async def test_empty_component_patch(replies, kind):
         else:
             claim["included_total"] = {"value": "999 руб.", "quote": "изначально заявлено 999 руб."}
             patch = {"claim_1_included_total": {"amount": "", "scope": "unknown", "quote": ""}}
-    responses.extend([json.dumps({"claims": [claim], "claims_complete": True}), "broken", json.dumps(patch)])
+    responses.append(json.dumps({"claims": [claim], "claims_complete": True}))
+    lookup = kind in {"total", "absent"}
+    if lookup:
+        responses.append(json.dumps({"case_number": None, "quote": None}))
+    responses.extend(["broken", json.dumps(patch)])
     config = load_profile("rtk3")
     fields = await service.extract_fields(text, config)
     primary = config["models"]["llm_extraction"]["model"]
-    assert [c["model"] for c in calls] == [primary, primary, BACKUP]
+    assert [c["model"] for c in calls] == [primary] + [BACKUP] * lookup + [primary, BACKUP]
+    if lookup:
+        assert "case_number" in calls[1]["messages"][0]["content"]
+        assert fields["case_number"]["value"] is None
     row, = fields["claims"]["value"]
     if kind == "principal":
         prompt = json.loads(calls[1]["messages"][1]["content"])
@@ -935,3 +947,364 @@ async def test_rtk_nonfinite_amount(monkeypatch, amounts):
     assert fields.get("claims_amount", {}).get("value") is None
     review, reason = review_requirement(1, profile_field_issues(fields, "rtk"))
     assert review and BACKUP in reason and "недопустимое число" in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["case", "other"])
+async def test_terminal_report_retry(replies, blocked):
+    from test_financial_manager_report import REPORT_TEXT, model_report, service
+
+    calls, responses = replies
+    original = model_report(page=1)
+    original.pop("case_number")
+    if blocked == "other":
+        original.pop("report_date")
+    responses.extend([json.dumps(original)] + [{"refusal": "private"}] * (2 if blocked == "case" else 1))
+    fields = await service.extract_fields("report.txt", load_profile(service.PROFILE_ID), source_text=REPORT_TEXT)
+    assert len(calls) == (3 if blocked == "case" else 2)
+    assert (calls[-1]["model"] == BACKUP) == (blocked == "case")
+    review, reason = review_requirement(1, profile_field_issues(fields, service.PROFILE_ID))
+    assert review and "отказ" in reason and "private" not in reason
+    assert fields["debtor_full_name"]["value"] == original["debtor_full_name"]["value"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_completion_case(replies):
+    from test_procedure_completion import (
+        END,
+        HEADER,
+        HISTORY,
+        MANAGER,
+        RELEASE,
+        START,
+        evidence,
+        fact,
+        service,
+    )
+
+    text = f"{HEADER}\n{HISTORY}\nОПРЕДЕЛИЛ:\n{START}\n{RELEASE}\n{MANAGER}\n{END}"
+    calls, responses = replies
+    data = evidence()
+    data.update(case_number_raw=fact(), judicial_act_date=fact())
+    responses.extend([json.dumps(data), {"refusal": "private"}, {"refusal": "private"}])
+    fields = await service.extract_fields(text, load_profile(service.PROFILE), document_id="doc", pipeline_run_id="run")
+    assert len(calls) == 3 and calls[-2] == calls[-1] and calls[-1]["model"] == BACKUP
+    review, reason = review_requirement(1, profile_field_issues(fields, service.PROFILE))
+    assert review and "отказ" in reason and "private" not in reason
+    assert fields["debtor_inn"]["value"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refusal", "duplicate"])
+async def test_case_gateway(replies, mode):
+    calls, responses = replies
+    number = "А01-12/2026"
+    responses.append({"refusal": "private"} if mode == "refusal" else
+                     '{"case_number":null,"case_number":"А01-12/2026","quote":"А01-12/2026"}')
+    responses.append(responses[0])
+    profile = load_profile("rtk").copy()
+    profile["fields"] = {"case_number": profile["fields"]["case_number"]}
+    fields = await document_intel_service.simple_extract_fields("Банкротство " + number, profile, "rtk", "run", "doc")
+    assert len(calls) == 2 and calls[0] == calls[1] and calls[0]["model"] == BACKUP
+    assert fields["case_number"]["value"] is None
+    review, reason = review_requirement(1, profile_field_issues(fields, "rtk"))
+    assert review and "private" not in reason
+    if mode == "refusal":
+        assert "отказ" in reason
+
+
+@pytest.mark.asyncio
+async def test_court_stop_before_case(replies):
+    from ocr_platform.services.court_regex_jev import extract_court_regex_jev
+
+    calls, responses = replies
+    config = load_profile("court_decision_ru").copy()
+    config["fields"] = {name: config["fields"][name] for name in ("court_name", "case_number")}
+    responses.append({"refusal": "private"})
+    fields = await extract_court_regex_jev("Акт суда", config, document_id="doc", pipeline_run_id="run")
+    assert len(calls) == 1
+    assert fields["case_number"]["value"] is None and fields["case_number"]["validation_issue"]
+    assert "отказ" in fields["court_name"]["llm_failure"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refusal", "filtered", "timeout", "empty"])
+async def test_jev_before_lookup(monkeypatch, replies, mode):
+    from ocr_platform.services.case_lookup import CASE_MODEL
+
+    seen = []
+
+    def post(self, request):
+        body = json.loads(request.content)
+        seen.append(body["model"])
+        if "questions" in body:
+            if mode == "timeout":
+                raise httpx.ReadTimeout("timeout")
+            if mode == "empty":
+                return httpx.Response(200, json={"answers": {}})
+            return httpx.Response(403 if mode == "filtered" else 200, json={"error": {"code": "content_filter"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "null"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
+    config = load_profile("rtk2").copy()
+    config["fields"] = {"case_number": config["fields"]["case_number"]}
+    text = "Дело № А01-123/2026\nДело № А01-124/2026\nСудья рассмотрел заявление."
+    fields = await document_intel_service.simple_extract_fields(text, config, "rtk2", "run", "doc")
+    expected = [config["models"]["verification"]["model"]] * 2
+    if mode in {"empty", "timeout"}:
+        expected.extend([CASE_MODEL, CASE_MODEL])
+    assert seen == expected
+    assert fields["case_number"]["value"] is None
+    assert review_requirement(1, profile_field_issues(fields, "rtk2"))[0]
+
+
+@pytest.mark.asyncio
+async def test_lookup_refusal_blocks_jev_only_for_current_document(monkeypatch, replies):
+    from ocr_platform.services import ambiguity_jev
+    from ocr_platform.services.case_lookup import recover_case
+    from ocr_platform.services.model_json import recover_fields
+
+    seen = []
+
+    def post(self, request):
+        body = json.loads(request.content)
+        seen.append(body["model"])
+        if "questions" in body:
+            return httpx.Response(200, json={"answers": {}})
+        return httpx.Response(200, json={"refusal": "private"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
+    config = load_profile("rtk3")["models"]
+
+    @recover_fields
+    async def run(lookup):
+        if lookup:
+            await recover_case("А01-1/2026", "rtk3", {}, config["llm_extraction"])
+        candidate = ambiguity_jev.Candidate("grounds", "Договор", "Договор")
+        assert not await ambiguity_jev.verify("rtk3", config["verification"], {"grounds": candidate})
+        return {}
+
+    await run(True)
+    assert seen == [BACKUP, BACKUP]
+    await run(False)
+    assert seen == [BACKUP, BACKUP] + [config["verification"]["model"]] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [True, False])
+async def test_date_retry_and_jev(monkeypatch, replies, refusal):
+    import test_procedure_completion as t
+
+    basis = "Не применять освобождение к требованиям ООО «Маяк» на 100 руб., погашено 20 руб."
+    text = f"{t.HEADER}\nОПРЕДЕЛИЛ:\n{t.START}\n{basis}\n{t.MANAGER}\n{t.END}"
+    data = t.evidence(
+        judicial_act_date=t.fact(),
+        debt_release_status=t.fact("partially_applies", basis, "resolutive_part"),
+        debt_release_text=t.fact(basis, source="resolutive_part"),
+        excluded_creditors=t.fact([{"creditor_name": "ООО «Маяк»", "basis_act_date": None,
+                                    "basis_text": basis, "restriction_text": basis,
+                                    "creditor_inn": None, "amount": "100"}], source="resolutive_part"),
+    )
+    seen = []
+
+    def post(self, request):
+        body = json.loads(request.content)
+        seen.append("questions" in body)
+        if seen[-1]:
+            return httpx.Response(200, json={"answers": {}})
+        if len(seen) == 2 and refusal:
+            return httpx.Response(200, json={"refusal": "private"})
+        reply = data if len(seen) == 1 else {"judicial_act_date": t.evidence()["judicial_act_date"]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
+    fields = await t.service.extract_fields(text, load_profile(t.service.PROFILE), document_id="d", pipeline_run_id="r")
+    assert seen == ([False, False] if refusal else [False, False, True, True])
+    assert fields["excluded_creditors"]["value"][0]["amount"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["jev", "case"])
+@pytest.mark.parametrize("mode", [
+    "network", "empty", "wrong", "invalid_json", "refused_once", "twice", "negative", "rate_limit", "unavailable",
+    "status", "choice_error", "finish", "duplicate_envelope",
+])
+async def test_targeted_retry(monkeypatch, replies, tmp_path, kind, mode):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ocr_platform.observability import timeline
+    from ocr_platform.services import ambiguity_jev
+    from ocr_platform.services.case_lookup import recover_case
+
+    calls = []
+    signals = []
+    responses = []
+    number = "А01-123/2026"
+    config = load_profile("rtk3")["models"]
+
+    def capture(name, status="ok", *, private=None, **public):
+        if name == "quality_signal":
+            signals.append((status, public))
+        if name == "response":
+            responses.append((status, public))
+
+    def post(self, request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if mode == "twice" or (mode == "refused_once" and len(calls) == 1):
+            return httpx.Response(200, json={"error": {"code": "content_filter", "message": "PRIVATE"}})
+        if len(calls) == 1:
+            if mode == "network":
+                raise httpx.ConnectError("PRIVATE")
+            if mode == "empty":
+                return httpx.Response(200, json={"answers": {}} if kind == "jev" else {"choices": []})
+            if mode == "invalid_json":
+                return httpx.Response(200, content=b"{")
+            if mode in {"rate_limit", "unavailable"}:
+                return httpx.Response(429 if mode == "rate_limit" else 503, json={"error": "PRIVATE"})
+        bad = mode == "wrong" and len(calls) == 1
+        if len(calls) == 1 and mode in {"status", "choice_error", "finish", "duplicate_envelope"}:
+            reply = {"case_number": number, "quote": number}
+            choice = {"message": {"content": json.dumps(reply)}}
+            broken = {"choices": [choice], "answers": {k: {"type": "noul", "noul": .99} for k in body.get("questions", {})}}
+            if mode == "status":
+                broken["status"] = "failed"
+            if mode == "choice_error":
+                choice["error"] = {"message": "PRIVATE"}
+            if mode == "finish":
+                choice["finish_reason"] = "error"
+            if mode == "duplicate_envelope":
+                return httpx.Response(200, content='{"choices":[],' + json.dumps(broken)[1:])
+            return httpx.Response(200, json=broken)
+        if kind == "jev":
+            score = True if bad else 0 if mode == "negative" else .999
+            return httpx.Response(200, json={"answers": {k: {"type": "noul", "noul": score} for k in body["questions"]}})
+        data = {"case_number": "А01-999/2026" if bad else number, "quote": number}
+        if mode == "negative":
+            data = {"case_number": None, "quote": None}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
+    monkeypatch.setattr(timeline, "event", capture)
+    monkeypatch.setattr(timeline, "get_settings", lambda: SimpleNamespace(trace_dir=str(tmp_path)))
+    with timeline.scope("00000000-0000-4000-8000-000000000001"):
+        success = mode not in {"negative", "twice"}
+        if kind == "jev":
+            candidate = ambiguity_jev.Candidate("grounds", "Договор", "Договор PRIVATE")
+            accepted = await ambiguity_jev.verify("rtk3", config["verification"], {"grounds": candidate})
+            assert ("grounds" in accepted) == success
+            assert calls[0]["model"] == config["verification"]["model"]
+        else:
+            fields = {}
+            await recover_case("PRIVATE " + number, "rtk3", fields, config["llm_extraction"])
+            assert fields.get("case_number", {}).get("value") == (number if success else None)
+            assert calls[0]["model"] == BACKUP
+    assert len(calls) == (1 if mode == "negative" else 2) and calls[0] == calls[-1]
+    failures = [info for status, info in signals if status in {"gateway_failed", "exhausted"}]
+    if mode != "twice":
+        assert not failures
+        if success:
+            assert signals[-1][0] == "recovered"
+        return
+    assert len(responses) == 2 and all(s == "rejected" and "failure_kind" not in p for s, p in responses)
+    signal, = failures
+    assert signal["codes"] == ["provider_refusal", "provider_refusal"] and signal["retry"] == 1
+
+    # Feed the public event through the production Telegram outbox with a fake sender.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from admin_ops.tesseract_alerts import deliver
+
+    now = datetime.now(timezone.utc)
+    row = dict(signal, route="gateway_failed", primary_model=signal["primary"], event_id="synthetic",
+               pipeline_run_id="00000000-0000-4000-8000-000000000001", profile_id="rtk3", started_at=now, detected=now)
+    settings = SimpleNamespace(allowed_admin_ids=[1], state_path=tmp_path / "bot.sqlite3", timezone="UTC")
+    bot = SimpleNamespace(settings=settings, send=AsyncMock())
+    await deliver(bot, [row])
+    await deliver(bot, [row])
+    bot.send.assert_awaited_once()
+    message = bot.send.await_args.args[1]
+    assert "отказ провайдера" in message and "Повторов 1" in message and calls[0]["model"] in message
+    assert "PRIVATE" not in message and number not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["financial_manager_report", "procedure_completion", "court_decision_ru"])
+@pytest.mark.parametrize("mode", ["recovery", "broken", "unsupported"])
+async def test_invalid_case_retry(replies, profile, mode):
+    calls, responses = replies
+    config = load_profile(profile).copy()
+    if profile == "procedure_completion":
+        import test_procedure_completion as t
+
+        text = f"{t.HEADER}\n{t.HISTORY}\nОПРЕДЕЛИЛ:\n{t.START}\n{t.RELEASE}\n{t.MANAGER}\n{t.END}"
+        expected = "А12-12345/2025"
+        responses.append(json.dumps(t.evidence(case_number_raw=t.fact())))
+        good = {"case_number_raw": t.evidence()["case_number_raw"]}
+    elif profile == "financial_manager_report":
+        from test_financial_manager_report import REPORT_TEXT, model_report
+
+        text, expected = REPORT_TEXT, "А01-42/2026"
+        original = model_report(page=1)
+        good = {"case_number": original.pop("case_number")}
+        responses.append(json.dumps(original))
+    else:
+        from test_court_selective_llm import field
+
+        config["fields"] = {"case_number": config["fields"]["case_number"]}
+        expected = "А01-123/2026"
+        text = "Банкротство " + expected
+        good = {"case_number": field(expected, evidence=text)}
+    text += "\nПриложение\nPRIVATE_BODY"
+    if mode == "unsupported":
+        bad = json.dumps(good, ensure_ascii=False).replace("А01-","А02-").replace("А12-", "А02-")
+        responses.extend([bad, bad])
+    else:
+        responses.extend(['{"unexpected":true}', json.dumps(good) if mode == "recovery" else "broken"])
+    fields = await document_intel_service.simple_extract_fields(
+        text, config, profile, "run", "doc", "synthetic.txt", content_type="text",
+    )
+    attempts = [call for call in calls if call["model"] == BACKUP]
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert "PRIVATE_BODY" not in attempts[0]["messages"][-1]["content"]
+    assert fields.get("case_number", {}).get("value") == (expected if mode == "recovery" else None)
+    if mode == "broken":
+        assert review_requirement(1, profile_field_issues(fields, profile))[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["normalized", "missing_source"])
+async def test_retry_completion_literal(replies, reason):
+    import test_procedure_completion as t
+
+    calls, responses = replies
+    text = f"Судья: Тестов И. И.\n{t.HEADER}\n{t.HISTORY}\nОПРЕДЕЛИЛ:\n{t.START}\n{t.RELEASE}\n{t.MANAGER}\n{t.END}"
+    good = t.evidence()["case_number_raw"]
+    bad = dict(good, source=None) if reason == "missing_source" else dict(good, value="А12-12345/2025")
+    responses.extend([json.dumps(t.evidence(case_number_raw=t.fact())), json.dumps({"case_number_raw": bad}),
+                      json.dumps({"case_number_raw": good})])
+    fields = await t.service.extract_fields(text, load_profile(t.service.PROFILE), document_id="d", pipeline_run_id="r")
+    assert len(calls) == 3 and calls[1] == calls[2] and calls[1]["model"] == BACKUP
+    assert fields["case_number"]["value"] == "А12-12345/2025"
+    assert fields["case_number_raw"]["value"] == good["value"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [" «Б»", ' "Б"', " «Ф»", " (3-484)"])
+async def test_court_retry_full_index(replies, suffix):
+    from test_court_selective_llm import field
+
+    calls, responses = replies
+    config = load_profile("court_decision_ru").copy()
+    config["fields"] = {"case_number": config["fields"]["case_number"]}
+    base = "А40-123/26-187-90"
+    quote = "Дело № " + base + suffix
+    for value in (base, base + suffix):
+        responses.append(json.dumps({"case_number": field(value, evidence=quote)}))
+    fields = await document_intel_service.simple_extract_fields(
+        quote, config, "court_decision_ru", "run", "doc", "synthetic.txt", content_type="text",
+    )
+    assert len(calls) == 2 and calls[0] == calls[1] and calls[1]["model"] == BACKUP
+    assert fields["case_number"]["value"] == "А40-123/2026-187-90" + suffix.strip()

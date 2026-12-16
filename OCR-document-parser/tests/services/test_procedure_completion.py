@@ -207,7 +207,7 @@ def test_completion_is_explicit_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_missing_date", [False, True, "manual"])
+@pytest.mark.parametrize("retry_missing_date", [False, True, "manual", "no_case", "foreign"])
 async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_path, retry_missing_date):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
@@ -228,6 +228,12 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
     responses = [SimpleNamespace(parsed=first, winner_model="test-model")]
     if retry_missing_date == "manual":
         responses = [None, SimpleNamespace(parsed={}, winner_model="deepseek/deepseek-v4.1-flash-1214")]
+    elif retry_missing_date in {"no_case", "foreign"}:
+        first["case_number_raw"] = fact()
+        other = fact("А77-12/2026", "Дело № А77-12/2026", "header")
+        responses.append(None if retry_missing_date == "no_case" else SimpleNamespace(
+            parsed={"case_number_raw": other}, winner_model="deepseek/deepseek-v4.1-flash-1214",
+        ))
     elif retry_missing_date:
         responses.append(SimpleNamespace(parsed={"judicial_act_date": first["judicial_act_date"]},
                                          winner_model="test-model"))
@@ -246,9 +252,13 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
             session.commit()
         await worker._process_pipeline_run_impl("completion-run")
         assert gateway.call_count == (2 if retry_missing_date else 1)
-        assert all(call.kwargs["user_content"] == source for call in gateway.call_args_list)
+        inputs = [call.kwargs["user_content"] for call in gateway.call_args_list]
+        if retry_missing_date in {"foreign", "no_case"}:
+            assert inputs[0] == source and inputs[1].strip() == f"{HEADER}\n{HISTORY}"
+        else:
+            assert all(item == source for item in inputs)
         expected = ["google/gemini-4-argon"] * len(responses)
-        if retry_missing_date == "manual":
+        if retry_missing_date in {"manual", "no_case", "foreign"}:
             expected[-1] = "deepseek/deepseek-v4.1-flash-1214"
         assert [call.kwargs["models"] for call in gateway.call_args_list] == [[model] for model in expected]
         assert all(call.kwargs["response_schema"] == {"type": "json_object"} for call in gateway.call_args_list)
@@ -277,6 +287,12 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
             with sessions() as session:
                 assert session.get(models.PipelineRun, "completion-run").status == "done"
             return
+        if retry_missing_date in {"no_case", "foreign"}:
+            for answer in (payload, webhook.await_args.args[1]):
+                assert answer["fields"]["case_number"]["value"] is None
+                assert answer["fields"]["judicial_act_date"]["value"] == "2026-01-31"
+                assert answer["human_review_required"] and answer["validation_status"] == "errors"
+            return
         assert payload["fields"]["debtor_inn"]["value"] == "012345678901"
         assert payload["fields"]["judicial_act_date"]["value"] == "2026-01-31"
         assert payload["fields"]["debt_release_status"]["value"] == "applies"
@@ -287,3 +303,21 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
         assert sent["human_review_required"] is False
     finally:
         engine.dispose()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["missing", "raw", "fallback"])
+async def test_missing_case_goes_to_llm(monkeypatch, kind):
+    source = f"{HEADER}\n{HISTORY}\nОПРЕДЕЛИЛ:\n{START}\n{RELEASE}\n{MANAGER}\n{END}"
+    first = evidence()
+    patch = {"case_number_raw": first["case_number_raw"]}
+    first["case_number_raw"] = fact("Дело № А12-12345/25", "Дело № А12-12345/25", "header") if kind == "raw" else fact()
+    answers = [SimpleNamespace(parsed=item, winner_model="test") for item in (first, patch)]
+    gateway = MagicMock(side_effect=([None] if kind == "fallback" else []) + answers)
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    fields = await service.extract_fields(source, router.load_profile("procedure_completion"),
+                                          document_id="doc", pipeline_run_id="run")
+    assert gateway.call_count == (3 if kind == "fallback" else 2)
+    schema = json.loads(gateway.call_args.kwargs["system_prompt"].split("JSON Schema ответа:\n")[-1])
+    assert set(schema["properties"]) == {"case_number_raw"}
+    assert gateway.call_args.kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]
+    assert fields["case_number"]["value"] == "А12-12345/2025"

@@ -22,7 +22,7 @@ _OPERATIVE = re.compile(r"\bо\s*п\s*р\s*е\s*д\s*е\s*л\s*и\s*л[аи]?\s*
 _SCHEDULE = re.compile(
     r"(?:назначить[^.;]{0,140}?(?:рассмотрение\s+требования|судебное\s+заседание|судебном\s+заседании)|"
     r"(?:судебное\s+заседание|рассмотрение\s+требования)[^.;]{0,120}?"
-    r"(?:назначить|назначено|состоится))[^.;]{0,100}?\bна\s*(?=[«\"]?\d)", re.I,
+    r"(?:назначить|назначено|состоится))[^.;]{0,100}?\bна\s*", re.I,
 )
 _RECIPIENT = re.compile(r"\b(?:должник[ау]?|(?:финансов\w*|арбитражн\w*)\s+управляющ\w*)\b", re.I)
 _SUBMIT = re.compile(r"\b(?:представить|предоставить|направить)\b", re.I)
@@ -212,20 +212,36 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
     operative = compact(operative)
     if "hearing_date" in fields:
         dates = set()
+        eligible = set()
         appointments = []
         for scheduled in _SCHEDULE.finditer(operative):
             match = DATE.match(operative, scheduled.end())
             if match and date_value(match[0]):
-                dates.add(date_value(match[0]))
                 # The claim can be identified after the date, within the same order.
                 tail = re.split(r"[.;](?=\s|$)", operative[match.end():match.end() + 200], maxsplit=1)[0]
-                appointments.append(operative[scheduled.start():match.end()] + tail)
+                # A direction to submit documents is not the subject of the hearing.
+                tail = re.split(r",\s*(?=(?:к\s+заседанию|к\s+судебному\s+заседанию|"
+                                r"[^,;]{0,80}\b(?:представить|предоставить|направить|истребовать|обязать)\b))",
+                                tail, maxsplit=1, flags=re.IGNORECASE)[0]
+                appointment = operative[scheduled.start():match.end()] + tail
+                # Preserve all competing dates as context. Excluding one must
+                # never promote another appointment to an unambiguous date.
+                date = date_value(match[0])
+                dates.add(date)
+                appointments.append(appointment)
+                if re.search(r"\b(?:по|рассмотрени[юея]|рассмотреть)\s+(?:апелляционн\w+\s+)?"
+                             r"(?:жалоб\w*|отч[её]т\w*)\b|"
+                             r"\b(?:друг\w*|иному|иного|иное)\s+(?:требовани|заявлени|кредитор)\w*\b",
+                             appointment, re.IGNORECASE):
+                    continue
+                eligible.add(date)
         info = fields["hearing_date"]
-        if len(dates) == 1:
+        if len(dates) == 1 and eligible:
             _set(info, dates.pop(), "Явно назначенная дата заседания в резолютивной части.", "resolutive_part")
             info["confidence"] = 1.0
         else:
-            _ambiguous_date(pending_dates, "hearing_date", info, dates, "\n".join(appointments))
+            if date_value(str(info.get("value") or "")) in eligible:
+                _ambiguous_date(pending_dates, "hearing_date", info, dates, "\n".join(appointments))
             _set(info, None, "Однозначная дата судебного заседания не назначена; сроки отзыва и рассмотрения не являются датой СЗ.",
                  "resolutive_part", issue="Указаны разные даты заседания; требуется проверка." if len(dates) > 1 else None)
 
@@ -281,7 +297,9 @@ def rtk2_issues(fields: dict) -> list:
     for name in REQUIRED_FIELDS:
         info = fields.get(name)
         value = info.get("value") if isinstance(info, dict) else None
-        if value is None or value == "" or value == []:
+        if (value is None or value == "" or value == []) and not (
+            isinstance(info, dict) and info.get("validation_issue")
+        ):
             issues.append(ValidationIssue(
                 code="rtk2_requires_review", field_name=name, severity="error",
                 message=f"Не установлено обязательное значение РТК2: {name}.",

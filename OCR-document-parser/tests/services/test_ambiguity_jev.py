@@ -331,3 +331,23 @@ async def test_single_question_timeout(monkeypatch):
     monkeypatch.setattr(jev, "call_llm_json_with_fallback", timeout)
     item = jev.Candidate("excluded_creditors[].amount", "10.00", "Обязательство 10 руб., оплачено 5 руб.", "Лот")
     assert await jev.verify("procedure_completion", CONFIG, {"row_0": item}) == {}
+
+
+@pytest.mark.asyncio
+async def test_long_list(decisions):
+    candidates = {f"row_{i}": jev.Candidate("excluded_creditors[].amount", str(i), "Расчёт", "Организация")
+                  for i in range(120)}
+    accepted = await jev.verify("procedure_completion", CONFIG, candidates)
+    assert len(decisions) == len(accepted) == 48
+    assert "row_48" not in accepted
+
+
+def test_shared_table_heading():
+    from ocr_platform.services.financial_manager_report import PageAmounts
+
+    heading = "Объект " + "X" * jev.MAX_QUOTE + " | Оценка управляющего | Оценка оценщика"
+    table = PageAmounts(heading + "\nЛот | 10.00 | 20.00\nСтол | 30.00 | 40.00")
+    first, second = table.rows
+    assert first.heading is second.heading and first.fragment == second.fragment == ""
+    assert first.amounts["manager_valuation"] == ["10.00"]
+    assert second.amounts["appraiser_valuation"] == ["40.00"]

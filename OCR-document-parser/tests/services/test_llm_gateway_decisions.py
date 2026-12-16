@@ -37,7 +37,7 @@ def test_native_request_and_shared_telemetry(monkeypatch):
             return False
         def post(self, url, json, headers):
             calls.append((url, json))
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"answers": {"months": {"type": "noul", "noul": .99}}, "usage": {"input_tokens": 100, "output_tokens": 8}})
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda **kwargs: {"answers": {"months": {"type": "noul", "noul": .99}}, "usage": {"input_tokens": 100, "output_tokens": 8}})
     logs = []
     monkeypatch.setattr(llm_gateway.httpx, "Client", Client)
     monkeypatch.setattr(llm_gateway, "_resolve_provider_credentials", lambda *_: ("key", "https://routerai.ru/api/v1"))
@@ -62,11 +62,11 @@ def test_failed_decisions_do_not_switch_to_chat(monkeypatch):
             return False
         def post(self, url, json, headers):
             requests.append((url, json))
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"choices": []})
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda **kwargs: {"choices": []})
     monkeypatch.setattr(llm_gateway.httpx, "Client", Client)
     monkeypatch.setattr(llm_gateway, "_resolve_provider_credentials", lambda *_: ("key", "https://routerai.ru/api/v1"))
     monkeypatch.setattr(llm_gateway, "_log_llm_call_to_mlflow", lambda **_: None)
     result = llm_gateway.call_llm_json_with_fallback(task_name="court_jev", provider="router_ai", request_type="decisions", timeout_seconds=15, models=["typesafe/jev-1.14"], system_prompt="", user_content="raw", response_schema={}, decisions_questions={"f": {"type": "noul", "instructions": "Correct?"}})
     assert result is None
-    assert len(requests) == 1
+    assert len(requests) == 2 and requests[0] == requests[1]
     assert requests[0][0].endswith("/decisions")

@@ -61,7 +61,8 @@ async def test_filing_verdict(monkeypatch, mode):
     calls = decisions(monkeypatch, answers)
     result = await extract(monkeypatch, TEXT.replace(FILING, quote),
                            creditor_application_date=value, creditor_application_date_quote=quote)
-    (path, body), = calls
+    assert len(calls) == (2 if mode in {"timeout", "missing", "invalid"} else 1)
+    path, body = calls[0]
     assert path.endswith("/decisions") and body["model"] == "typesafe/jev-1.14"
     assert body["state"] == {"fields": {F: {"value": value, "quote": quote,
                                           "target": result["creditor_name"]["value"],
@@ -88,7 +89,8 @@ async def test_independent_decisions(monkeypatch, mode):
     calls = decisions(monkeypatch, {key: score(.92) for key in keys})
     result = await extract(monkeypatch, MULTI, creditor_application_date_quote=BASIS,
                            decision_date="04.09.2026", hearing_date="14.10.2026")
-    (_, body), = calls
+    assert len(calls) == (2 if mode != "all" else 1)
+    _, body = calls[0]
     assert set(body["questions"]) == {D, H, F, D + "_unique", H + "_unique", F + "_unique"}
     assert len({q["instructions"] for q in body["questions"].values()}) == 6
     submitted = body["state"]["fields"]
@@ -151,7 +153,11 @@ async def test_local_date_limits(monkeypatch, mode):
     result = await extract(monkeypatch, text,
                            decision_date="04.09.2026" if mode == "no_header" else "17.08.2026",
                            hearing_date=None if mode == "no_hearing" else "16.12.2026")
-    assert not calls
+    if mode == "no_header":
+        assert len(calls) == 2 and calls[0] == calls[1] and calls[0][1]["model"] == "deepseek/deepseek-v4.1-flash-1214"
+        assert result["case_number"]["value"] is None
+    else:
+        assert not calls
     assert result[D]["value"] is None and result[H]["value"] is None
     assert result[F]["value"] == "28.08.2026"
 
@@ -164,7 +170,7 @@ async def test_delivery(monkeypatch, tmp_path, mode):
     agent = agent_transport(monkeypatch, [rtk2_answer(creditor_name_quote=FILING[:-1],
                                                       creditor_application_date_quote=BASIS)])
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT.replace(FILING, BASIS))
-    assert len(agent) == len(calls) == 1
+    assert len(agent) == 1 and len(calls) == (2 if mode == "timeout" else 1)
     assert returned["validation_status"] == ("ok" if accepted else "errors")
     assert returned["human_review_required"] is not accepted
     assert returned["human_review_reason"] == (None if accepted else "rtk2_requires_review")
@@ -172,3 +178,62 @@ async def test_delivery(monkeypatch, tmp_path, mode):
         assert data[F]["value"] == ("28.08.2026" if accepted else None)
         assert data[D]["value"] == "04.09.2026"
     assert stored[F]["source"] == ("rtk2_jev" if accepted else "rtk2_evidence_guard")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proposed", [None, "19.11.2026", "14.10.2026"])
+async def test_unrelated_hearings(monkeypatch, tmp_path, proposed):
+    calls = decisions(monkeypatch, {H: score(1)})
+    agent = agent_transport(monkeypatch, [rtk2_answer(creditor_name_quote=FILING[:-1], hearing_date=proposed)])
+    ruling = SCHEDULE.replace("по требованию кредитора", "по отчёту управляющего")
+    text = TEXT.split("2. Требование")[0] + "2. " + ruling
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert len(agent) == 1 and not calls
+    assert returned["human_review_required"]
+    for data in (returned["fields"], sent["fields"], stored):
+        assert data[H]["value"] is None
+    assert stored[H]["validation_issue"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["valid", "timeout", "partial", "refusal", "error", "failed", "duplicate"])
+async def test_mixed_jev_retry(monkeypatch, second):
+    calls = []
+
+    def post(self, request):
+        calls.append(json.loads(request.content))
+        if len(calls) == 1 and second == "duplicate":
+            data = json.dumps({"answers": {k: score(.99) for k in calls[0]["questions"]}})
+            return httpx.Response(200, content=data.replace('"noul": 0.99', '"noul": 0, "noul": 0.99'))
+        if len(calls) == 1 and second in {"error", "failed"}:
+            bad = {"answers": {k: score(.99) for k in calls[0]["questions"]}}
+            bad.update({"error": "failed"} if second == "error" else {"status": "failed"})
+            return httpx.Response(200, json=bad)
+        if second in {"error", "failed", "duplicate"}:
+            answers = {k: score(0) for k in calls[0]["questions"]}
+        elif len(calls) == 1:
+            answers = {D: score(.9), D + "_unique": score(.95), H: score(0), H + "_unique": score(.9),
+                       F: score(True), F + "_unique": score(.99)}
+        elif second == "refusal":
+            return httpx.Response(200, json={"refusal": "private"})
+        elif second == "timeout":
+            raise httpx.ReadTimeout("offline")
+        else:
+            answers = {D: score(0), D + "_unique": score(.9), H: score(.9), H + "_unique": score(.9),
+                       F: score(.95)}
+            if second == "valid":
+                answers[F + "_unique"] = score(.91)
+        return httpx.Response(200, json={"answers": answers})
+
+    monkeypatch.setattr(llm_gateway, "_log_llm_call_to_mlflow", lambda **kwargs: None)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
+    result = await extract(monkeypatch, MULTI, creditor_application_date_quote=BASIS,
+                           decision_date="04.09.2026", hearing_date="14.10.2026")
+    assert len(calls) == 2 and calls[0] == calls[1]
+    if second in {"error", "failed", "duplicate"}:
+        assert all(result[key]["value"] is None for key in (F, D, H))
+        return
+    assert result[D]["value"] == "04.09.2026" and result[H]["value"] is None
+    assert result[F]["value"] == ("28.08.2026" if second == "valid" else None)
+    if second == "refusal":
+        assert review_requirement(1, profile_field_issues(result, "rtk2"))[0]

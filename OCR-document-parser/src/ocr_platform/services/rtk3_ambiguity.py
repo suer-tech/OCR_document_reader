@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
+from functools import wraps
 
 from ocr_platform.services import ambiguity_jev as jev
 from ocr_platform.services.rtk3_evidence import (
@@ -16,10 +18,34 @@ from ocr_platform.services.rtk3_evidence import (
 from ocr_platform.services.rtk3_regex_candidates import queue_candidates
 from ocr_platform.services.rtk3_requisites import contract_numbers
 
+# Only disputed components need a second opinion. Keep both rejected and
+# accepted answers inside one extraction, including its clarification steps.
+_decisions: ContextVar[dict | None] = ContextVar("rtk3_decisions", default=None)
+MAX_DECISIONS = 8
+
+
+def bounded_verification(extract):
+    @wraps(extract)
+    async def run(*args, **kwargs):
+        token = _decisions.set({})
+        try:
+            return await extract(*args, **kwargs)
+        finally:
+            _decisions.reset(token)
+    return run
+
 
 async def confirm(field, value, quote, target, config):
     candidate = jev.Candidate(field, value, quote, target)
-    return field in await jev.verify("rtk3", config, {field: candidate})
+    cache = _decisions.get()
+    if cache is None:
+        return field in await jev.verify("rtk3", config, {field: candidate})
+    if candidate not in cache:
+        if len(cache) >= MAX_DECISIONS or cache.get("unavailable"):
+            return False
+        answer = await jev.verify("rtk3", config, {field: candidate}, availability=cache)
+        cache[candidate] = field in answer
+    return cache[candidate]
 
 
 def _amounts(quote):

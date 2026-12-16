@@ -1459,7 +1459,12 @@ async def run_agent_extraction(
             verification = (profile_config or {}).get("models", {}).get("verification")
             if verification and not (recovery and recovery.error):
                 await verify_fields(guarded, pending_dates, verification, result.get("_raw_text") or text)
-            return guarded
+            result = guarded
+        if (profile_id in {"rtk", "rtk2"} and "case_number" in fields_config
+                and not (recovery and recovery.error)):
+            from ocr_platform.services.case_lookup import recover_case
+
+            await recover_case(result.get("_raw_text") or text, profile_id, result, llm_cfg)
         return result
     finally:
         _active_model.reset(token)
@@ -1500,11 +1505,9 @@ async def _run_agent_extraction_impl(
 
             results["case_number"] = case_field(text)
         elif pattern := fields_config["case_number"].get("regex_pattern"):
-            from ocr_platform.services.split_terms import repair_terms
+            from ocr_platform.services.case_lookup import rtk_case_field
 
-            match = re.search(pattern, repair_terms(text), re.IGNORECASE)
-            results["case_number"] = {"value": match.group(1) if match else None, "source": "regex",
-                                      "confidence": 1.0 if match else 0.0, "reasoning": "Regex match"}
+            results["case_number"] = rtk_case_field(text, pattern)
 
     _vision_model = (
         profile_config.get("models", {}).get("ocr", {}).get("model", _DEFAULT_VISION_MODEL)

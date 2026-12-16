@@ -16,6 +16,7 @@ from ocr_platform.services.llm_gateway import (
 )
 
 logger = get_logger(__name__)
+MAX_QUOTE = 1600
 _MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 
 
@@ -31,7 +32,7 @@ def _prepare(profile: str, item: Candidate):
     match, unique = QUESTIONS[profile, item.field]
     if not isinstance(item.quote, str) or not isinstance(item.target, str):
         return None
-    if not item.quote.strip() or len(item.quote) > 1600 or len(item.target) > 300:
+    if not item.quote.strip() or len(item.quote) > MAX_QUOTE or len(item.target) > 300:
         return None
     if profile == "rtk3" and item.field in {"priority_queue", "principal_debt", "financial_sanctions"} and not item.target:
         match = match.replace("по договору № target", "по текущему требованию")
@@ -58,14 +59,16 @@ def _prepare(profile: str, item: Candidate):
 
 
 async def verify(profile: str, config: dict, candidates: dict[str, Candidate], *,
-                 require_complete: bool = False) -> dict[str, float]:
+                 require_complete: bool = False, availability: dict | None = None) -> dict[str, float]:
     """Require every decision requested for a field, independently of other fields in the batch."""
     threshold = config.get("threshold")
     if (not isinstance(threshold, (float, int)) or isinstance(threshold, bool)
             or not .5 < threshold <= 1 or not config.get("model")):
         return {}
     accepted = {}
-    keys = list(candidates)
+    # Six candidates per batch. Do not let a long provider-generated list
+    # consume the worker deadline. Unchecked candidates remain unconfirmed.
+    keys = list(candidates)[:48]
     for start in range(0, len(keys), 6):
         fields, questions = {}, {}
         for key in keys[start:start + 6]:
@@ -92,10 +95,16 @@ async def verify(profile: str, config: dict, candidates: dict[str, Candidate], *
             )
         except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError) as exc:
             logger.warning("ambiguity_jev_failed", profile=profile, error=type(exc).__name__)
+            if availability is not None:
+                availability["unavailable"] = True
             break
         if not response or not isinstance(response.parsed, dict):
-            continue
+            if availability is not None:
+                availability["unavailable"] = True
+            break
         scores = decision_probabilities(response.parsed, list(questions))
+        if availability is not None and len(scores) != len(questions):
+            availability["unavailable"] = True
         if require_complete and (len(scores) != len(questions) or len(fields) != len(candidates)):
             return {}
         for key in fields:
@@ -104,4 +113,6 @@ async def verify(profile: str, config: dict, candidates: dict[str, Candidate], *
                 score = min(score, scores.get(key + "_unique", 0))
             if score >= threshold:
                 accepted[key] = score
+        if len(scores) != len(questions):
+            break
     return accepted

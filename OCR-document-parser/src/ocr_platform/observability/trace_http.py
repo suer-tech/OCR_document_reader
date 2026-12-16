@@ -42,7 +42,7 @@ def _metrics(body, model: str | None) -> dict:
     return result
 
 
-def _embedded_failure(body):
+def embedded_failure(body):
     """Check provider envelopes, never parse model-generated content as transport errors."""
     if not isinstance(body, dict):
         return None
@@ -68,7 +68,7 @@ def _embedded_failure(body):
 
 
 @contextmanager
-def exchange(service: str, request_body):
+def exchange(service: str, request_body, *, targeted=False):
     if not timeline.active():
         yield []
         return
@@ -95,9 +95,17 @@ def exchange(service: str, request_body):
             body = _payload(response.content)
             failure_info = None
             if service in ("ocr", "agent", "correction", "llm_gateway", "passport_vision") and status == 200:
-                failure_info = _embedded_failure(body)
+                failure_info = embedded_failure(body)
+            # For targeted refusals the gateway emits a single final quality
+            # signal with the retry count. Keep both rejected HTTP trace events.
+            separate_alert = failure_info
+            if targeted and failure_info and isinstance(body, dict):
+                from ocr_platform.services.model_json import refused_envelope
+
+                if refused_envelope(body):
+                    separate_alert = None
             timeline.event("response", "ok" if 200 <= status < 300 and not failure_info else "rejected",
-                           model=model, service=service, **(failure_info or {}),
+                           model=model, service=service, **(separate_alert or {}),
                            private={"body": body, "service": service}, http_status=status,
                            http_ms=round((perf_counter() - started) * 1000, 2), **_metrics(body, model))
         except Exception as exc:
@@ -105,14 +113,14 @@ def exchange(service: str, request_body):
             timeline.event("response", "missing")
 
 
-def instrument(client, service: str, *, asynchronous: bool = False):
+def instrument(client, service: str, *, asynchronous: bool = False, targeted=False):
     """Wrap send on this instance so SDK retries are visible, including timeouts."""
     if not timeline.active() or not hasattr(client, "send"):
         return client
     send = client.send
 
     def sync_send(request, *args, **kwargs):
-        with exchange(service, lambda: request.content) as result:
+        with exchange(service, lambda: request.content, targeted=targeted) as result:
             response = send(request, *args, **kwargs)
             result.append(response)
             return response

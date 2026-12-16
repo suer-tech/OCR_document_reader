@@ -16,6 +16,7 @@ from ocr_platform.services.court_regex_candidates import CourtCandidate, extract
 from ocr_platform.services.court_selective_llm import extract_court_llm_fields
 from ocr_platform.services.court_field_provenance import finalize_court_fields
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
+from ocr_platform.services.model_json import refusal_scope
 
 logger = get_logger(__name__)
 _DEPENDENCIES = {"early_report_deadline": ("next_session_date",),
@@ -41,6 +42,7 @@ def _threshold(config: dict, name: str) -> float:
     return float(value)
 
 
+@refusal_scope
 async def extract_court_regex_jev(
     text: str, profile_config: dict, *, document_id: str, pipeline_run_id: str,
 ) -> dict[str, dict]:
@@ -204,13 +206,27 @@ async def _extract_verified_court_fields(
         COURT_REGEX_JEV_FIELDS_COUNT.labels(field=name, status=status).inc()
     if fallback_fields:
         fallback_started = perf_counter()
-        extracted = await extract_court_llm_fields(text, fallback_fields, profile_config,
-                                                 document_id=document_id, pipeline_run_id=pipeline_run_id,
-                                                 reference_fields={name: {
-                                                     "value": proposals.fields[name].value,
-                                                     "source": "regex_jev",
-                                                 } for name in ("procedure_end_date", "next_session_date", "early_report_required")
-                                                     if name in accepted} or None)
+        from ocr_platform.services.case_lookup import CASE_MODEL
+
+        extracted = {}
+        others = {name: field for name, field in fallback_fields.items() if name != "case_number"}
+        if others:
+            references = {name: {"value": proposals.fields[name].value, "source": "regex_jev"}
+                          for name in ("procedure_end_date", "next_session_date", "early_report_required")
+                          if name in accepted}
+            extracted = await extract_court_llm_fields(
+                text, others, profile_config, document_id=document_id, pipeline_run_id=pipeline_run_id,
+                reference_fields=references or None,
+            )
+        if "case_number" in fallback_fields:
+            models = profile_config.get("models", {})
+            config = {**models.get("llm_extraction", {}), "model": CASE_MODEL, "provider": "router_ai"}
+            profile = {**profile_config, "models": {**models, "llm_extraction": config}}
+            answer = await extract_court_llm_fields(
+                text, {"case_number": fallback_fields["case_number"]}, profile,
+                document_id=document_id, pipeline_run_id=pipeline_run_id,
+            )
+            extracted["case_number"] = answer.get("case_number")
         COURT_REGEX_JEV_DURATION_SECONDS.labels(stage="llm").observe(perf_counter() - fallback_started)
         # Merge only requested fallback names; a provider cannot overwrite approval.
         for name in fallback_fields:

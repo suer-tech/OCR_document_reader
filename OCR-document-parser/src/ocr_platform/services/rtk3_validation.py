@@ -31,7 +31,9 @@ def rtk3_issues(fields: dict) -> list[ValidationIssue]:
         required = ["document_case_number", "case_number", "debtor_inn", "creditor", "creditor_inn",
                     "inclusion_date", "claims"]
         for name in required:
-            if value(name) in (None, "", []) and not fields.get(name, {}).get("external_data_required"):
+            info = fields.get(name) or {}
+            if (value(name) in (None, "", []) and not info.get("external_data_required")
+                    and not info.get("validation_issue")):
                 add(name, f"Не установлено обязательное значение РТК3: {name}.")
         for name in ["debtor_inn", "creditor_inn"]:
             if value(name) is None and fields.get(name, {}).get("external_data_required"):
