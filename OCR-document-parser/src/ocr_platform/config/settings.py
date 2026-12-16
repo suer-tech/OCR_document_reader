@@ -63,7 +63,7 @@ class Settings(BaseSettings):
 
     # Одна модель классификации для вызовов без конфигурации router.yaml.
     document_type_llm_provider: str = "router_ai"
-    document_type_llm_model: str = "anthropic/claude-sonnet-5.5"
+    document_type_llm_model: str = "google/gemini-4-argon"
 
     # Legacy-поля принимаются для совместимости, цепочки моделей не используются.
     llm_default_fallback_models: str = ""

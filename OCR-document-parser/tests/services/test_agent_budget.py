@@ -71,14 +71,14 @@ async def test_http_finalization_preserves_evidence_and_sends_no_tools():
             message = {"role": "assistant", "content": '{"inn":"1234567890"}'}
         return httpx.Response(200, json={
             "id": "canary", "object": "chat.completion", "created": 1,
-            "model": "anthropic/claude-sonnet-5.5",
+            "model": "google/gemini-4-argon",
             "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         })
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         client = AsyncOpenAI(api_key="test", base_url="https://router.invalid/v1", http_client=http)
-        model = ReasoningEffortOpenAIModel("anthropic/claude-sonnet-5.5", openai_client=client)
+        model = ReasoningEffortOpenAIModel("google/gemini-4-argon", openai_client=client)
         agent = BoundedAgent(model, result_type=Answer)
 
         @agent.tool_plain
@@ -159,7 +159,11 @@ async def test_combined_extraction_does_not_restart_exhausted_agent(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_claude_adapter_sends_supported_tool_choice_and_accepts_result():
+@pytest.mark.parametrize(("model_id", "choice", "parallel"), [
+    ("google/gemini-4-argon", "required", True),
+    ("anthropic/test-model", "auto", None),
+])
+async def test_adapter_sends_supported_tool_choice_and_accepts_result(model_id, choice, parallel):
     import json
     import httpx
     from openai import AsyncOpenAI
@@ -176,7 +180,7 @@ async def test_claude_adapter_sends_supported_tool_choice_and_accepts_result():
         sent.append(payload)
         return httpx.Response(200, json={
             "id": "canary", "object": "chat.completion", "created": 1,
-            "model": "anthropic/claude-sonnet-5.5",
+            "model": model_id,
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None, "tool_calls": [{
                     "id": "call", "type": "function", "function": {
@@ -190,11 +194,12 @@ async def test_claude_adapter_sends_supported_tool_choice_and_accepts_result():
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         client = AsyncOpenAI(api_key="test", base_url="https://router.invalid/v1", http_client=http)
         model = ReasoningEffortOpenAIModel(
-            "anthropic/claude-sonnet-5.5", reasoning_effort="low", openai_client=client,
+            model_id, reasoning_effort="low", openai_client=client,
         )
         result = await BoundedAgent(model, result_type=Answer).run("confirm")
     assert result.data.ok is True
     assert len(sent) == 1
-    assert sent[0]["tool_choice"] == "auto"
+    assert sent[0]["model"] == model_id
+    assert sent[0]["tool_choice"] == choice
     assert sent[0]["reasoning_effort"] == "low"
-    assert "parallel_tool_calls" not in sent[0]
+    assert sent[0].get("parallel_tool_calls") is parallel

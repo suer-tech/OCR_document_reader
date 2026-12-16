@@ -881,11 +881,11 @@ async def test_legacy_dispatch_uses_profile_model_and_one_gateway_call(monkeypat
     from ocr_platform.services.document_intel_service import simple_extract_fields
     profile = copy.deepcopy(load_profile("rtk3"))
     profile["extraction_mode"] = "evidence_components"
-    profile["models"]["llm_extraction"]["model"] = "anthropic/claude-sonnet-5.5"
+    profile["models"]["llm_extraction"]["model"] = "google/gemini-4-argon"
     fields = await simple_extract_fields(text, profile, "rtk3", "run", "doc")
     assert fields["total_claimed_amount"]["value"] == "227065.76"
     gateway.assert_called_once()
-    assert gateway.call_args.kwargs["models"] == ["anthropic/claude-sonnet-5.5"]
+    assert gateway.call_args.kwargs["models"] == ["google/gemini-4-argon"]
     assert gateway.call_args.kwargs["user_content"] == text
     assert gateway.call_args.kwargs["api_key"] == "test-router-key"
     assert gateway.call_args.kwargs["base_url"] == "https://router.invalid/v1"

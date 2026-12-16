@@ -17,12 +17,12 @@ without tool evidence, or an invalid final answer, remains terminal: fallbacks
 and worker retries must not restart the loop. Other transient failures retain
 the existing retry policy.
 
-All former Grok entries in pipeline configuration use
-`anthropic/claude-sonnet-5.5` through RouterAI. Passport Gemini profiles remain
+RTK, RTK-2 and document type detection use
+`google/gemini-4-argon` through RouterAI. Passport Gemini profiles remain
 unchanged. Confirm exact model availability through the RouterAI models endpoint.
 The PydanticAI 0.0.18 adapter overrides `agent_model` and constructs an
 `OpenAIAgentModel` subclass (not a request method on the parent model).
-Anthropic requests use `tool_choice=auto` and omit `parallel_tool_calls`:
+Only Anthropic-compatible requests use `tool_choice=auto` and omit `parallel_tool_calls`:
 forced tools were rejected by the RouterAI/Bedrock route in the live canary.
 
 PostgreSQL session advisory locks serialize `process_pipeline_run` by run ID.

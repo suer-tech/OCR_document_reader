@@ -1007,7 +1007,10 @@ def resolve_llm_model(profile_config: dict | None = None) -> "Model":
         return OpenCodeCLIModel(opencode_model)
 
 
-async def _correct_text_via_vision(storage_path: str, model: str = "google/gemini-2.5-flash-lite") -> str | None:
+_DEFAULT_VISION_MODEL = "google/gemini-3.5-flash-lite"
+
+
+async def _correct_text_via_vision(storage_path: str, model: str = _DEFAULT_VISION_MODEL) -> str | None:
     """Send PDF to vision model for text correction."""
     import base64
 
@@ -1493,9 +1496,9 @@ async def _run_agent_extraction_impl(
                                       "confidence": 1.0 if match else 0.0, "reasoning": "Regex match"}
 
     _vision_model = (
-        profile_config.get("models", {}).get("ocr", {}).get("model", "google/gemini-2.5-flash-lite")
+        profile_config.get("models", {}).get("ocr", {}).get("model", _DEFAULT_VISION_MODEL)
         if profile_config
-        else "google/gemini-2.5-flash-lite"
+        else _DEFAULT_VISION_MODEL
     )
 
     is_tax_document = False

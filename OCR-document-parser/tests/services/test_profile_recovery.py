@@ -139,12 +139,12 @@ async def test_agent_success(mode):
     async def extract():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             client = AsyncOpenAI(api_key="test", base_url="https://router.invalid/v1", http_client=http)
-            model = ReasoningEffortOpenAIModel("anthropic/claude-sonnet-5.5", openai_client=client)
+            model = ReasoningEffortOpenAIModel("google/gemini-4-argon", openai_client=client)
             result = await BoundedAgent(model, result_type=Result).run("extract")
             return result.data.model_dump()
 
     assert await extract() == {"amount": 0, "confirmed": False}
-    assert [r["model"] for r in calls] == ["anthropic/claude-sonnet-5.5"] + ([] if mode == "repair" else [BACKUP])
+    assert [r["model"] for r in calls] == ["google/gemini-4-argon"] + ([] if mode == "repair" else [BACKUP])
 
 
 @pytest.mark.asyncio
@@ -245,7 +245,7 @@ async def test_no_tool_replay_on_bad_result():
     async def extract():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             client = AsyncOpenAI(api_key="test", base_url="https://router.invalid/v1", http_client=http)
-            model = ReasoningEffortOpenAIModel("anthropic/claude-sonnet-5.5", openai_client=client)
+            model = ReasoningEffortOpenAIModel("google/gemini-4-argon", openai_client=client)
             agent = BoundedAgent(model, result_type=Result)
 
             @agent.tool_plain

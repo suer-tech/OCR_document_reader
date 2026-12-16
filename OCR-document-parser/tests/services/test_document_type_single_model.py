@@ -9,7 +9,7 @@ from ocr_platform.config.settings import Settings
 from ocr_platform.services import document_type_service as service
 
 
-MODEL = "anthropic/claude-sonnet-5.5"
+MODEL = "google/gemini-4-argon"
 
 
 def setup(monkeypatch, *, fails=False):

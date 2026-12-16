@@ -22,7 +22,7 @@ detection:
   min_confidence: 0.7
   llm:
     provider: router_ai
-    model: anthropic/claude-sonnet-5.5
+    model: google/gemini-4-argon
     temperature: 0.0
     timeout_seconds: 180.0
     reasoning_effort: low

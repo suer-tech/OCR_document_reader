@@ -2,7 +2,7 @@ RTK3 2.3: extraction, enrichment and training targets
 
 Scope
 -----
-The extractor/model is unchanged: RouterAI, anthropic/claude-sonnet-5.5.
+Current extraction model: RouterAI, google/gemini-4-argon.
 No JEV step, alternative model, database migration or automatic production
 reprocessing is introduced. Public field names and monetary formulas are retained.
 

@@ -24,9 +24,9 @@ def schema_fields(call):
     return set(call["response_schema"]["json_schema"]["schema"]["properties"])
 
 
-def test_failed_response_retries_only_configured_claude_even_with_legacy_fallbacks(monkeypatch):
+def test_failed_response_retries_only_configured_argon_even_with_legacy_fallbacks(monkeypatch):
     calls = []
-    model = "anthropic/claude-sonnet-5.5"
+    model = "google/gemini-4-argon"
 
     def provider(**kwargs):
         calls.append(kwargs)
@@ -57,7 +57,7 @@ def test_provider_failure_exhausts_same_model_then_requires_review(monkeypatch):
 
     monkeypatch.setattr(service, "call_llm_json_with_fallback", provider)
     monkeypatch.setattr(service, "get_field_instruction", lambda *args, **kwargs: kwargs.get("default", ""))
-    model = "anthropic/claude-sonnet-5.5"
+    model = "google/gemini-4-argon"
     result = asyncio.run(service.extract_court_llm_fields(
         "source", {"case_number": {"required": True}},
         {"models": {"llm_extraction": {"provider": "router_ai", "model": model,

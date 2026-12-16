@@ -331,7 +331,7 @@ llm_extraction:
 
 Все схемы всех профилей включают поле `has_text_distortions`. Если оно `true`, срабатывает vision-fallback:
 
-1. PDF-файл читается с диска по `storage_path` и отправляется в **router_ai / google/gemini-2.5-flash-lite** через OpenAI-compatible vision API
+1. PDF-файл читается с диска по `storage_path` и отправляется в **router_ai / google/gemini-3.5-flash-lite** через OpenAI-compatible vision API
 2. Gemini возвращает исправленный текст документа
 3. Все поля извлекаются заново из исправленного текста через **router_ai / deepseek/deepseek-v4-flash** (полный перезапуск экстракции)
 4. Исправленный текст сохраняется в БД (обновляется `TextVersion`)
