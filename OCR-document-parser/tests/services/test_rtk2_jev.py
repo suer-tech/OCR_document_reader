@@ -11,7 +11,7 @@ from ocr_platform.services.validation_service import (
     review_requirement,
 )
 from test_profile_recovery import agent_transport, rtk2_answer
-from test_rtk2_contract import FILING, TEXT, worker_result
+from test_rtk2_contract import DUTY, FILING, TEXT, worker_result
 
 F = "creditor_application_date"
 D = "decision_date"
@@ -143,11 +143,11 @@ async def test_creditor_before_date_and_independent_review(monkeypatch, mode):
 
     from ocr_platform.services.rtk2_jev import verify_fields
     from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results
-    from test_rtk2_contract import DUTY, fields
+    from test_rtk2_contract import fields
 
     result = fields()
     name = result["creditor_name"]["value"]
-    duty = "Предложить должнику и финансовому управляющему представить отзыв на требование."
+    duty = "Предложить должнику и финансовому управляющему при необходимости представить отзыв на требование."
     text = TEXT.replace(FILING, FILING.replace("обратилось", "Лист 2 Дело № А71-8761/2026 обратилось")).replace(DUTY, duty)
     if mode == "incoming":
         receipt = "Заявление зарегистрировано 28.08.2026."
@@ -185,6 +185,49 @@ async def test_creditor_before_date_and_independent_review(monkeypatch, mode):
         assert not profile_field_issues(result, "rtk2")
     else:
         assert review_requirement(1, profile_field_issues(result, "rtk2"))[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [
+    pytest.param("Предложить лицам, участвующим в деле, в срок до 14.11.2026 представить: "
+                 "заявителю: документы в обоснование требований (при наличии); "
+                 "финансовому управляющему и должнику: письменный отзыв на заявление, "
+                 "при согласии с требованиями – представить заявление в суд.", id="joint"),
+    pytest.param("В целях подготовки к рассмотрению предложить представить в суд: "
+                 "заявителю - расчёт, Лист 2 Дело № А71-8761/2026 должнику – отзыв на заявленные требования; "
+                 "финансовому управляющему – отзыв на заявленные требования.", id="separate"),
+])
+async def test_addressed_review_delivery(monkeypatch, tmp_path, order):
+    calls = decisions(monkeypatch, "timeout")
+    answer = rtk2_answer(creditor_name_quote=FILING[:-1], review_required_quote=order.split("Лист")[0])
+    agent = agent_transport(monkeypatch, [answer])
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT.replace(DUTY, order))
+    assert len(agent) == 1 and not calls
+    assert returned["validation_status"] == "ok" and not returned["validation_issues"]
+    assert returned["human_review_required"] is False
+    for data in (returned["fields"], sent["fields"], stored):
+        assert data["review_required"]["value"] is True
+        assert data[F]["value"] == "28.08.2026"
+    assert stored["review_required"]["source"] == "resolutive_part"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_review_question(monkeypatch, accepted):
+    order = "Предложить должнику при необходимости представить отзыв на требование."
+    text = TEXT.replace(DUTY, order)
+    key = "review_required"
+    calls = decisions(monkeypatch, {key: score(.9 if accepted else .2)})
+    result = await extract(monkeypatch, text, review_required_quote=order)
+    assert len(calls) == 1
+    body = calls[0][1]
+    assert body["state"] == {"document": text, "fields": {key: {"value": True}}}
+    for name in (key, key + "_unique"):
+        instructions = body["questions"][name]["instructions"]
+        assert "предложить" in instructions and "адресат" in instructions
+    assert "при согласии" in body["questions"][key + "_unique"]["instructions"]
+    assert result[key]["value"] is (True if accepted else None)
+    assert review_requirement(1, profile_field_issues(result, "rtk2"))[0] is not accepted
 
 
 @pytest.mark.asyncio

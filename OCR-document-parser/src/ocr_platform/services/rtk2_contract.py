@@ -25,10 +25,19 @@ _SCHEDULE = re.compile(
     r"(?:назначить|назначено|состоится))[^.;]{0,100}?\bна\s*", re.I,
 )
 _RECIPIENT = re.compile(r"\b(?:должник[ау]?|(?:финансов\w*|арбитражн\w*)\s+управляющ\w*)\b", re.I)
-_SUBMIT = re.compile(r"\b(?:представить|предоставить|направить)\b", re.I)
+_SUBMISSION = r"(?:представить|предоставить|направить)"
+_SUBMIT = re.compile(rf"\b{_SUBMISSION}\b", re.I)
 _REVIEW = re.compile(r"\b(?:отзыв\w*|возражени\w*|пояснени\w*)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:вправе|могут|может|при\s+наличии|при\s+необходимости)\b", re.I)
-_UNCERTAIN = re.compile(r"\b(?:предложить|при\s+условии|в\s+случае|если|при\s+наличии|при\s+необходимости)\b", re.I)
+_PROPOSE = re.compile(r"\bпредложить\b", re.I)
+_CONDITION = re.compile(
+    r"\b(?:при\s+(?:условии|(?:их\s+|его\s+)?наличии|необходимости|несогласии)|в\s+случае|если|только\s+при)\b", re.I,
+)
+_ADDRESSEE = r"(?:должнику|(?:финансовому|арбитражному)\s+управляющему)"
+_REVIEW_TARGET = rf"\b{_ADDRESSEE}(?:\s+и\s+{_ADDRESSEE})?"
+_REVIEW_NOUN = r"(?:письменный\s+|мотивированный\s+)*отзыв\b"
+_DIRECT_REVIEW = re.compile(rf"\s+{_REVIEW_TARGET}\s+{_SUBMISSION}\s+{_REVIEW_NOUN}", re.I)
+_LIST_REVIEW = re.compile(rf"{_REVIEW_TARGET}\s*[:–—-]\s*{_REVIEW_NOUN}", re.I)
 _NEGATED = re.compile(r"\b(?:не\s+(?:обязан\w*|требуется|представлять|предоставлять|направлять))\b", re.I)
 _INCOMING = re.compile(
     r"\b(?:вх\.?|входящ\w*|зарегистрир\w*|регистрац\w*|поступ(?:ил|лен|ивш|ающ|ает)\w*|получен\w*)\b",
@@ -69,6 +78,9 @@ review_required is true ONLY for a direct court obligation on the debtor or
 financial/arbitration manager to submit a review, objections to this claim, or
 explanations that replace a review. General rights ('вправе'), service phrases
 ('отзывы могут быть представлены') and historical obligations are not duties.
+An explicit 'предложить' to the debtor or manager to submit a review counts
+as true, including a named entry under 'предложить представить:'. Apply each
+condition only to the instruction and recipient it qualifies.
 Return false when there is no duty, null when ambiguous. For every non-null
 creditor_name and creditor_application_date provide a verbatim evidence quote
 in <field>_quote; the filing quote must name this creditor and the filing action.
@@ -165,6 +177,21 @@ def _ambiguous_date(pending: dict | None, key: str, info: dict, dates: set, quot
     value = date_value(raw)
     if value in dates and DATE.fullmatch(compact(raw)):
         pending[key] = {"value": value, "quote": quote, **context}
+
+
+def _addressed_review(clause: str, proposal: re.Match) -> bool:
+    """Bind the requested review to its addressee, not another party in the list."""
+    lead, colon, items = clause.partition(":")
+    if _CONDITION.search(lead) or _OPTIONAL.search(lead):
+        return False
+    if _DIRECT_REVIEW.match(clause, proposal.end()):
+        return not (_CONDITION.search(items) or _OPTIONAL.search(items))
+    # A condition on the applicant's preceding documents does not govern
+    # a separate instruction to the debtor or manager.
+    if not colon or not _SUBMIT.search(lead, proposal.end()):
+        return False
+    return any(_LIST_REVIEW.search(item) and not (_CONDITION.search(item) or _OPTIONAL.search(item))
+               for item in items.split(";"))
 
 
 def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
@@ -296,7 +323,10 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
                 continue
             if not (_RECIPIENT.search(clause) and _SUBMIT.search(clause)) or _NEGATED.search(clause):
                 continue
-            if _UNCERTAIN.search(clause):
+            proposal = _PROPOSE.search(clause)
+            if proposal and headings and _addressed_review(clause, proposal):
+                duties.append(clause)
+            elif proposal or _CONDITION.search(clause):
                 ambiguous.append(clause)
             elif _OPTIONAL.search(clause):
                 continue
