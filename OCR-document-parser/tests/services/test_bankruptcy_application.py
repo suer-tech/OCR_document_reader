@@ -419,3 +419,29 @@ def test_scan_routes_directly_to_argon_and_ignores_cached_text(local_api, monkey
     result = client.get(f'/documents/{ids["document_id"]}/result').json()
     assert result["human_review_reason"] == app.REVIEW_CODE
     assert worker._trigger_webhook_safely.await_args.args[1]["status"] == "done"
+
+
+def test_jev_refusal_persists_to_get_and_webhook(local_api, monkeypatch):
+    from ocr_platform.storage import models
+    import test_bankruptcy_application_llm as f
+
+    client, worker, sessions = local_api
+    monkeypatch.setattr(f.llm, "call_llm_json_with_fallback", lambda **kw: f.answer(kw))
+    monkeypatch.setattr(f.jev, "call_llm_json_with_fallback", lambda **kw: f.jev_reply(kw, .599))
+    response = client.post("/documents/ingest", json={
+        "source_type": "external", "document_type": app.PROFILE_ID, "content_type": "docx",
+        "content_base64": base64.b64encode(docx_bytes(f.NOLABEL_TEXT)).decode(),
+        "webhook_url": "https://callback.invalid/ocr",
+    })
+    assert response.status_code == 202
+    ids = response.json()
+    asyncio.run(worker._process_pipeline_run_impl(ids["pipeline_run_id"]))
+    data = client.get(f'/documents/{ids["document_id"]}/result').json()
+    sent = worker._trigger_webhook_safely.await_args.args[1]
+    assert data["human_review_required"] is sent["human_review_required"] is True
+    assert data["validation_status"] == sent["validation_status"] == "errors"
+    assert data["validation_issues"] == sent["validation_issues"]
+    assert any(issue["field_name"] == "debtor_header" for issue in data["validation_issues"])
+    with sessions() as session:
+        saved = session.query(models.StructuredVersion).one().data
+        assert saved["passport_number"]["identity_verification"]["status"] == "rejected"

@@ -5,13 +5,13 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine, text
 
 from admin_ops import review_store
-from admin_ops.incident_text import incident
+from admin_ops.incident_text import MODEL_ROUTES, incident
 
 logger = logging.getLogger(__name__)
 DOCUMENT_TYPES = {
@@ -40,8 +40,7 @@ def format_event(row, zone):
     kind, _, reason = attr("route").partition("_")
     start = row["started_at"] or row["received"]
     elapsed = (row["detected"] - start).total_seconds()
-    if row.get("route") in {"gateway_failed", "exhausted", "recovered",
-                              "vision_failed", "empty_result", "all_rejected", "required_rejected"}:
+    if row.get("route") in MODEL_ROUTES | {"vision_failed", "empty_result", "all_rejected", "required_rejected"}:
         header = incident(row) + f"{stamp('detected')} ({zone}) · этап {attr('service')}\n"
     elif row.get("route") == "model_http200":
         model = row.get("model")
@@ -66,7 +65,7 @@ def format_event(row, zone):
         f"Источник {attr('source_type')} · статус {attr('status')}\n"
         f"Поступил {stamp('received')} · старт {stamp('started_at')}\n"
         f"До события {elapsed:.1f} с · завершён {stamp('finished_at')}\n"
-        f"Попытка с нуля {attr('attempt')} · повторов {attr('retry_count')}\n"
+        f"Попытка воркера (с 0) {attr('attempt')} · повторов задания {attr('retry_count')}\n"
         f"document_id: {attr('document_id')}\npipeline_run_id: {attr('pipeline_run_id')}\n"
         f"ingest_id: {attr('ingest_id')} · external_id (UUID): {attr('external_id')}\n"
         f"event_id: {attr('event_id')} · запись {attr('row_id')}\n"
@@ -74,6 +73,32 @@ def format_event(row, zone):
         f"Воркер {attr('worker')} · ревизия {attr('revision')}\n"
         f"/trace {attr('pipeline_run_id')}"
     )
+
+
+def quality_notifications(rows, now):
+    """Match only the same delivery. Never notify or allocate a tag for a summary."""
+    summaries = {(r["pipeline_run_id"], r["delivery_id"]): r for r in rows
+                 if r["route"] == "result_summary" and r.get("delivery_id")}
+    alerts = []
+    for row in rows:
+        if row["route"] == "result_summary":
+            continue
+        if row["route"] in MODEL_ROUTES:
+            summary = summaries.get((row["pipeline_run_id"], row.get("delivery_id")))
+            if summary:
+                # ops_quality_signals exposes payload.count as pages for every route.
+                row = dict(row, result_total=summary["pages"], result_filled=summary["populated_after"],
+                           missing_required=summary["names"], result_review=summary["review"])
+            elif row["status"] != "failed":
+                # Trace publication follows the commit. Allow a short grace period,
+                # bounded even if the worker dies or runs an older version.
+                until = row["detected"] + timedelta(seconds=60)
+                if row.get("finished_at"):
+                    until = min(until, row["finished_at"] + timedelta(seconds=4))
+                if now < until:
+                    continue
+        alerts.append(row)
+    return alerts
 
 
 def fetch(engine, *, model_errors=False, quality=False):
@@ -85,7 +110,9 @@ def fetch(engine, *, model_errors=False, quality=False):
         if quality:
             query = """SELECT * FROM ops_quality_signals
                        WHERE route IN ('gateway_failed','exhausted','recovered','vision_failed','all_rejected',
-                                       'required_rejected','empty_result') ORDER BY detected"""
+                                       'required_rejected','empty_result','result_summary') ORDER BY detected"""
+            rows = conn.execute(text(query)).mappings().all()
+            return quality_notifications(rows, datetime.now(timezone.utc).replace(tzinfo=None))
         return conn.execute(text(query)).mappings().all()
 
 

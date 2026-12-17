@@ -3,7 +3,7 @@ document_type: bankruptcy_application
 name: "Заявление на банкротство"
 description: "Паспортные данные должника и адрес регистрации из шапки заявления"
 extraction_mode: llm_header
-version: "2.2"
+version: "2.3"
 applicable_sources: [crm, email, portal, external, other]
 
 models:
@@ -16,6 +16,11 @@ models:
     temperature: 0.0
     timeout_seconds: 180.0
     reasoning_effort: low
+  verification:
+    provider: router_ai
+    model: typesafe/jev-1.14
+    timeout_seconds: 40.0
+    threshold: 0.6
 
 thresholds:
   technical_quality_min: 0.6

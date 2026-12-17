@@ -55,6 +55,87 @@ def build(payload, text):
     return service.build_fields(service.CompletionEvidence.model_validate(payload), text, "test-model")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heading", ["ОП Р ЕД Е ЛИ Л:", "РЕШИЛ:", "РЕШИЛ: 1.", "ОПРЕДЕЛИЛ: 1)"])
+async def test_current_heading_is_part_of_act_evidence(monkeypatch, heading):
+    text = f"{HEADER}\n{HISTORY}\n{heading}\n{START}\n{RELEASE}\n{MANAGER}\n{END}"
+    parsed = evidence(document_is_completion_act=fact(True, heading + " " + START, "resolutive_part"))
+    gateway = MagicMock(return_value=SimpleNamespace(parsed=parsed, winner_model="test"))
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+    monkeypatch.setattr(service.jev, "call_llm_json_with_fallback", lambda **kw: pytest.fail("unexpected JEV"))
+    result = await service.extract_fields(text, router.load_profile(service.PROFILE), document_id="d", pipeline_run_id="r")
+    assert gateway.call_count == 1
+    assert result["document_is_completion_act"]["value"] is True
+    assert result["debt_release_status"]["value"] == "applies"
+    assert result["resolutive_part_text"]["value"].startswith(START)
+    assert not profile_field_issues(result, service.PROFILE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["accept", "reject", "partial", "timeout", "retry", "false", "reject_patch", "accept_patch", "review", "blank_review"])
+async def test_act_jev_recomputes_outcome(monkeypatch, mode):
+    text = f"{HEADER}\n{HISTORY}\nОПРЕДЕЛИЛ:\n{START}\n{RELEASE}\n{MANAGER}\n{END}"
+    key = "document_is_completion_act"
+    flag = mode != "false"
+    parsed = evidence(document_is_completion_act=fact(flag, "РЕШИЛ: " + START, "resolutive_part"))
+    if mode == "blank_review":
+        parsed[key]["review_reason"] = "   "
+    if mode == "review":
+        parsed[key]["review_reason"] = "Нужна сверка вида акта."
+    if not flag:
+        parsed["completion_result"] = fact("not_completed", START, "resolutive_part")
+    replies = [SimpleNamespace(parsed=parsed, winner_model="test")]
+    if mode == "accept_patch":
+        parsed.update(resolutive_part_text=fact(), completion_result=fact("completed", START, "document"),
+                      completed_procedure_type=fact("realization", START, "document"))
+        replies.append(SimpleNamespace(parsed={"resolutive_part_text": evidence()["resolutive_part_text"]},
+                                       winner_model="retry"))
+    if mode == "reject_patch":
+        parsed.update(evidence(resolutive_part_text=fact()))
+        patch = {key: evidence()[key] for key in ("completion_result", "resolutive_part_text")}
+        replies.append(SimpleNamespace(parsed=patch, winner_model="retry"))
+    if mode == "retry":
+        replies.append(SimpleNamespace(parsed={"judicial_act_date": parsed["judicial_act_date"]}, winner_model="retry"))
+        parsed["judicial_act_date"] = fact()
+    gateway = MagicMock(side_effect=replies)
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
+
+    def judge(**kw):
+        assert kw["decisions_state"] == {"document": text, "fields": {key: {"value": flag}}}
+        assert kw["user_content"] == ""
+        if mode == "timeout":
+            raise TimeoutError
+        answers = {key: {"type": "noul", "noul": .95}}
+        if mode != "partial":
+            answers[key + "_unique"] = {"type": "noul", "noul": .59 if mode.startswith("reject") else .6}
+        return SimpleNamespace(parsed={"answers": answers})
+
+    check = MagicMock(side_effect=judge)
+    monkeypatch.setattr(service.jev, "call_llm_json_with_fallback", check)
+    result = await service.extract_fields(text, router.load_profile(service.PROFILE), document_id="d", pipeline_run_id="r")
+    assert check.call_count == 1 and gateway.call_count == len(replies)
+    issues = profile_field_issues(result, service.PROFILE)
+    if mode == "accept_patch":
+        assert result["resolutive_part_text"]["value"].startswith(START)
+        assert result["debt_release_status"]["model"] == "test"
+    if mode in {"accept", "retry", "false", "accept_patch", "review", "blank_review"}:
+        assert result[key]["value"] is flag and result[key]["confidence"] == .6
+        assert result[key]["evidence"] == "" and result[key]["extraction_method"] == "jev"
+        assert result["debt_release_status"]["value"] == ("applies" if flag else None)
+        if mode == "review":
+            assert result[key]["validation_issue"] == parsed[key]["review_reason"]
+            assert key in {issue.field_name for issue in issues}
+            assert review_requirement(1, issues)[0]
+        else:
+            assert not issues
+    else:
+        if mode == "reject_patch":
+            assert result["resolutive_part_text"]["value"].startswith(START)
+        assert result[key]["value"] is None and result["debt_release_status"]["value"] is None
+        assert {key, "completion_result", "debt_release_status"} <= {i.field_name for i in issues}
+        assert review_requirement(1, issues)[0]
+
+
 def test_llm_choice_and_disputed_values_require_source_evidence():
     text = f"{HEADER}\n{HISTORY}\nОПРЕДЕЛИЛ:\n{START}\n{RELEASE}\n{MANAGER}\n{END}"
     accepted = build(evidence(), text)
@@ -207,7 +288,7 @@ def test_completion_is_explicit_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_missing_date", [False, True, "manual", "no_case", "foreign"])
+@pytest.mark.parametrize("retry_missing_date", [False, True, "manual", "no_case", "foreign", "jev", "rejected"])
 async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_path, retry_missing_date):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
@@ -226,6 +307,11 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
         monkeypatch.setattr(worker, name, MagicMock())
     first = evidence()
     responses = [SimpleNamespace(parsed=first, winner_model="test-model")]
+    if retry_missing_date in {"jev", "rejected"}:
+        first["document_is_completion_act"]["quote"] = "Неточная цитата"
+        score = .9 if retry_missing_date == "jev" else .1
+        monkeypatch.setattr(service.jev, "call_llm_json_with_fallback", lambda **kw: SimpleNamespace(
+            parsed={"answers": {k: {"type": "noul", "noul": score} for k in kw["decisions_questions"]}}))
     if retry_missing_date == "manual":
         responses = [None, SimpleNamespace(parsed={}, winner_model="deepseek/deepseek-v4.1-flash-1214")]
     elif retry_missing_date in {"no_case", "foreign"}:
@@ -234,7 +320,7 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
         responses.append(None if retry_missing_date == "no_case" else SimpleNamespace(
             parsed={"case_number_raw": other}, winner_model="deepseek/deepseek-v4.1-flash-1214",
         ))
-    elif retry_missing_date:
+    elif retry_missing_date is True:
         responses.append(SimpleNamespace(parsed={"judicial_act_date": first["judicial_act_date"]},
                                          winner_model="test-model"))
         first["judicial_act_date"] = fact()
@@ -251,7 +337,7 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
                                            status="queued", webhook_url="https://callback.invalid"))
             session.commit()
         await worker._process_pipeline_run_impl("completion-run")
-        assert gateway.call_count == (2 if retry_missing_date else 1)
+        assert gateway.call_count == len(responses)
         inputs = [call.kwargs["user_content"] for call in gateway.call_args_list]
         if retry_missing_date in {"foreign", "no_case"}:
             assert inputs[0] == source and inputs[1].strip() == f"{HEADER}\n{HISTORY}"
@@ -269,6 +355,16 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
             response = client.get("/documents/completion-doc/result")
         assert response.status_code == 200
         payload = response.json()
+        if retry_missing_date in {"jev", "rejected"}:
+            sent = webhook.await_args.args[1]
+            assert sent["fields"] == payload["fields"]
+            assert sent["human_review_required"] == payload["human_review_required"] == (retry_missing_date == "rejected")
+            with sessions() as session:
+                stored = session.query(models.StructuredVersion).one().data
+                assert stored["document_is_completion_act"]["value"] is (True if retry_missing_date == "jev" else None)
+            if retry_missing_date == "rejected":
+                assert payload["validation_status"] == "errors" and payload["fields"]["debt_release_status"]["value"] is None
+                return
         if retry_missing_date == "manual":
             await worker._process_pipeline_run_impl("completion-run")
             assert gateway.call_count == 2

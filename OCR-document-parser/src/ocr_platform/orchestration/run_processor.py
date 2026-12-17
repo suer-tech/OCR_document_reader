@@ -578,7 +578,8 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 run.last_error = None
             session.commit()
 
-        timeline.snapshot("committed", fields)
+        human_review_required, human_review_reason = validation_service.review_requirement(overall, validation_issues)
+        timeline.snapshot("committed", fields, review_required=human_review_required)
         timeline.event("final_text", private={"text": saved_text})
         elapsed = perf_counter() - start
         observe_pipeline_latency(profile_id, elapsed)
@@ -699,10 +700,6 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
         )
 
         if webhook_url:
-            human_review_required, human_review_reason = validation_service.review_requirement(
-                overall, validation_issues,
-            )
-
             webhook_payload = {
                 "event": "pipeline_completed",
                 "document_id": document_id,

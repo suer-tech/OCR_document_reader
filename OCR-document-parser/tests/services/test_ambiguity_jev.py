@@ -49,7 +49,8 @@ def decisions(monkeypatch):
 @pytest.mark.parametrize("profile,field", sorted(jev.QUESTIONS))
 async def test_required_questions(monkeypatch, profile, field):
     value = {"procedure_type": "РИ", "creditor_application_date": "01.03.2026",
-             "early_report_required": False}.get(field, "10")
+             "early_report_required": False, "document_is_completion_act": True,
+             "review_required": False}.get(field, "10")
     item = jev.Candidate(field, value, "Синтетическая запись 10 и 20", "Лот")
     single = (profile, field) in SINGLE_FIELDS
     answers = {}
@@ -64,15 +65,16 @@ async def test_required_questions(monkeypatch, profile, field):
         return SimpleNamespace(parsed={"answers": answers})
 
     monkeypatch.setattr(jev, "call_llm_json_with_fallback", answer)
-    assert await jev.verify(profile, CONFIG, {"a": item}) == {}
+    opts = {"document": "Синтетический документ"} if (profile, field) in jev.DOCUMENT_FIELDS else {}
+    assert await jev.verify(profile, CONFIG, {"a": item}, **opts) == {}
     answers["a"] = {"type": "noul", "noul": .6}
-    assert await jev.verify(profile, CONFIG, {"a": item}) == ({"a": .6} if single else {})
+    assert await jev.verify(profile, CONFIG, {"a": item}, **opts) == ({"a": .6} if single else {})
     for a, b in [(.99, .59), (.59, .99), (.6, .9), (.9, True), (True, .95)]:
         answers.update(a={"type": "noul", "noul": a}, a_unique={"type": "noul", "noul": b})
         score = a if single else min(a, b)
         valid = not isinstance(a, bool) and (single or not isinstance(b, bool))
         expected = {"a": score} if valid and score >= .6 else {}
-        assert await jev.verify(profile, CONFIG, {"a": item}) == expected
+        assert await jev.verify(profile, CONFIG, {"a": item}, **opts) == expected
 
 
 @pytest.mark.asyncio

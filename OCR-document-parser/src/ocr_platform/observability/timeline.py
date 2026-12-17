@@ -167,6 +167,8 @@ def event(name: str, status: str = "ok", *, private=None, span_id=None, **metric
             if type(code) is int or (isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", code)):
                 payload["provider_code"] = code
         if name == "quality_signal":
+            if status in {"exhausted", "gateway_failed", "recovered"}:
+                context.diagnostics.has_model_incident = True
             for key in ("service", "model", "primary", "codes", "names", "before", "after", "review"):
                 if metrics.get(key) is not None:
                     payload[key] = metrics[key]
@@ -186,6 +188,10 @@ def event(name: str, status: str = "ok", *, private=None, span_id=None, **metric
             signal = context.diagnostics.observe(name, private)
             if signal:
                 event("quality_signal", signal.pop("outcome"), **signal)
+            if name == "fields" and private.get("reason") == "committed":
+                summary = context.diagnostics.result_summary(private["fields"], metrics.get("review_required"))
+                if summary:
+                    event("quality_signal", "result_summary", **summary)
         log.info("trace_event", pipeline_run_id=context.run, document_id=context.document,
                  step=name, status=status, attempt=context.attempt, event_id=event_id)
     except Exception as exc:
@@ -219,6 +225,6 @@ def stage(name: str, **params):
               private=details)
 
 
-def snapshot(reason: str, fields: dict) -> None:
+def snapshot(reason: str, fields: dict, *, review_required: bool | None = None) -> None:
     if active():
-        event("fields", private={"reason": reason, "fields": fields})
+        event("fields", private={"reason": reason, "fields": fields}, review_required=review_required)

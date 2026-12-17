@@ -31,6 +31,8 @@ from ocr_platform.services.split_terms import literal_pattern, repair_terms
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 PROFILE = "procedure_completion"
+ACT_FLAG = "document_is_completion_act"
+UNSUPPORTED_QUOTE = "Значение не подтверждено дословной цитатой из указанной части акта."
 PROMPT_VERSION = "procedure_completion_v2"
 REVIEW_CODE = "procedure_completion_requires_review"
 TRANSITION = "completed_and_realization_started"
@@ -255,6 +257,29 @@ def _operative_text(text: str, span: Span) -> str | None:
     return text[start.start():end.end()]
 
 
+def _includes_current_heading(text: str, operative: str, quote: str) -> bool:
+    """Allow the heading only immediately before the current operative span."""
+    prefix = OPERATIVE_LINE.match(quote)
+    if not prefix or not operative:
+        return False
+    before = text[:text.index(operative)]
+    headings = list(OPERATIVE_LINE.finditer(before))
+    if not headings:
+        return False
+    gap = before[headings[-1].end():]
+    if not re.fullmatch(r"\s*(?:\d+[.)]\s*)?", gap):
+        return False
+    def heading(value: str) -> str:
+        return re.sub(r"\s+", "", value).casefold()
+    body = quote[prefix.end():].strip()
+    if gap.strip():
+        if not body.startswith(gap.strip()):
+            return False
+        body = body[len(gap.strip()):].strip()
+    return (heading(prefix[0]) == heading(headings[-1][0]) and bool(body)
+            and bool(re.match(literal_pattern(body), operative)))
+
+
 def _date_supported(value: str, quote: str) -> bool:
     quote = repair_terms(quote)
     try:
@@ -377,8 +402,11 @@ def _fact_output(name: str, fact: Fact, text: str, operative: str | None, model:
 
     source_text = operative if fact.source == "resolutive_part" else text
     literal = _literal(source_text or "", quote)
+    if (name == ACT_FLAG and fact.source == "resolutive_part" and not literal
+            and _includes_current_heading(text, operative or "", quote)):
+        return output
     if not fact.source or not literal:
-        _invalidate(output, "Значение не подтверждено дословной цитатой из указанной части акта.")
+        _invalidate(output, UNSUPPORTED_QUOTE)
     elif name in ACT_DATE_FIELDS and fact.source != "header":
         _invalidate(output, "Дата текущего судебного акта должна быть подтверждена его шапкой.")
     elif name == "debt_release_text" and fact.source != "resolutive_part":
@@ -440,13 +468,27 @@ def _finalize_outcome(fields: dict, evidence: CompletionEvidence, text: str, ope
                           reasoning="Отсутствие соглашения нельзя подтвердить без полного акта.")
 
 
-def build_fields(evidence: CompletionEvidence, text: str, model: str) -> dict:
+def build_fields(evidence: CompletionEvidence, text: str, model: str, *,
+                 act_decision: tuple[bool, float | None] | None = None) -> dict:
     span = evidence.resolutive_part_text.value
     operative = _operative_text(text, span) if span else None
     fields = {
         name: _fact_output(name, getattr(evidence, name), text, operative, model)
         for name in CompletionEvidence.model_fields if name not in INTERNAL_FIELDS
     }
+    flag = fields[ACT_FLAG]
+    if act_decision and act_decision[1] is None:
+        # A patch can supply new span boundaries, never override a failed check.
+        _invalidate(flag, UNSUPPORTED_QUOTE)
+    elif (act_decision and flag.get("validation_issue") == UNSUPPORTED_QUOTE
+            and flag["model_value"] is act_decision[0]):
+        flag.update(value=act_decision[0], confidence=act_decision[1], source="document",
+                    extraction_method="jev", evidence="",
+                    reasoning="JEV подтвердил признак завершения по полному тексту текущего акта.")
+        flag.pop("validation_issue")
+        review = (evidence.document_is_completion_act.review_reason or "").strip()
+        if review:
+            flag["validation_issue"] = review
     _finalize_outcome(fields, evidence, text, operative)
     raw = fields["case_number_raw"]
     fields["case_number"] = {**raw, "value": normalize_case(raw["value"])[1]}
@@ -504,6 +546,7 @@ def _manual_review(fields: dict, reason: str) -> dict:
 
 def _validate_reply(
     result: LlmJsonResult, schema: type[BaseModel], data: dict | None, fields: dict, text: str,
+    act_decision: tuple[bool, float | None] | None = None,
 ) -> tuple[dict | None, dict | None, str | None, str | None]:
     try:
         patch = schema.model_validate(result.parsed).model_dump()
@@ -515,11 +558,18 @@ def _validate_reply(
         name = next(iter(error["loc"]), None)
         target = name if name in schema.model_fields else "ответ"
         return None, None, "invalid_schema", f"нарушена схема JSON ({target}, {error['type']}, ошибок: {exc.error_count()})"
-    candidate = build_fields(evidence, text, result.winner_model)
+    candidate = build_fields(evidence, text, result.winner_model, act_decision=act_decision)
     if all(empty_value(item["value"]) for item in candidate.values()):
         return None, None, "empty_fields", "ни одно поле не подтверждено"
     for name, old in fields.items():
         if name == "case_number_raw" and not fields["case_number"]["value"] and candidate["case_number"]["value"]:
+            continue
+        # A synthetic absence is not a confirmed release decision. A span
+        # patch may now prove the original, unchanged model proposal.
+        if (name == "debt_release_status" and name not in patch and "resolutive_part_text" in patch
+                and old["value"] == "not_specified" and old.get("validation_issue") == UNSPECIFIED_RELEASE_REASON
+                and old.get("model_value") in RELEASE_DECISIONS and candidate[name]["value"] == old["model_value"]):
+            candidate[name]["model"] = old["model"]
             continue
         if not preserves_values(old["value"], candidate[name]["value"]):
             return None, None, "invalid_schema", f"повтор изменил подтверждённое поле {name}"
@@ -571,6 +621,9 @@ async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
 @refusal_scope
 async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline_run_id: str) -> dict:
     config = profile["models"]["llm_extraction"]
+    document = text
+    act_checked = False
+    act_decision = None
     text = _without_page_stamps(text)
     if not text.strip():
         return _manual_review({}, "Текст судебного акта пуст. Извлечение не запускалось.")
@@ -597,7 +650,7 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
                 name: (CompletionEvidence.model_fields[name].annotation, ...) for name in sorted(raw_names)
             })
             known = {name: fields[name]["value"] for name in sorted(required - pending)
-                     if name != "resolutive_part_text"}
+                     if name != "resolutive_part_text" and not empty_value(fields[name]["value"])}
             system += ("\nЭто повтор для пропусков. Верни только поля из схемы. Сохрани согласованность "
                        "с уже подтверждёнными значениями: " + json.dumps(known, ensure_ascii=False))
         # Argon rejects this nested schema as response_format. Keep it in the
@@ -620,7 +673,7 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
             error = describe_error(failure)
             code = failure.get("code", "model_error")
         else:
-            merged, candidate, code, error = _validate_reply(result, schema, data, fields, text)
+            merged, candidate, code, error = _validate_reply(result, schema, data, fields, text, act_decision)
         if error:
             timeline.event("completion_validation", "error", retry=attempt, private={"model": model, "cause": error})
             timeline.model_outcome("completion", signals, model, error=code)
@@ -635,7 +688,23 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
             data, fields, terminal = await _retry_case(text, config, data, fields, document_id, pipeline_run_id)
             if terminal:
                 return fields
+        flag = fields[ACT_FLAG]
+        proposed = flag.get("model_value")
+        if not act_checked and isinstance(proposed, bool) and flag.get("validation_issue") == UNSUPPORTED_QUOTE:
+            act_checked = True
+            scores = await jev.verify(PROFILE, profile["models"].get("verification", {}),
+                                      {ACT_FLAG: jev.Candidate(ACT_FLAG, proposed, "")}, document=document)
+            act_decision = proposed, scores.get(ACT_FLAG)
+            if ACT_FLAG in scores:
+                # Recompute dependent fields from the original evidence, before
+                # the missing flag suppressed debt_release_status.
+                restored = build_fields(CompletionEvidence.model_validate(data), text, flag["model"],
+                                        act_decision=act_decision)
+                for key in (ACT_FLAG, "debt_release_status"):
+                    fields[key] = restored[key]
         pending = {name for name in required if empty_value(fields[name]["value"])}
+        if act_checked:
+            pending.discard(ACT_FLAG)
         if pending == {"case_number"} and not fallback:
             break
         timeline.event("completion_validation", retry=attempt, private={"model": model, "pending": sorted(pending)})

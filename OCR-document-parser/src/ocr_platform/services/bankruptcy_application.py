@@ -5,8 +5,8 @@ import re
 from typing import Any
 
 from ocr_platform.api.schemas import ValidationIssue
-from ocr_platform.services.passport_vision_service import _normalize_passport_value
 from ocr_platform.services.fio_gender import infer_gender_from_fio as _gender
+from ocr_platform.services.passport_vision_service import _normalize_passport_value
 
 PROFILE_ID = "bankruptcy_application"
 REVIEW_CODE = "bankruptcy_application_requires_review"
@@ -166,6 +166,16 @@ def field_issues(fields: dict, profile: dict) -> list[ValidationIssue]:
     number_info = fields.get("passport_number")
     foreign = isinstance(number_info, dict) and number_info.get("passport_kind") == "foreign"
     issues = []
+    for info in fields.values():
+        verification = info.get("identity_verification") if isinstance(info, dict) else None
+        if isinstance(verification, dict) and not verification.get("accepted"):
+            # Only the selected debtor is unconfirmed; independent field values
+            # are preserved and reported as requiring manual review.
+            issues.append(ValidationIssue(
+                code=REVIEW_CODE, field_name="debtor_header", severity="error",
+                message=verification.get("message") or "Выбранный должник не подтверждён JEV.",
+            ))
+            break
     for name, config in profile["fields"].items():
         info = fields.get(name)
         problem = info.get("validation_issue") if isinstance(info, dict) else None

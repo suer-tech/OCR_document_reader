@@ -138,3 +138,26 @@ def test_other_profile_keeps_prompt_response_and_diagnostics(telemetry, client):
     client.return_value.__enter__.return_value.post.side_effect = httpx.ReadTimeout(MARKER)
     assert _call(profile_id="court_decision_ru") is None
     assert telemetry.logger.warning.call_args.kwargs["error"] == MARKER
+
+
+@pytest.mark.parametrize("profile", ["rtk2", "procedure_completion", "bankruptcy_application"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_jev_document_is_private(telemetry, client, profile, timeout):
+    post = client.return_value.__enter__.return_value.post
+    if timeout:
+        post.side_effect = httpx.ReadTimeout(MARKER)
+    else:
+        post.return_value = httpx.Response(
+            200, request=httpx.Request("POST", "https://example.invalid/decisions"),
+            json={"answers": {"key": {"type": "noul", "noul": .9}}},
+        )
+    result = gateway.call_llm_json_with_fallback(
+        task_name="verify", provider=CONFIG["provider"], request_type="decisions", profile_id=profile,
+        models=["typesafe/jev-1.14"], timeout_seconds=5, system_prompt="", user_content="", response_schema={},
+        decisions_state={"document": MARKER, "fields": {"key": {"value": True}}},
+        decisions_questions={"key": {"type": "noul", "instructions": "Confirm?"}},
+    )
+    assert (result is None) is timeout
+    assert post.call_count == (2 if timeout else 1)
+    assert all(call.kwargs["json"]["state"]["document"] == MARKER for call in post.call_args_list)
+    _assert_private(telemetry)

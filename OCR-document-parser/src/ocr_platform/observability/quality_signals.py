@@ -37,6 +37,21 @@ class Diagnostics:
     model: str | None = None
     reviewed: bool = False
     profile_id: str | None = None
+    has_model_incident: bool = False
+
+    def required_for(self, fields):
+        passport = fields.get("passport_number")
+        if isinstance(passport, dict) and passport.get("passport_kind") == "foreign":
+            return self.required - {"passport_series", "department_code"}
+        return self.required
+
+    def result_summary(self, fields, review_required):
+        """Only configured keys can leave the private snapshot, never values or reasons."""
+        if not self.has_model_incident or not self.configured:
+            return None
+        present = self.filled(fields)
+        return dict(count=len(self.configured), after=len(present),
+                    names=sorted(self.required_for(fields) - present), review=review_required)
 
     def observe(self, action, data):
         if action == "profile":
@@ -78,10 +93,7 @@ class Diagnostics:
             if isinstance(info, dict) and model_id(info.get("model")):
                 self.model = model_id(info["model"])
                 break
-        required = self.required.copy()
-        passport = fields.get("passport_number")
-        if isinstance(passport, dict) and passport.get("passport_kind") == "foreign":
-            required -= {"passport_series", "department_code"}
+        required = self.required_for(fields)
         lost = self.candidates - present
         for key in self.configured:
             info = fields.get(key)

@@ -30,7 +30,25 @@ _REVIEW = re.compile(r"\b(?:отзыв\w*|возражени\w*|пояснени
 _OPTIONAL = re.compile(r"\b(?:вправе|могут|может|при\s+наличии|при\s+необходимости)\b", re.I)
 _UNCERTAIN = re.compile(r"\b(?:предложить|при\s+условии|в\s+случае|если|при\s+наличии|при\s+необходимости)\b", re.I)
 _NEGATED = re.compile(r"\b(?:не\s+(?:обязан\w*|требуется|представлять|предоставлять|направлять))\b", re.I)
-_INCOMING = re.compile(r"\b(?:вх\.?|входящ\w*|зарегистрир\w*|регистрац\w*|поступил\w*|получен\w*)\b", re.I)
+_INCOMING = re.compile(
+    r"\b(?:вх\.?|входящ\w*|зарегистрир\w*|регистрац\w*|поступ(?:ил|лен|ивш|ающ|ает)\w*|получен\w*)\b",
+    re.I,
+)
+
+
+def _has_non_receipt_date(text: str, value: str) -> bool:
+    # Broken or missing evidence must not hide an incoming stamp. Check
+    # individual occurrences, since filing and receipt may share a date.
+    # Do not split off a date before a comma. A separately grounded
+    # filing passage is handled by _ambiguous_date in guard_contract.
+    # Do not detach a date from its predicate at abbreviations such as
+    # "вх.", "г." (year/city) or a person's initials.
+    boundary = r"(?<!\bвх)(?<!\dг)(?<!\b[а-яёa-z])\.(?=\s|$)|[;!?]"
+    for clause in re.split(boundary, text, flags=re.I):
+        if not _INCOMING.search(clause) and any(date_value(m[0]) == value for m in DATE.finditer(clause)):
+            return True
+    return False
+
 
 # Appended after remotely managed field instructions so stale prompts cannot
 # reinstate a calculated hearing date or the old keyword-only review policy.
@@ -175,6 +193,10 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
         name = creditor["value"]
         claim = re.search(r"\b(?:заявлен\w*|требован\w*)\b", quote, re.I)
         if not isinstance(name, str) or not quote or not claim or not _creditor_in_quote(name, quote):
+            if pending_dates is not None and isinstance(name, str) and name.strip():
+                pending_dates["creditor_name"] = {
+                    "value": compact(name), "quote": creditor.get("evidence_quote") or "",
+                }
             _set(creditor, None, "Нет подтверждённой цитаты о кредиторе текущего требования.", "rtk2_evidence_guard",
                  issue="Не подтверждено наименование кредитора текущего требования.")
         else:
@@ -201,11 +223,24 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
             _set(filing, None, "Дата не подтверждена цитатой о подаче заявления именно этим кредитором.", "rtk2_evidence_guard",
                  issue="Не подтверждена дата подачи заявления текущим кредитором.")
         elif dates != {value}:
-            _ambiguous_date(pending_dates, "creditor_application_date", filing, dates, quote, creditor_name=name)
+            # Preserve a grounded filing candidate even if a separate receipt
+            # clause lies outside the cited passage in the same sentence.
+            _ambiguous_date(pending_dates, "creditor_application_date", filing, dates, quote)
             _set(filing, None, "Дата подачи не установлена однозначно по цитате.", "rtk2_evidence_guard",
                  issue="Не подтверждена дата подачи заявления текущим кредитором.")
         else:
             _set(filing, value, f'Дата подачи заявления кредитором. Цитата: «{quote}».', "rtk2_combined")
+
+        # A footer may break both quotes. Keep the date pending until the
+        # creditor is confirmed, but never accept a date absent from the source.
+        if (pending_dates is not None and "creditor_application_date" not in pending_dates
+                and filing.get("value") is None and value
+                and (name or "creditor_name" in pending_dates)
+                and DATE.fullmatch(compact(raw_value)) and not _INCOMING.search(quote)
+                and _has_non_receipt_date(text, value)):
+            pending_dates["creditor_application_date"] = {
+                "value": value, "quote": filing.get("evidence_quote") or "",
+            }
 
     headings = list(_OPERATIVE.finditer(text))
     operative = text[headings[-1].end():] if headings else text
@@ -280,6 +315,10 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
             info["confidence"] = 1.0
         elif ambiguous or info.get("value") is None:
             phrase = ambiguous[0] if ambiguous else (_quote(info, operative) or operative[:240])
+            if pending_dates is not None and isinstance(info.get("value"), bool):
+                pending_dates["review_required"] = {
+                    "value": info["value"], "quote": info.get("evidence_quote") or phrase,
+                }
             _set(info, None, f'Обязанность представить отзыв неоднозначна. Цитата: «{phrase}».', "resolutive_part",
                  issue="Неоднозначное требование представить отзыв.")
         else:

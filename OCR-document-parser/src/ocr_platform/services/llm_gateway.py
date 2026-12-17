@@ -161,7 +161,11 @@ def _observe_generation(
 
     @wraps(func)
     def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> LlmJsonResult | None:
-        if kwargs.get("profile_id") == REPORT_PROFILE_ID:
+        state = kwargs.get("decisions_state")
+        # A full source document belongs only in the provider request and sealed trace.
+        if kwargs.get("profile_id") == REPORT_PROFILE_ID or (
+            isinstance(state, dict) and "document" in state
+        ):
             return report(*args, **kwargs)
         if timeline.active():
             return func(*args, **kwargs)
@@ -577,7 +581,9 @@ def _log_llm_call_to_mlflow(
 ) -> None:
     try:
         with mlflow_run(task_name):
-            private = profile_id == REPORT_PROFILE_ID or timeline.active()
+            private = (profile_id == REPORT_PROFILE_ID or timeline.active()
+                       or (profile_id in {"rtk2", "procedure_completion", "bankruptcy_application"}
+                           and request_type == "decisions"))
             if private:
                 # Caller-provided metadata may include free-form document content.
                 tags, params = {}, {}

@@ -17,6 +17,10 @@ from ocr_platform.services.llm_gateway import (
 
 logger = get_logger(__name__)
 MAX_QUOTE = 1600
+RTK2_DOCUMENT_FIELDS = frozenset({"creditor_name", "creditor_application_date", "review_required"})
+DOCUMENT_FIELDS = {("rtk2", name) for name in RTK2_DOCUMENT_FIELDS} | {
+    ("procedure_completion", "document_is_completion_act"),
+}
 _MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 
 
@@ -32,7 +36,8 @@ def _prepare(profile: str, item: Candidate):
     match, unique = QUESTIONS[profile, item.field]
     if not isinstance(item.quote, str) or not isinstance(item.target, str):
         return None
-    if not item.quote.strip() or len(item.quote) > MAX_QUOTE or len(item.target) > 300:
+    full_text = (profile, item.field) in DOCUMENT_FIELDS
+    if not full_text and (len(item.target) > 300 or not item.quote.strip() or len(item.quote) > MAX_QUOTE):
         return None
     if profile == "rtk3" and item.field in {"priority_queue", "principal_debt", "financial_sanctions"} and not item.target:
         match = match.replace("по договору № target", "по текущему требованию")
@@ -40,7 +45,9 @@ def _prepare(profile: str, item: Candidate):
             "по договору № target", "по текущему требованию")
     if "target" in match and not item.target.strip():
         return None
-    state = {"value": item.value, "quote": item.quote}
+    state = {"value": item.value}
+    if not full_text:
+        state["quote"] = item.quote
     if item.target:
         state["target"] = item.target
     if item.field == "creditor_application_date":
@@ -59,7 +66,8 @@ def _prepare(profile: str, item: Candidate):
 
 
 async def verify(profile: str, config: dict, candidates: dict[str, Candidate], *,
-                 require_complete: bool = False, availability: dict | None = None) -> dict[str, float]:
+                 require_complete: bool = False, availability: dict | None = None,
+                 document: str | None = None) -> dict[str, float]:
     """Require every decision requested for a field, independently of other fields in the batch."""
     threshold = config.get("threshold")
     if (not isinstance(threshold, (float, int)) or isinstance(threshold, bool)
@@ -72,6 +80,8 @@ async def verify(profile: str, config: dict, candidates: dict[str, Candidate], *
     for start in range(0, len(keys), 6):
         fields, questions = {}, {}
         for key in keys[start:start + 6]:
+            if (profile, candidates[key].field) in DOCUMENT_FIELDS and not (document or "").strip():
+                continue
             try:
                 prepared = _prepare(profile, candidates[key])
             except (ValueError, KeyError, TypeError):
@@ -85,15 +95,17 @@ async def verify(profile: str, config: dict, candidates: dict[str, Candidate], *
         if not fields:
             continue
         state = {"fields": fields}
+        if any((profile, candidates[key].field) in DOCUMENT_FIELDS for key in fields):
+            state["document"] = document
         try:
             response = await asyncio.to_thread(
                 call_llm_json_with_fallback, task_name=f"{profile}_ambiguity_verification",
                 profile_id=profile, provider=config["provider"], request_type="decisions",
                 models=[config["model"]], timeout_seconds=float(config["timeout_seconds"]),
-                system_prompt="", user_content=json.dumps(state, ensure_ascii=False),
+                system_prompt="", user_content="" if "document" in state else json.dumps(state, ensure_ascii=False),
                 response_schema=questions, decisions_state=state, decisions_questions=questions,
             )
-        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError) as exc:
+        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             logger.warning("ambiguity_jev_failed", profile=profile, error=type(exc).__name__)
             if availability is not None:
                 availability["unavailable"] = True
