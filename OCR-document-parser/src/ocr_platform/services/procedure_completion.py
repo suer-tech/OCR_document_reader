@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import date
 from typing import Generic, Literal, TypeVar
 
+from ocr_platform.services import field_review
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.observability import timeline
 from ocr_platform.services import ambiguity_jev as jev
@@ -27,7 +28,7 @@ from ocr_platform.services.llm_gateway import LlmJsonResult, call_llm_json_with_
 from ocr_platform.services.model_json import describe_error, refusal_scope
 from ocr_platform.services.rtk3_evidence import money, normalize_case
 from ocr_platform.services.rtk3_requisites import creditor_value, date_value
-from ocr_platform.services.split_terms import literal_pattern, repair_terms
+from ocr_platform.services.split_terms import align_value, literal_pattern, repair_dates, repair_terms
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 PROFILE = "procedure_completion"
@@ -281,7 +282,7 @@ def _includes_current_heading(text: str, operative: str, quote: str) -> bool:
 
 
 def _date_supported(value: str, quote: str) -> bool:
-    quote = repair_terms(quote)
+    quote = repair_dates(repair_terms(quote))
     try:
         iso = date.fromisoformat(value)
     except ValueError:
@@ -310,23 +311,23 @@ def _complete_paragraph(text: str, match: re.Match) -> bool:
 def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: dict) -> None:
     rows = []
     matching_text = repair_terms(operative)
-    for item in items:
+    for index, item in enumerate(items):
         restriction = _literal(operative, item.restriction_text)
-        if restriction is None:
+        if restriction is None and not field_review.current.get():
             output["validation_issue"] = "Исключение по кредитору не подтверждено резолютивной частью."
             continue
-        quote = restriction[0]
+        quote = restriction[0] if restriction else item.restriction_text
         basis = _literal(operative, item.basis_text)
         basis_text = basis[0] if basis else quote
-        matching_quote = repair_terms(quote)
+        matching_quote = repair_terms(item.restriction_text)
         name = creditor_value(item.creditor_name, matching_quote, matching_text).value if item.creditor_name else None
-        if item.creditor_name and name is None:
+        if item.creditor_name and name is None and not field_review.current.get():
             output["validation_issue"] = "Наименование кредитора не подтверждено текстом исключения."
         if name and re.fullmatch(r"ПАО\s+«?Сбербанк(?: России)?»?", name, re.IGNORECASE):
             name = "ПАО Сбербанк"
         inn = item.creditor_inn
         if inn and (not re.fullmatch(r"(?:[0-9]{10}|[0-9]{12})", inn) or
-                    not re.search(rf"\bИНН\s*[:№]?\s*{inn}(?![0-9])", matching_quote, re.IGNORECASE)):
+                    not re.search(rf"\bИНН\s*[:№]?\s*{inn}(?![0-9])", align_value(matching_quote, inn), re.IGNORECASE)):
             inn = None
         amount = money(item.amount)
         cited_amounts = {money(match[0].replace("₽", "руб.")) for match in RUBLE_AMOUNT.finditer(quote)}
@@ -336,6 +337,15 @@ def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: d
             "restriction_text": quote, "basis_text": basis_text,
             "basis_act_date": item.basis_act_date if item.basis_act_date and _date_supported(item.basis_act_date, basis_text) else None,
         })
+        if field_review.current.get():
+            row = rows[-1]
+            for key, value in item.model_dump().items():
+                if key not in row:
+                    continue
+                if row[key] is None or not restriction or (key == "basis_text" and not basis):
+                    reason = "Реквизит исключённого кредитора не подтверждён резолютивной частью."
+                    if field_review.reject(f"excluded_creditors/{index}/{key}", value, quote, reason):
+                        row[key] = value
     output["value"] = rows
 
 
@@ -476,6 +486,20 @@ def build_fields(evidence: CompletionEvidence, text: str, model: str, *,
         name: _fact_output(name, getattr(evidence, name), text, operative, model)
         for name in CompletionEvidence.model_fields if name not in INTERNAL_FIELDS
     }
+    review = field_review.current.get()
+    if review:
+        for name, info in fields.items():
+            raw = info["model_value"]
+            if (name in TRANSITION_FIELDS or name == "next_procedure_type") and evidence.completion_result.value != TRANSITION:
+                continue
+            if empty_value(raw) or name == "excluded_creditors":
+                continue
+            if info.get("validation_issue") and empty_value(info["value"]):
+                fact = getattr(evidence, name)
+                review.reject(name, raw, fact.quote, info.pop("validation_issue"))
+                info["value"] = raw
+                if fact.review_reason and fact.review_reason.strip():
+                    info["validation_issue"] = fact.review_reason.strip()
     flag = fields[ACT_FLAG]
     if act_decision and act_decision[1] is None:
         # A patch can supply new span boundaries, never override a failed check.
@@ -490,10 +514,20 @@ def build_fields(evidence: CompletionEvidence, text: str, model: str, *,
         if review:
             flag["validation_issue"] = review
     _finalize_outcome(fields, evidence, text, operative)
+    if review:
+        for key in (ACT_FLAG, "completion_result", "completed_procedure_type", "secured_creditor_settlement_approved"):
+            info = fields[key]
+            if info["value"] != info["model_value"] and not empty_value(info["model_value"]):
+                review.reject(key, info["model_value"], info["evidence"], info.pop("validation_issue", info["reasoning"]))
+                info["value"] = info["model_value"]
     raw = fields["case_number_raw"]
     fields["case_number"] = {**raw, "value": normalize_case(raw["value"])[1]}
     if raw["value"] and not fields["case_number"]["value"]:
-        _invalidate(fields["case_number"], "Номер дела имеет неподдерживаемый формат.")
+        if field_review.reject("case_number_raw", raw["model_value"], raw["evidence"],
+                               "Номер дела имеет неподдерживаемый формат."):
+            fields["case_number"]["value"] = raw["model_value"]
+        else:
+            _invalidate(fields["case_number"], "Номер дела имеет неподдерживаемый формат.")
     end = fields["new_procedure_end_date"]
     flag = fields["new_procedure_end_date_is_calculated"] = {
         "value": None, "reasoning": "Дата окончания новой процедуры не установлена.",
@@ -590,7 +624,7 @@ async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
         from ocr_platform.services.case_lookup import court_case_supported
 
         fact = schema.model_validate(payload).case_number_raw
-        if fact.value is not None:
+        if fact.value is not None and not field_review.current.get():
             raw = _fact_output("case_number_raw", fact, text, None, CASE_MODEL)
             if (not normalize_case(raw["value"])[1]
                     or not court_case_supported(fact.value, fact.quote, text)):
@@ -614,6 +648,10 @@ async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
         if not error and candidate["case_number"]["value"] and court_case_supported(
             candidate["case_number_raw"]["value"], candidate["case_number_raw"]["evidence"], text,
         ):
+            return merged, candidate, False
+        if not error and field_review.reject("case_number_raw", candidate["case_number_raw"]["model_value"],
+                                             candidate["case_number_raw"]["evidence"],
+                                             "Номер дела не подтверждён в шапке акта."):
             return merged, candidate, False
     return data, fields, False
 
@@ -690,7 +728,7 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
                 return fields
         flag = fields[ACT_FLAG]
         proposed = flag.get("model_value")
-        if not act_checked and isinstance(proposed, bool) and flag.get("validation_issue") == UNSUPPORTED_QUOTE:
+        if not field_review.current.get() and not act_checked and isinstance(proposed, bool) and flag.get("validation_issue") == UNSUPPORTED_QUOTE:
             act_checked = True
             scores = await jev.verify(PROFILE, profile["models"].get("verification", {}),
                                       {ACT_FLAG: jev.Candidate(ACT_FLAG, proposed, "")}, document=document)
@@ -717,7 +755,14 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
             break
         if attempt == MAX_EMPTY_FIELD_RETRIES:
             break
-    await _verify_amounts(data, fields, profile["models"].get("verification", {}))
+    if not field_review.current.get():
+        await _verify_amounts(data, fields, profile["models"].get("verification", {}))
+    else:
+        for issue in field_issues(fields, profile):
+            info = fields.get(issue.field_name, {})
+            if (issue.code == REVIEW_CODE and not info.get("validation_issue")
+                    and not empty_value(info.get("value")) and issue.field_name not in LIST_FIELDS):
+                field_review.reject(issue.field_name, info.get("model_value"), info.get("evidence"), issue.message)
     if not pending or not failures:
         return fields
 

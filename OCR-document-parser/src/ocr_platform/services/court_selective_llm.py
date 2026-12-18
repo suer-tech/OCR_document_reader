@@ -9,6 +9,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, ValidationError, create_model
 
+from ocr_platform.services import field_review
 from ocr_platform.services import ambiguity_jev as jev
 from ocr_platform.services.split_terms import literal_pattern
 from ocr_platform.observability.langfuse_prompts import get_field_instruction
@@ -288,6 +289,8 @@ async def extract_court_llm_fields(
 
     def check_case(payload):
         schema_model.model_validate(payload)
+        if field_review.current.get():
+            return
         output = _field_output("case_number", payload["case_number"], text)
         if output.get("value") and not court_case_supported(output["value"], output.get("evidence"), text):
             raise ValueError("unsupported case")
@@ -400,7 +403,16 @@ async def extract_court_llm_fields(
         order = {'procedure_end_date': 0, 'next_session_date': 1}
         for name in sorted(pending, key=lambda field: order.get(field, 2)):
             try:
-                output = await _checked_output(name, result.parsed.get(name), text, verification, cache)
+                raw = result.parsed.get(name)
+                review = field_review.current.get()
+                if review:
+                    item = field_result_model(name).model_validate(raw)
+                    review.remember(name, raw.get("value"), raw.get("evidence", ""))
+                    output = _field_output(name, raw, text)
+                    if output.get("validation_issue") and item.value is not None:
+                        raise ValueError(output["validation_issue"])
+                else:
+                    output = await _checked_output(name, raw, text, verification, cache)
                 if case_only and output.get("value") and not court_case_supported(output["value"], output.get("evidence"), text):
                     raise ValueError("Номер дела не подтверждён в шапке судебного акта.")
                 if name == 'next_session_date' and not output.get('validation_issue'):
@@ -419,6 +431,13 @@ async def extract_court_llm_fields(
                                              (reference_fields or {}).get('next_session_date',
                                                  results.get('next_session_date', {})).get('value'))
             except (ValidationError, ValueError, TypeError) as exc:
+                if review and name in review.proposals and not isinstance(exc, ValidationError):
+                    value, quote = review.proposals[name]
+                    review.reject(name, value, quote, str(exc))
+                    results[name] = {"value": value, "evidence": quote, "source": "court_llm_fallback",
+                                     "model": result.winner_model, "model_confidence": item.confidence}
+                    del pending[name]
+                    continue
                 errors[name] = str(exc)
                 logger.warning("court_selective_field_invalid", field=name, document_id=document_id,
                                pipeline_run_id=pipeline_run_id, attempt=attempt + 1, error=type(exc).__name__)

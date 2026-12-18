@@ -60,10 +60,36 @@ def repair_terms(text: str, *, removed: list[int] | None = None, address: bool =
 
 
 def literal_pattern(quote: str) -> str:
-    """Match both spellings while keeping match spans in the original document."""
+    """Allow extra horizontal OCR gaps *inside* a supplied token only.
+
+    Spaces between quoted words remain mandatory. Never flatten the document
+    before locating a match: callers need original spans and cell boundaries.
+    """
     def token_pattern(token: str) -> str:
-        parts = re.split(r"(\b[а-яё]+\b)", token, flags=re.IGNORECASE)
-        return "".join((_SPACE + "*").join(part) if part.lower() in _TERMS else re.escape(part)
-                       for part in parts)
+        return "".join((_SPACE + "*" if i and c.isalnum() and token[i-1].isalnum() else "")
+                       + re.escape(c) for i, c in enumerate(token))
 
     return r"\s+".join(token_pattern(word) for word in repair_terms(quote).split())
+
+
+def contains_literal(source: str, quote: str) -> bool:
+    """Keep the exact fast path, including the caller's case sensitivity."""
+    return bool(quote.strip()) and (quote in source or re.search(literal_pattern(quote), source) is not None)
+
+
+def align_value(source: str, value: str) -> str:
+    """For secondary parsers only. Remove gaps supported by a complete proposed value."""
+    if not value.strip():
+        return source
+    pattern = r"(?<![\w-])" + literal_pattern(value) + r"(?![\w-])"
+    return re.sub(pattern, lambda _: value, source, flags=re.IGNORECASE)
+
+
+_DATE = re.compile(
+    rf"(?<!\d)\d(?:{_SPACE}*\d)?[./-]\d(?:{_SPACE}*\d)?[./-]\d(?:{_SPACE}*\d){{3}}(?!\d)"
+)
+
+
+def repair_dates(text: str) -> str:
+    """Only join groups inside a complete day/month/year pattern."""
+    return _DATE.sub(lambda m: _GAP.sub("", m[0]), text)

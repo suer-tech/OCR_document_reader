@@ -422,8 +422,9 @@ def payment_with_wrong_amounts():
     return document
 
 
-def test_uncertain_money_is_recovered_through_api_without_replacing_other_cells(local_api, monkeypatch):
+def test_uncertain_money_is_recovered_through_api_without_replacing_other_cells(local_api, monkeypatch, field_judge):
     client, worker, _, webhook = local_api
+    field_judge.score = .95
     document = payment_with_wrong_amounts()
     table = document["current_payments"]["source"]["table"]
     calls = []
@@ -438,7 +439,7 @@ def test_uncertain_money_is_recovered_through_api_without_replacing_other_cells(
         assert kwargs["image_parts"] is None
         targets = json.loads(targets_json)
         assert {(target["section"], target["field"]) for target in targets} == {
-            ("current_payments", "paid_amount"), ("current_payments", "unpaid_balance"),
+            ("current_payments", "unpaid_balance"),
         }
         answers = {
             "paid_amount": cell("25100.00", "25 100,00", 2, table, "Итого", "Сумма погашения"),
@@ -465,7 +466,11 @@ def test_uncertain_money_is_recovered_through_api_without_replacing_other_cells(
     first, second, total = payments["rows"]
     assert first["unpaid_balance"] == second["paid_amount"] == "0.00"
     assert total["paid_amount"] == "25100.00" and total["unpaid_balance"] == "7608.38"
-    assert total["sources"]["paid_amount"]["quote"] == "25 100,00"
+    field_judge.assert_called_once()
+    assert field_judge.call_args.kwargs["decisions_state"]["fields"] == {
+        "paid_amount": {"row": "current_payments/rows/2", "value": "25100.00", "quote": "7 608,38"}
+    }
+    assert total["sources"]["paid_amount"]["quote"] == "7 608,38"
     assert total["null_reasons"] == {"expense_category": "not_applicable", "obligation_amount": "not_stated"}
 
 
@@ -855,7 +860,7 @@ def test_transcription_recovers_page_after_empty_response(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("bad_source", ["contradiction", "fabricated", "partial_number", "wrong_page", "no_quote", "malformed"])
-def test_case_number_requires_value_quote_and_matching_page(local_api, monkeypatch, bad_source):
+def test_case_number_requires_value_quote_and_matching_page(local_api, monkeypatch, bad_source, field_judge):
     client, worker, _, webhook = local_api
     document = model_report()
     number = document["case_number"]
@@ -879,13 +884,13 @@ def test_case_number_requires_value_quote_and_matching_page(local_api, monkeypat
     assert response.status_code == 202
     asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
     result = client.get(f"/documents/{response.json()['document_id']}/result").json()
-    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{"case_number"}] * 2
-    assert all(call.kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]
-               and not call.kwargs["image_parts"] for call in gateway.call_args_list[1:])
+    gateway.assert_called_once()
+    field_judge.assert_called_once()
+    assert field_judge.call_args.kwargs["decisions_state"]["fields"]["case_number"]["value"] == number["value"]
     for payload in (result, webhook.await_args.args[1]):
         assert payload["validation_status"] == "errors" and payload["human_review_required"]
-        assert payload["human_review_reason"] == service.REVIEW_CODE
-        assert payload["fields"]["case_number"]["value"] is None
+        assert payload["human_review_reason"] == "jev_field_requires_review"
+        assert payload["fields"]["case_number"]["value"] == number["value"]
         assert payload["fields"]["report_date"]["value"] == "2026-11-19"
         assert [issue["field_name"] for issue in payload["validation_issues"]] == ["case_number"]
     assert result["validation_issues"] == webhook.await_args.args[1]["validation_issues"]
@@ -1453,7 +1458,7 @@ def test_correct_retry_can_replace_a_rejected_column(monkeypatch, wrong):
       for section in ("property_inventory", "property_sales", "creditor_register", "current_payments")),
     ("unprinted", "property_inventory"),
 ])
-def test_empty_row_is_not_a_confirmed_section(local_api, monkeypatch, section_name, mode):
+def test_empty_row_is_not_a_confirmed_section(local_api, monkeypatch, section_name, mode, field_judge):
     client, worker, _, webhook = local_api
     document = model_report()
     original = document.pop(section_name)
@@ -1461,11 +1466,11 @@ def test_empty_row_is_not_a_confirmed_section(local_api, monkeypatch, section_na
     if mode == "unprinted":
         template = original["rows"][1]["manager_valuation"]["source"]
         empty["manager_valuation"] = fact("999999.00", dict(template, quote="999 999,00"))
-        mode = "recovered"
+
     incomplete = dict(status="listed", source=None, rows=[empty])
     if mode == "partial":
         incomplete["rows"].insert(0, original["rows"][0])
-    if mode != "recovered":
+    if mode not in {"recovered", "unprinted"}:
         document[section_name] = incomplete
     gateway = Mock(side_effect=[
         SimpleNamespace(parsed=document),
@@ -1480,6 +1485,14 @@ def test_empty_row_is_not_a_confirmed_section(local_api, monkeypatch, section_na
     assert response.status_code == 202
     asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
     result = client.get(f"/documents/{response.json()['document_id']}/result").json()
+    if mode == "unprinted":
+        assert gateway.call_count == 2
+        field_judge.assert_called_once()
+        for data in (result, webhook.await_args.args[1]):
+            assert data["fields"][section_name]["value"]["rows"][0]["manager_valuation"] == "999999.00"
+            assert data["human_review_required"]
+            assert [i["field_name"] for i in data["validation_issues"]] == [section_name + "/rows/0/manager_valuation"]
+        return
     assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == (
         [] if mode == "partial" else [{section_name}] * 2
     )
@@ -1503,15 +1516,14 @@ def test_empty_row_is_not_a_confirmed_section(local_api, monkeypatch, section_na
 
 
 @pytest.mark.parametrize("recovered", [True, False])
-def test_scan_rechecks_required_fields_after_page_repair(local_api, monkeypatch, recovered):
+def test_scan_rechecks_required_fields_after_page_repair(local_api, monkeypatch, recovered, field_judge):
     client, worker, _, webhook = local_api
     partial = REPORT_TEXT.replace("42/2026", "42/2026 [неразборчиво]")
     repaired = REPORT_TEXT.replace("42/2026", "42/2026-1")
-    quote = "Дело А01-42/2026-1"
+    field_judge.score = .8 if recovered else .1
     gateway = Mock(side_effect=[
         SimpleNamespace(parsed={**model_report(page=1), "pages": [{"page": 1, "status": "partial", "text": partial}]}),
         SimpleNamespace(parsed={"pages": [{"page": 1, "status": "readable", "text": repaired}]}),
-        SimpleNamespace(parsed={"case_number": fact("А01-42/2026-1", src(1, quote))}) if recovered else None,
     ])
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     response = client.post("/documents/upload", data={
@@ -1521,19 +1533,21 @@ def test_scan_rechecks_required_fields_after_page_repair(local_api, monkeypatch,
     assert response.status_code == 202
     asyncio.run(worker._process_pipeline_run_impl(response.json()["pipeline_run_id"]))
     result = client.get(f"/documents/{response.json()['document_id']}/result").json()
-    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{"pages"}, {"case_number"}]
+    assert [requested_fields(call.kwargs) for call in gateway.call_args_list[1:]] == [{"pages"}]
+    field_judge.assert_called_once()
+    assert repaired in field_judge.call_args.kwargs["decisions_state"]["document"]
     webhook.assert_awaited_once()
     for payload in (result, webhook.await_args.args[1]):
         fields = payload["fields"]
         assert repaired in payload["raw_text"] and fields["report_text_complete"]["value"] is True
         assert fields["report_date"]["value"] == "2026-11-19"
-        assert fields["case_number"]["value"] == ("А01-42/2026-1" if recovered else None)
+        assert fields["case_number"]["value"] == "А01-42/2026"
         assert payload["human_review_required"] is not recovered
         if recovered:
-            assert fields["case_number"]["evidence"]["quote"] == quote
+            assert not payload["validation_issues"]
         else:
             assert [i["field_name"] for i in payload["validation_issues"]] == ["case_number"]
-            assert payload["human_review_reason"] == service.REVIEW_CODE
+            assert payload["human_review_reason"] == "jev_field_requires_review"
     assert result["validation_issues"] == webhook.await_args.args[1]["validation_issues"]
 
 

@@ -104,6 +104,61 @@ async def test_header_quote_accepts_space_in_place_of_hyphenated_line_break(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case,printed,proposed,accepted", [
+    ("line", "Свердлов-\nской области, р-н Тестовый", "Свердловской области, р-н Тестовый", True),
+    ("crlf", "Екатерин- \r\n  бург", "Екатеринбург", True),
+    ("compound", "Санкт-\nПетербург", "СанктПетербург", False),
+    ("ambiguous", "Ханты-\nМансийского округа", "ХантыМансийского округа", False),
+    ("space", "Свердлов- ской области", "Свердловской области", False),
+    ("inline", "Свердлов-ской области", "Свердловской области", False),
+    ("body", "Свердлов-ской области", "Свердловской области", False),
+    ("changed", "Свердлов-\nской области", "Свердловская область", False),
+    ("unknown", "Вымышленно-\nтестоград", "Вымышленнотестоград", False),
+    ("vision", "Екатерин-\nбург", "Екатеринбург", False),
+    ("retry", "Екатерин-\nбург", "Екатеринбург", True),
+    ("two", "Екатерин-\nбург Свердлов-\nской области", "Екатеринбург Свердловской области", True),
+    ("abbreviation", "Тестовый р-\nн", "Тестовый рн", False),
+    ("duplicate", "Екатерин-\nбург", "Екатеринбург", False),
+    ("retained", "Санкт-\nПетербург", "Санкт-Петербург", True),
+], ids=["line", "crlf", "compound", "ambiguous", "space", "inline", "body", "changed",
+        "unknown", "vision", "retry", "two", "abbreviation", "duplicate", "retained"])
+async def test_birth_place_line_wrap(monkeypatch, case, printed, proposed, accepted):
+    source = HEADER.replace("г. Тест.", printed + ".")
+    if case == "duplicate":
+        source += " место рождения: Екатерин-бург."
+    quote = " ".join(source.split())
+    evidence = "место рождения: " + " ".join(printed.split())
+    text = source + "\nЗаявление"
+    if case == "body":
+        text += "\n" + source.replace("Свердлов-ской", "Свердлов-\nской")
+    if case == "vision":
+        text = ""
+        monkeypatch.setattr(llm, "_document_images", lambda _: ["synthetic"])
+    calls = []
+
+    def provider(**kw):
+        calls.append(properties(kw))
+        value = "Другой город" if case == "retry" and len(calls) == 1 else proposed
+        reply = answer(kw, header=quote, values={"birth_place": value})
+        reply.parsed["birth_place"]["evidence"] = evidence
+        return reply
+
+    monkeypatch.setattr(llm, "call_llm_json_with_fallback", provider)
+    fields = await llm.extract_fields(text, load_profile("bankruptcy_application"), storage_path="test.pdf")
+    place = fields["birth_place"]
+    assert place["value"] == (proposed.upper() if accepted else None)
+    assert place["evidence"] == evidence
+    assert place["confidence"] == (0.93 if accepted else None)
+    assert bool(place.get("validation_issue")) is not accepted
+    assert fields["passport_number"]["value"] == "001234"
+    retries = 0 if accepted else 3
+    if case == "retry":
+        retries = 1
+    assert calls[1:] == [{"birth_place"}] * retries
+    assert review_requirement(1, profile_field_issues(fields, "bankruptcy_application"))[0] is not accepted
+
+
+@pytest.mark.asyncio
 async def test_dispatch_uses_only_argon_and_never_local_parser(monkeypatch):
     from ocr_platform.services import bankruptcy_application
     monkeypatch.setattr(bankruptcy_application, "extract_fields", lambda *a: pytest.fail("Local fallback forbidden"))
@@ -621,6 +676,22 @@ async def test_jev_uses_native_decisions_request_and_probability(monkeypatch):
         "debtor_candidate": {"quote": NOLABEL_HEADER, "value": {"last_name": "Тестов"}},
     }}
     assert set(body["questions"]) == {"debtor_candidate"}
+
+
+@pytest.mark.parametrize("case", ["mail", "ambiguous", "second", "mixed_role"])
+def test_registration_label_boundaries(case):
+    labels = {
+        "mail": "Адрес для корреспонденции: Зарегистрирован по адресу:",
+        "ambiguous": "Адрес регистрации: (адрес для корреспонденции):",
+        "second": "Адрес регистрации: (адрес для корреспонденции): Зарегистрирован по адресу: "
+                  "г. Первый. Адрес для корреспонденции:",
+        "mixed_role": "Адрес регистрации: (адрес для корреспонденции): Зарегистрирована по адресу:",
+    }
+    header = HEADER.replace("адрес регистрации:", labels[case])
+    prefix = "Кредитор / Заявитель / " if case == "mixed_role" else ""
+    with pytest.raises(llm.HeaderRejected) as rejected:
+        llm._validated_header(header, prefix + header + "\nЗаявление")
+    assert rejected.value.code == "header_other_party"
 
 
 @pytest.mark.asyncio

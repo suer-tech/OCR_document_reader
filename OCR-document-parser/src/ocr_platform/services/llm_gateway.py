@@ -198,6 +198,7 @@ def call_llm_json_with_fallback(
     check_case: Callable[[dict], None] | None = None,
     decisions_questions: dict[str, dict[str, Any]] | None = None,
     decisions_state: str | dict[str, Any] | None = None,
+    single_attempt: bool = False,
     failure_details: dict[str, Any] | None = None,
     image_parts: list[dict[str, Any]] | None = None,
 ) -> LlmJsonResult | None:
@@ -228,7 +229,7 @@ def call_llm_json_with_fallback(
     # Only JEV and the dedicated case-number lookup repeat the same model.
     # General extraction keeps its separate primary/backup policy.
     targeted = decisions_questions is not None or check_case is not None
-    if targeted and models:
+    if targeted and models and not single_attempt:
         models = [models[0], models[0]]
     refused = False
     decisions = {}
@@ -245,7 +246,7 @@ def call_llm_json_with_fallback(
         timeout_seconds=timeout_seconds,
     )
     if not resolved_api_key or not resolved_base_url or not models:
-        if not completion:
+        if not completion and not single_attempt:
             timeline.model_outcome("gateway", failures, None, error="missing_configuration")
             timeline.model_outcome("gateway", failures, None, exhausted=True, review=bool(recovery))
         if recovery:
@@ -468,7 +469,7 @@ def call_llm_json_with_fallback(
                 details = failure_info(exc, envelope=not response_text)
                 code = details["code"]
                 # Procedure completion owns its fallback across separate gateway calls.
-                if not completion:
+                if not completion and not single_attempt:
                     timeline.model_outcome("gateway", failures, model_name, error=code)
                 error = code if targeted or recovery or completion or normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
                 if recovery:
@@ -517,7 +518,7 @@ def call_llm_json_with_fallback(
                         state.stop([describe_error({"code": "provider_refusal"})], terminal=True)
                     break
 
-    if not completion:
+    if not completion and not single_attempt:
         timeline.model_outcome("gateway", failures, model_name, exhausted=True, review=bool(recovery))
     if recovery:
         recovery.stop(reasons, terminal=details["terminal"])

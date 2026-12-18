@@ -11,6 +11,7 @@ from copy import deepcopy
 from typing import Any, ClassVar, Dict, Literal
 
 from pydantic_ai.exceptions import UsageLimitExceeded
+from ocr_platform.services import field_review
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.services.agent_limits import BoundedAgent as Agent
 from ocr_platform.services.model_json import (
@@ -1442,13 +1443,29 @@ async def run_agent_extraction(
                     result[name]["empty_field_retries"] = retry
                 if recovery and recovery.error:
                     break
+        review = field_review.current.get()
+        if review and profile_id in {"rtk", "rtk2"}:
+            for name, info in result.items():
+                if isinstance(info, dict) and name != "case_number":
+                    review.remember(name, info.get("value"), info.get("evidence_quote", ""))
         if (profile_id == "rtk" and {"creditor", "creditor_inn"} <= fields_config.keys()
                 and not _vision_fallback_used):
             from ocr_platform.services.rtk_identity import verify_creditor
 
             timeline.snapshot("before_rtk_guard", result)
             verification = (profile_config or {}).get("models", {}).get("verification")
-            await verify_creditor(result.get("_raw_text") or text, result, verification=verification)
+            sources = {key: result.get(key, {}).get("source") for key in ("creditor", "creditor_inn")}
+            await verify_creditor(result.get("_raw_text") or text, result, verification=None if review else verification)
+            if review:
+                for key, source in sources.items():
+                    info = result[key]
+                    if key not in review.proposals:
+                        continue
+                    if info.get("validation_issue") or (key == "creditor_inn" and info["value"] != review.proposals[key][0]):
+                        # The registry result belongs to a different candidate.
+                        info["source"] = source
+                        if not info.get("validation_issue"):
+                            info["validation_issue"] = "ИНН модели отличается от реквизитов, подтверждённых реестром."
         if profile_id == "rtk2":
             from ocr_platform.services.rtk2_jev import verify_fields
             from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results
@@ -1458,8 +1475,14 @@ async def run_agent_extraction(
             guarded = guard_rtk2_results(result.get("_raw_text") or text, result, pending_dates=pending_dates)
             verification = (profile_config or {}).get("models", {}).get("verification")
             if verification and not (recovery and recovery.error):
-                await verify_fields(guarded, pending_dates, verification, result.get("_raw_text") or text)
+                await verify_fields(guarded, {} if review else pending_dates, verification, result.get("_raw_text") or text)
             result = guarded
+        if review and profile_id in {"rtk", "rtk2"}:
+            if profile_id == "rtk2":
+                for key, pending in pending_dates.items():
+                    if key in review.proposals and not review.proposals[key][1]:
+                        review.remember(key, review.proposals[key][0], pending.get("quote", ""))
+            review.check_guard(result)
         if (profile_id in {"rtk", "rtk2"} and "case_number" in fields_config
                 and not (recovery and recovery.error)):
             from ocr_platform.services.case_lookup import recover_case
@@ -1469,6 +1492,15 @@ async def run_agent_extraction(
     finally:
         _active_model.reset(token)
         _active_temperature.reset(temp_token)
+
+
+def _claims_total(amounts):
+    total = sum(amounts)
+    if total > 0:
+        return f"{total:.2f}"
+    if field_review.reject("claims_amount", amounts, "", "Неположительная сумма требований."):
+        return f"{total:.2f}"
+    return None
 
 
 def _rtk_parties(results, data, source):
@@ -1586,8 +1618,7 @@ async def _run_agent_extraction_impl(
                     and isinstance(combined_data.amounts, list)
                     and len(combined_data.amounts) > 0
                 ):
-                    total = sum(combined_data.amounts)
-                    amt_val = f"{total:.2f}" if total > 0 else None
+                    amt_val = _claims_total(combined_data.amounts)
                 results["claims_amount"] = {
                     "value": amt_val,
                     "confidence": combined_data.claims_amount_confidence,
@@ -1652,14 +1683,26 @@ async def _run_agent_extraction_impl(
                     logger.info("vision_fallback_triggered", storage_path=storage_path)
                     corrected_text = await _correct_text_via_vision(storage_path, model=_vision_model)
                     if corrected_text:
-                        fallback_fields = await _run_agent_extraction_impl(
-                            corrected_text, fields_config, profile_id, profile_config,
-                            _vision_fallback_used=True,
-                        )
+                        # Preserve the primary on technical failure. A successful
+                        # re-read owns its own disputes, even for the same key.
+                        review = field_review.current.get()
+                        initial = review.disputes.pop("claims_amount", None) if review else None
+                        fallback_fields = None
+                        try:
+                            fallback_fields = await _run_agent_extraction_impl(
+                                corrected_text, fields_config, profile_id, profile_config,
+                                _vision_fallback_used=True,
+                            )
+                        finally:
+                            if not fallback_fields and initial is not None:
+                                review.disputes["claims_amount"] = initial
                         if fallback_fields:
                             fallback_fields["_raw_text"] = corrected_text
                             return fallback_fields
 
+                if (clean_val_str not in ("null", "none", "") and not grounds_val
+                        and field_review.reject("grounds", combined_data.grounds, "", "Основание вне перечня РТК.")):
+                    results["grounds"]["value"] = grounds_val = combined_data.grounds
                 if clean_val_str not in ("null", "none", "") and not grounds_val:
                     logger.warning(
                         f"Grounds validation failed for combined result '{clean_val_str}'. Launching retry loop with agent_grounds."
@@ -1777,8 +1820,7 @@ async def _run_agent_extraction_impl(
                     and isinstance(combined_data.amounts, list)
                     and len(combined_data.amounts) > 0
                 ):
-                    total = sum(combined_data.amounts)
-                    amt_val = f"{total:.2f}" if total > 0 else None
+                    amt_val = _claims_total(combined_data.amounts)
                 results["claims_amount"] = {
                     "value": amt_val,
                     "confidence": combined_data.claims_amount_confidence,
@@ -2815,8 +2857,7 @@ async def _run_agent_extraction_impl(
                         and isinstance(data.amounts, list)
                         and len(data.amounts) > 0
                     ):
-                        total = sum(data.amounts)
-                        val = f"{total:.2f}" if total > 0 else None
+                        val = _claims_total(data.amounts)
                     else:
                         val = None
 
@@ -2896,6 +2937,11 @@ async def _run_agent_extraction_impl(
                                     matched_ground = vg
                                     break
 
+                            if not matched_ground and field_review.reject(
+                                "grounds", data.grounds, "", "Основание вне перечня РТК."
+                            ):
+                                val = data.grounds
+                                break
                             if matched_ground:
                                 val = matched_ground
                                 break

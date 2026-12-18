@@ -289,7 +289,7 @@ def test_completion_is_explicit_only(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_missing_date", [False, True, "manual", "no_case", "foreign", "jev", "rejected"])
-async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_path, retry_missing_date):
+async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_path, retry_missing_date, field_judge):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
 
@@ -309,9 +309,7 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
     responses = [SimpleNamespace(parsed=first, winner_model="test-model")]
     if retry_missing_date in {"jev", "rejected"}:
         first["document_is_completion_act"]["quote"] = "Неточная цитата"
-        score = .9 if retry_missing_date == "jev" else .1
-        monkeypatch.setattr(service.jev, "call_llm_json_with_fallback", lambda **kw: SimpleNamespace(
-            parsed={"answers": {k: {"type": "noul", "noul": score} for k in kw["decisions_questions"]}}))
+        field_judge.score = .9 if retry_missing_date == "jev" else .1
     if retry_missing_date == "manual":
         responses = [None, SimpleNamespace(parsed={}, winner_model="deepseek/deepseek-v4.1-flash-1214")]
     elif retry_missing_date in {"no_case", "foreign"}:
@@ -361,9 +359,9 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
             assert sent["human_review_required"] == payload["human_review_required"] == (retry_missing_date == "rejected")
             with sessions() as session:
                 stored = session.query(models.StructuredVersion).one().data
-                assert stored["document_is_completion_act"]["value"] is (True if retry_missing_date == "jev" else None)
+                assert stored["document_is_completion_act"]["value"] is True
             if retry_missing_date == "rejected":
-                assert payload["validation_status"] == "errors" and payload["fields"]["debt_release_status"]["value"] is None
+                assert payload["validation_status"] == "errors" and payload["fields"]["debt_release_status"]["value"] == "applies"
                 return
         if retry_missing_date == "manual":
             await worker._process_pipeline_run_impl("completion-run")
@@ -385,7 +383,7 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
             return
         if retry_missing_date in {"no_case", "foreign"}:
             for answer in (payload, webhook.await_args.args[1]):
-                assert answer["fields"]["case_number"]["value"] is None
+                assert answer["fields"]["case_number"]["value"] == ("А77-12/2026" if retry_missing_date == "foreign" else None)
                 assert answer["fields"]["judicial_act_date"]["value"] == "2026-01-31"
                 assert answer["human_review_required"] and answer["validation_status"] == "errors"
             return

@@ -4,11 +4,12 @@ import json
 import re
 
 import httpx
+from ocr_platform.services import field_review
 from ocr_platform.observability import timeline
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.services.model_json import current_recovery
-from ocr_platform.services.split_terms import repair_terms
+from ocr_platform.services.split_terms import align_value, contains_literal, repair_terms
 from pydantic import BaseModel, ConfigDict
 
 CASE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -160,8 +161,12 @@ def rtk_case_field(text: str, pattern: str) -> dict:
 
 def _confirmed(reply: CaseReply, header: str, profile: str) -> str | None:
     raw, quote = reply.case_number, reply.quote
-    if not raw or len(raw) > 240 or not quote or len(quote) > 240 or quote not in header or not _NUMBER.fullmatch(raw):
+    if not raw or len(raw) > 240 or not quote or len(quote) > 240 or not _NUMBER.fullmatch(raw):
         return None
+    if not contains_literal(header, quote):
+        return None
+    # Keep competing references and suffixes visible to the full-number check.
+    quote, header = align_value(quote, raw), align_value(header, raw)
     number = _canonical(raw)
     if {_canonical(m[0]) for m in _NUMBER.finditer(quote)} != {number}:
         return None
@@ -204,7 +209,7 @@ async def recover_case(text: str, profile: str, fields: dict, config: dict) -> N
         candidate = CaseReply.model_validate(payload)
         if candidate.case_number is None and candidate.quote is None:
             return
-        if not _confirmed(candidate, header, profile):
+        if not field_review.current.get() and not _confirmed(candidate, header, profile):
             raise ValueError("unsupported case")
 
     try:
@@ -231,6 +236,11 @@ async def recover_case(text: str, profile: str, fields: dict, config: dict) -> N
         recovery.stop([f"{CASE_MODEL}: {describe_error(failure)}"], terminal=True)
     value = _confirmed(reply, header, profile) if reply else None
     timeline.event("case_number_lookup", private={"confirmed": bool(value)})
+    name = "document_case_number" if profile == "rtk3" else "case_number"
+    if not value and reply and field_review.reject(
+        name, reply.case_number, reply.quote, "Номер дела не подтверждён в шапке документа."
+    ):
+        value = reply.case_number
     if not value:
         return
     fields["case_number"] = {

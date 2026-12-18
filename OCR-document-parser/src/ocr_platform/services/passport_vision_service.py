@@ -14,6 +14,7 @@ import httpx
 import pymupdf
 from PIL import Image, ImageOps, ImageSequence
 
+from ocr_platform.services import field_review
 from ocr_platform.services.split_terms import repair_terms
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.settings import get_settings
@@ -244,6 +245,13 @@ def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = Fa
     for name, original in data.items():
         if isinstance(original, str) and original.strip() and results[name]["value"] is None:
             timeline.rejection("field_evidence", field_name=name)
+            lines = raw_text.splitlines()
+            quote = next((line for line in lines if original.casefold() in line.casefold()),
+                         raw_text if len(lines) == 1 else "")
+            if name != "post_index" and field_review.reject(
+                name, original, quote, "Значение отклонено проверкой формата паспорта."
+            ):
+                results[name]["value"] = original
     results["_raw_text"] = raw_text
     return results
 
@@ -347,7 +355,7 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
                 if details["terminal"]:
                     break
         timeline.model_outcome("passport", failures, model, exhausted=True)
-        recovery.stop(reasons)
+        recovery.stop(reasons, terminal=details["terminal"])
         return None
 
     async with httpx.AsyncClient(timeout=float(config.get("timeout_seconds", 180))) as client:

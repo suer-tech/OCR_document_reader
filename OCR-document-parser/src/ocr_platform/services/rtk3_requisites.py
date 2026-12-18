@@ -5,6 +5,12 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
+from ocr_platform.services.split_terms import (
+    align_value,
+    contains_literal,
+    repair_dates,
+)
+
 
 def compact(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().casefold()
@@ -184,8 +190,10 @@ def registry_prefix_matches(name: str, quote: str) -> bool:
 
 
 def creditor_value(value: str | None, quote: str, text: str) -> Requisite:
-    if not value or not quote.strip() or compact(quote) not in compact(text):
+    if not value or not contains_literal(text.casefold(), compact(quote)):
         return Requisite(None, problem="Наименование кредитора не подтверждено буквальной цитатой.")
+    printed = quote
+    quote = align_value(quote, value)
     normalized = normalize_creditor(value)
     if not registry_prefix_matches(normalized, quote):
         return Requisite(None, quote, "В цитате нет подтверждения полного имени кредитора.")
@@ -205,7 +213,7 @@ def creditor_value(value: str | None, quote: str, text: str) -> Requisite:
         return Requisite(None, quote, "Наименование кредитора не соответствует организации в цитате.")
     if not form and len(source_forms) == 1 and normalized != "Банк ВТБ":
         normalized = normalize_creditor(next(iter(source_forms)) + " " + normalized)
-    return Requisite(normalized, quote)
+    return Requisite(normalized, printed)
 
 
 INN = re.compile(r"\b(?:ИНН|идентификационный\s+номер\s+налогоплательщика)\s*[:№]?\s*([0-9]{12}|[0-9]{10})(?![0-9])", re.I)
@@ -379,7 +387,7 @@ def dates(text: str) -> list[tuple[str, str]]:
 def date_value(value: str | None, quote: str) -> str | None:
     if not value or not re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}", value):
         return None
-    return value if any(candidate == value for candidate, _ in dates(quote)) else None
+    return value if any(candidate == value for candidate, _ in dates(repair_dates(quote))) else None
 
 
 def ruling_date(text: str) -> Requisite:

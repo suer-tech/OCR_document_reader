@@ -8,6 +8,7 @@ import json
 import math
 from time import perf_counter
 
+from ocr_platform.services import field_review
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.observability.metrics import COURT_REGEX_JEV_FIELDS_COUNT, COURT_REGEX_JEV_DURATION_SECONDS
 from ocr_platform.services.court_field_rules import FIELD_RULES
@@ -247,7 +248,9 @@ async def _extract_verified_court_fields(
         COURT_REGEX_JEV_FIELDS_COUNT.labels(field="financial_manager_full_name", status="source_conflict_review").inc()
         logger.warning("court_manager_source_conflict", document_id=document_id, pipeline_run_id=pipeline_run_id,
                        field="financial_manager_full_name", problem="source_conflict_manager_is_debtor")
-    await _verify_report_flag(output, text, verification)
+    review = field_review.current.get()
+    if not review or "early_report_required" not in review.proposals:
+        await _verify_report_flag(output, text, verification)
     _validate_relationships(output, text)
     for name, item in output.items():
         if fields_config[name].get("required", False) and item.get("value") in (None, "", []):

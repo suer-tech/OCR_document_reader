@@ -13,7 +13,8 @@ import httpx
 from requests.exceptions import ConnectionError, RequestException, Timeout
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
 
-from ocr_platform.services.split_terms import literal_pattern, repair_terms
+from ocr_platform.services import field_review
+from ocr_platform.services.split_terms import align_value, literal_pattern, repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
@@ -270,6 +271,7 @@ def _model_fact(
         length = 12 if name == "debtor_inn" else len(fact.value)
         if length not in {10, 12} or not re.fullmatch(r"[0-9]+", fact.value) or len(fact.value) != length:
             return None
+        fact = fact.model_copy(update={"quote": align_value(fact.quote, fact.value)})
         inns = set(req.INN.findall(fact.quote))
         if fact.value not in inns or (len(inns) > 1 and not confirmed):
             return None
@@ -357,6 +359,11 @@ def _scalar_fields(
             if not creditor or not proposed_creditor or req.identity(creditor) != req.identity(proposed_creditor.value):
                 # A confirmed number cannot be paired with a different legal entity.
                 value = None
+        if (review := field_review.current.get()) and not approved and fact:
+            review.remember(name, fact.value, fact.quote)
+        if (not approved and fact and value is None and field_review.reject(
+                name, fact.value, fact.quote, f"Цитата не подтверждает значение {name} для этого требования.")):
+            value = fact.value
         issue = "" if value is not None or not configured[name].get("required") else (
             f"Не установлено обязательное значение РТК3: {name}."
         )
@@ -956,6 +963,35 @@ def _fits_award(row: dict, total: CourtTotal | None, text: str) -> bool:
     return sanctions is None or fee is None or printed in (net, net + fee)
 
 
+def _retain_amount_patch(claims, index, field, patch):
+    """The missing-cell retry can itself yield a disputed model answer."""
+    if not field_review.current.get() or not patch or not patch.items:
+        return
+    rows = claims["claims"]["value"]
+    row = rows[index]
+    if row.get(field) is not None:
+        return
+    proposed = [item for item in patch.items if item.kind in CATEGORY_FIELDS[field]]
+    if not proposed:
+        return
+    for pos, item in enumerate(proposed):
+        field_review.reject(f"claims/{index}/patch/{pos}/{field}", item.amount, item.quote,
+                            "Повторно найденная сумма не подтверждена цитатой или итогом требования.")
+    amounts = [money(item.amount) for item in proposed]
+    if None in amounts:
+        row[field] = proposed[0].amount if len(proposed) == 1 else None
+        return
+    row[field] = _decimal(sum(amounts))
+    for target, left, right in [("claimed_amount", "principal_debt", "financial_sanctions"),
+                                ("total_amount", "claimed_amount", "pau_only_amount")]:
+        a, b = money(row[left]), money(row[right])
+        if row[target] is None and a is not None and b is not None:
+            row[target] = _decimal(a + b)
+    values = [money(r["claimed_amount"]) for r in rows]
+    if not claims["claims"].get("_incomplete_layout") and None not in values and claims["total_claimed_amount"]["value"] is None:
+        claims["total_claimed_amount"]["value"] = _decimal(sum(values))
+
+
 async def _clarify_money(text, profile, context, response, fields, claims, confirmed_absence):
     rows = claims["claims"]["value"]
     evidence = response.get("claims") or []
@@ -976,6 +1012,9 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
             continue
         ranges = act.queue_ranges(claim.decision_quote, row["priority_queue"])
         for field, question in prompts.items():
+            if field_review.current.get() and (field == "included_total" or
+                    any(c.kind in CATEGORY_FIELDS[field] for c in claim.components)):
+                continue
             if field == "included_total":
                 stated = claim.included_total
                 if not stated.value or (money(stated.value) is not None and quoted(stated.quote, claim.decision_quote)
@@ -1014,7 +1053,8 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
             continue
         if not patch.complete:
             continue
-        patch = await rtk3_ambiguity.resolve_patch(patch, current, text, profile["models"]["verification"])
+        if not field_review.current.get():
+            patch = await rtk3_ambiguity.resolve_patch(patch, current, text, profile["models"]["verification"])
         expected = "sanctions" if field == "financial_sanctions" else "separate_duty"
         absent = set(confirmed_absence)
         if any(not quoted(item.quote, anchor) or not amount_supported(item.amount, item.quote, anchor, act=act, ranges=ranges)
@@ -1055,6 +1095,9 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
         if (len(output) == len(rows) and output[index][field] is not None
                 and all(preserves_values(info["value"], candidate[k]["value"]) for k, info in claims.items())):
             evidence, claims, confirmed_absence = updated, candidate, absent
+    for key, (index, field) in targets.items():
+        if field in CATEGORY_FIELDS:
+            _retain_amount_patch(claims, index, field, answers.get(key))
     return claims
 
 
@@ -1121,6 +1164,8 @@ async def _recover_numbers(text: str, config: dict, fields: dict) -> None:
         return
     info = found["case_number"]
     document, main = normalize_case(info["value"])
+    if (review := field_review.current.get()) and "document_case_number" in review.disputes:
+        fields["document_case_number"] = _field(info["value"], quote=info["evidence"], route="deepseek")
     pair = {"document_case_number": document, "case_number": main}
     if not main or any(fields.get(k, {}).get("value") not in (None, v) for k, v in pair.items()):
         return
@@ -1158,7 +1203,7 @@ async def extract_fields(
         await _recover_numbers(text, profile["models"]["llm_extraction"], fields)
     verification = profile["models"]["verification"]
     for name in ("debtor_inn", "grounds"):
-        if name in fields and not fields[name]["value"] and name not in verified:
+        if not field_review.current.get() and name in fields and not fields[name]["value"] and name not in verified:
             await _resolve_fact(name, response.get(name), fields, text, verification)
     timeline.snapshot("before_creditor_lookup", fields)
     unresolved = await _enrich_creditor_inn(fields, text, candidates.creditor_tax_subject,
@@ -1168,9 +1213,15 @@ async def extract_fields(
                                [], {}, creditor_subject=unresolved)
         fact = answer.get("creditor_inn")
         value = _model_fact("creditor_inn", fact, text, unresolved, unresolved)
+        if (review := field_review.current.get()) and fact:
+            review.remember("creditor_inn", fact.value, fact.quote)
+        if not value and fact and field_review.reject(
+            "creditor_inn", fact.value, fact.quote, "ИНН не подтверждён для кредитора."
+        ):
+            value = fact.value
         if value:
             fields["creditor_inn"] = _field(value, quote=fact.quote, route=answer.get("_route", "gemini_argon"))
-        else:
+        elif not field_review.current.get():
             await _resolve_fact("creditor_inn", fact, fields, text, verification, unresolved)
     debtor_inn = fields.get("debtor_inn", {}).get("value")
     if debtor_inn and debtor_inn == fields.get("creditor_inn", {}).get("value"):
@@ -1178,16 +1229,21 @@ async def extract_fields(
             issue="Один ИНН указан у двух разных участников.", route=fields["creditor_inn"]["extraction_route"],
         )
 
-    if response.get("claims"):
+    if response.get("claims") and not field_review.current.get():
         response["claims"] = [await rtk3_ambiguity.resolve_claim(c, text, verification) for c in response["claims"]]
     claims = _model_claims(text, profile, response, fields)
-    claims = await _clarify_evidence(text, profile, context, response, fields, claims)
+    if not field_review.current.get():
+        claims = await _clarify_evidence(text, profile, context, response, fields, claims)
     rows = claims["claims"]["value"]
     # Keep the original row indices. A full-schema answer can contain discarded or merged rows.
     evidence = response.get("claims") or []
     anchors = [Claim(c.breakdown_quote or c.decision_quote, {}, None) for c in evidence]
     confirmed_absence: set[tuple[int, str]] = set()
-    missing = [i for i, row in enumerate(rows) if row["principal_debt"] is None]
+    missing = [i for i, row in enumerate(rows) if row["principal_debt"] is None and not (
+        field_review.current.get() and i < len(evidence) and any(
+            c.kind in CATEGORY_FIELDS["principal_debt"] for c in evidence[i].components
+        )
+    )]
     if missing and len(anchors) == len(rows):
         retry_types = {_claim_key(i, "principal_debt"): (Components | None, ...) for i in missing}
         patches = await _gemini(text, profile["models"]["llm_extraction"], context, retry_types, anchors, {},
@@ -1197,7 +1253,7 @@ async def extract_fields(
             patch = patches.get(key)
             current = response["claims"][i]
             absent = set(confirmed_absence)
-            if patch and patch.items:
+            if patch and patch.items and not field_review.current.get():
                 patch = await rtk3_ambiguity.resolve_patch(patch, current, text, verification)
             if patch and not patch.items and _confirmed_no_principal(patch, current, rows[i], anchors[i].quote, text):
                 absent.add((i, "principal_debt"))
@@ -1220,24 +1276,47 @@ async def extract_fields(
                 response, claims, confirmed_absence = updated, candidate, absent
     timeline.snapshot("before_money_check", claims)
     claims = await _clarify_money(text, profile, context, response, fields, claims, confirmed_absence)
+    if missing and len(anchors) == len(rows):
+        for i in missing:
+            _retain_amount_patch(claims, i, "principal_debt", patches.get(_claim_key(i, "principal_debt")))
     timeline.snapshot("after_money_check", claims)
     printed = response.get("document_included_total")
     final_rows = claims["claims"]["value"]
-    if (printed and len(final_rows) > 1 and response.get("claims_complete") is True
-            and printed.scope != "unknown" and quoted(printed.quote, text)
-            and amount_supported(printed.amount, printed.quote, text, act=AwardSource(text))):
-        column = "total_amount" if printed.scope == "with_duty" else "claimed_amount"
-        values = [money(row[column]) for row in final_rows]
-        if all(n is not None for n in values):
-            _flag_parent_total_conflict(claims, sum(values) != money(printed.amount))
+    if printed and len(final_rows) > 1 and response.get("claims_complete") is True:
+        reason = None
+        if (printed.scope == "unknown" or not quoted(printed.quote, text)
+                or not amount_supported(printed.amount, printed.quote, text, act=AwardSource(text))):
+            reason = "Общий итог не подтверждён цитатой акта."
+        else:
+            column = "total_amount" if printed.scope == "with_duty" else "claimed_amount"
+            values = [money(row[column]) for row in final_rows]
+            if all(n is not None for n in values):
+                conflict = sum(values) != money(printed.amount)
+                if conflict and field_review.current.get():
+                    reason = "Общий итог в акте расходится с суммой по договорам."
+                else:
+                    _flag_parent_total_conflict(claims, conflict)
+        if reason and field_review.reject("claims/document_included_total", printed.amount, printed.quote, reason):
+            # Keep the reported amount separate from the computed row totals.
+            claims["claims"]["evidence"] = {
+                "document_included_total": printed.model_dump(include={"amount", "scope", "quote"})
+            }
     fields.update(claims)
     if fields.get("pledge_resolution", {}).get("value") is None:
         pledge = response.get("document_pledge")
         status = _document_pledge(pledge, text, claims["claims"]["value"])
+        if status is None and pledge and field_review.reject(
+            "pledge_resolution", pledge.value, pledge.quote, "Залоговый статус не подтверждён решением."
+        ):
+            status = pledge.value
         if status is not None:
             route = response.get("_pledge_route", response.get("_route", "gemini_argon"))
             fields["pledge_resolution"] = _field(status, quote=pledge.quote, route=route)
             fields["secured_by_pledge"] = _field(status == "yes", quote=pledge.quote, route="computed")
+    if review := field_review.current.get():
+        fields["claims"].pop("_incomplete_layout", None)
+        for path, value, quote, reason in fields["claims"].pop("_disputes", []):
+            review.reject(path, value, quote, reason)
     if text != original:
         # Keep verbatim grounds and cited fragments in the source spelling.
         for name, item in fields.items():

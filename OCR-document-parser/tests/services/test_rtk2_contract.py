@@ -259,7 +259,7 @@ async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, t
     assert stored == {**original, "processing_started_at": sent["fields"]["processing_started_at"]["value"]}
 
 
-async def worker_result(monkeypatch, tmp_path, text):
+async def worker_result(monkeypatch, tmp_path, text, profile_id="rtk2"):
     from fastapi.testclient import TestClient
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -281,9 +281,9 @@ async def worker_result(monkeypatch, tmp_path, text):
     path = tmp_path / "ruling.txt"
     path.write_text(text, encoding="utf-8")
     with sessions() as session:
-        session.add(models.Document(id="doc-rtk2", source_type="external", document_type="rtk2"))
+        session.add(models.Document(id="doc-rtk2", source_type="external", document_type=profile_id))
         session.add(models.DocumentFile(document_id="doc-rtk2", storage_path=str(path), file_type="text"))
-        session.add(models.PipelineRun(id="run-rtk2", document_id="doc-rtk2", profile_id="rtk2", status="queued",
+        session.add(models.PipelineRun(id="run-rtk2", document_id="doc-rtk2", profile_id=profile_id, status="queued",
                                       webhook_url="https://callback.invalid"))
         session.commit()
     try:

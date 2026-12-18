@@ -127,7 +127,10 @@ class FieldValue(BaseModel):
         default=None,
         description="Для отчёта финансового управляющего: page (номер страницы PDF или кадра изображения с 1, "
         "для DOCX, DOC и текста — номер текстового блока 1), "
-        "table, row, column или quote. В таблицах источники по ячейкам лежат в value.rows[].sources.",
+        "table, row, column или quote. В таблицах источники по ячейкам лежат в value.rows[].sources. "
+        "Для claims в РТК-3 спорный итог акта хранится в document_included_total отдельно от сумм по строкам, "
+        "спорные компоненты доступны в components по пути проверки. "
+        "Для проверяемых границ частей судебного акта сохраняются исходные цитаты начала и конца.",
     )
 
     @field_validator("evidence", mode="before")

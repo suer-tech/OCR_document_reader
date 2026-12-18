@@ -103,7 +103,31 @@ def extract_text_from_pdf(file_path: str, *, skip_page_numbers: bool = False) ->
         return ""
 
 
-def extract_text_with_pymupdf(file_path: str) -> str:
+def _restore_pdf_header(page: pymupdf.Page, text: str, title: str) -> str:
+    """Some forms write the header table last, after the title and body."""
+    if not text.lstrip().casefold().startswith(title.casefold()):
+        return text
+    blocks = page.get_text("blocks", flags=pymupdf.TEXTFLAGS_TEXT)
+    heading_index = next((i for i, block in enumerate(blocks) if block[4].strip()), None)
+    if heading_index is None or blocks[heading_index][4].strip().casefold() != title.casefold():
+        return text
+
+    # Move only a contiguous suffix entirely above the heading. Sorting by
+    # row would interleave labels and multi-line values in adjacent columns.
+    _, top, _, bottom = blocks[heading_index][:4]
+    split = len(blocks)
+    while split > heading_index + 1 and blocks[split - 1][3] <= top:
+        split -= 1
+    if split == len(blocks) or any(
+        b[4].strip() and b[1] < bottom for b in blocks[heading_index + 1:split]
+    ):
+        return text
+    header = "".join(b[4] for b in blocks[split:])
+    body = "".join(b[4] for b in blocks[:split])
+    return header + body if body + header == text else text
+
+
+def extract_text_with_pymupdf(file_path: str, *, header_title: str | None = None) -> str:
     """
     Извлечение текста через PyMuPDF (fitz).
     Может находить текст в PDF, где pdfplumber не справляется.
@@ -120,6 +144,8 @@ def extract_text_with_pymupdf(file_path: str) -> str:
                 page_text = page.get_text() or ""
                 if damaged_pdf_layer(page_text):
                     return ""
+                if header_title and page.number == 0:
+                    page_text = _restore_pdf_header(page, page_text, header_title)
                 text_parts.append(page_text)
         return "\n".join(text_parts).strip()
     except Exception as exc:
@@ -296,6 +322,8 @@ def extract_text_at_ingest(
                 )
             if reader_source == "pdfplumber" and (ocr_config or {}).get("skip_page_numbers"):
                 text = reader(file_path, skip_page_numbers=True)
+            elif reader_source == "pymupdf" and (ocr_config or {}).get("pdf_header_title"):
+                text = reader(file_path, header_title=ocr_config["pdf_header_title"])
             else:
                 text = reader(file_path)
             if usable_pdf_text(text):

@@ -9,6 +9,7 @@ applicable_sources: [crm, email, portal, external, other]
 models:
   ocr:
     pdf_text_engine: pymupdf
+    pdf_header_title: "Заявление"
     direct_vision_fallback: true
   llm_extraction:
     provider: router_ai

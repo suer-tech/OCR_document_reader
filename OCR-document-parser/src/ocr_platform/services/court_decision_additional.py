@@ -7,6 +7,9 @@ from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, StrictInt
 
+from ocr_platform.services import field_review
+from ocr_platform.services.split_terms import contains_literal
+
 T = TypeVar("T")
 
 
@@ -72,6 +75,8 @@ def additional_fields_result(
             result[name] = dict(duration_field)
             continue
         item = getattr(data, name)
+        if review := field_review.current.get():
+            review.remember(name, item.value, item.evidence)
         result[name] = {
             "value": item.value,
             "reasoning": item.reasoning,
@@ -79,7 +84,9 @@ def additional_fields_result(
             "source": "court_decision",
         }
 
-        def reject(reason: str) -> None:
+        def reject(reason: str, name=name, item=item) -> None:
+            if field_review.reject(name, item.value, item.evidence, reason):
+                return
             result[name].update(value=None, confidence=0, reasoning=reason, validation_issue=reason)
 
         if item.ambiguous:
@@ -88,7 +95,7 @@ def additional_fields_result(
         if item.value is None:
             continue
         if item.value != "not_specified" and (
-            not item.evidence or _normalized(item.evidence) not in _normalized(text)
+            not item.evidence or not contains_literal(text.casefold().replace("ё", "е"), _normalized(item.evidence))
         ):
             reject("Значение не подтверждено дословным фрагментом документа")
             continue

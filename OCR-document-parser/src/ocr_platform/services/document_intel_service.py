@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any
+
+from ocr_platform.services.model_json import refusal_scope
 
 
+@refusal_scope
 async def simple_extract_fields(
     text: str,
     profile_config: dict[str, Any],
@@ -12,7 +15,29 @@ async def simple_extract_fields(
     storage_path: str | None = None,
     *,
     content_type: str | None = None,
-) -> Dict[str, dict]:
+) -> dict[str, dict]:
+    from ocr_platform.services import field_review
+
+    review = field_review.Review(text, profile_config, profile_id, pipeline_run_id, document_id)
+    token = field_review.current.set(review)
+    try:
+        fields = await _extract_fields(text, profile_config, profile_id, pipeline_run_id, document_id,
+                                       storage_path, content_type=content_type)
+        return await review.finish(fields)
+    finally:
+        field_review.current.reset(token)
+
+
+async def _extract_fields(
+    text: str,
+    profile_config: dict[str, Any],
+    profile_id: str,
+    pipeline_run_id: str,
+    document_id: str,
+    storage_path: str | None = None,
+    *,
+    content_type: str | None = None,
+) -> dict[str, dict]:
     """
     Извлечь структурированные поля из текста или оригинальных страниц документа.
 

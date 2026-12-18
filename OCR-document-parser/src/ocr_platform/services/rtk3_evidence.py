@@ -17,8 +17,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 import httpx
 
+from ocr_platform.services import field_review
 from ocr_platform.config.settings import get_settings
 from ocr_platform.services import rtk3_requisites as requisites
+from ocr_platform.services.split_terms import contains_literal, literal_pattern
 from ocr_platform.services.model_json import recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.observability.logging import get_logger
@@ -171,7 +173,8 @@ def quoted(quote: str, text: str) -> bool:
     if not quote.strip():
         return False
     value = compact(quote)
-    return value in compact(text) or "\n" in text and value in compact(remove_currency_page_marker(text))
+    return contains_literal(text.casefold(), value) or (
+        "\n" in text and contains_literal(remove_currency_page_marker(text).casefold(), value))
 
 
 OPERATIVE = re.compile(r"\bо\s*п\s*р\s*е\s*д\s*[еи]\s*л\s*и\s*л[аи]?\s*(?:[:：]|(?=\r?\n))", re.I)
@@ -193,8 +196,9 @@ def ordinary_admission_without_pledge(quote: str, decision: str, text: str) -> b
     markers = list(OPERATIVE.finditer(text))
     if not markers:
         return False
-    _, found, tail = compact(text[markers[-1].end():]).partition(citation)
-    return bool(found and re.search(r"\bобжалован\w*\b|\bсудья\b|электронная подпись", tail))
+    order = text[markers[-1].end():].casefold()
+    found = re.search(literal_pattern(citation), order)
+    return bool(found and re.search(r"\bобжалован\w*\b|\bсудья\b|электронная подпись", order[found.end():]))
 
 
 SEPARATE_SANCTIONS = re.compile(
@@ -384,11 +388,17 @@ class AwardSource:
     def order(self, quote: str) -> tuple[int, str]:
         excerpt = compact(quote)
         start = self.text.find(excerpt, self.operative)
+        end = start + len(excerpt)
         # A request copied from the reasons is not an admission. Only a
         # breakdown linked to a confirmed order may precede the marker.
+        if not excerpt:
+            return -1, ""
         if start < 0:
-            return start, ""
-        decision = self.admitted[start:start + len(excerpt)]
+            match = re.compile(literal_pattern(excerpt)).search(self.text, self.operative)
+            if not match:
+                return -1, ""
+            start, end = match.span()
+        decision = self.admitted[start:end]
         command = _ORDER_VERB.search(decision)
         position = start + (command.start() if command else 0)
         return self.linked_verbs.get(position, position), decision
@@ -511,8 +521,13 @@ def queue_supported(claim: ClaimEvidence, text: str, decision: str, *, allow_sha
 
     quote = claim.priority_queue.quote
     if quoted(quote, claim.decision_quote):
-        start = compact(claim.decision_quote).find(compact(quote))
-        quote = decision[start:start + len(compact(quote))]
+        # A refusal in the order is masked with underscores. Locate the
+        # original quote before applying that mask to the same span.
+        original = compact(claim.decision_quote)
+        span = re.search(literal_pattern(compact(quote)), original if len(original) == len(decision) else decision)
+        if not span:
+            return False
+        start, quote = span.start(), decision[span.start():span.end()]
         if not quote.strip("_ "):
             return False
         queues = {value for marker, value in _queue_markers(decision)
@@ -651,7 +666,7 @@ def inherited_order(quote: str, text: str) -> bool:
     source, fragment = compact(text), compact(quote)
     if not fragment:
         return False
-    for match in re.finditer(re.escape(fragment), source):
+    for match in re.finditer(literal_pattern(fragment), source):
         prefix = source[:match.start()]
         markers = list(re.finditer(r"о\s*п\s*р\s*е\s*д\s*е\s*л\s*и\s*л\s*:", prefix))
         if not markers:
@@ -812,7 +827,7 @@ def build_fields(
         has_role = bool(f and re.search(role, f.quote, re.IGNORECASE))
         if f and not has_role and name == "debtor_inn":
             source = compact(text)
-            for occurrence in re.finditer(re.escape(compact(f.quote)), source):
+            for occurrence in re.finditer(literal_pattern(compact(f.quote)), source):
                 prefix = source[:occurrence.start()][-100:].rstrip()
                 if re.search(r"(?:должник[а-яё]*|гражданин[а-яё]*|реестр[а-яё]* требований кредиторов)\s*[-—–,:]?\s*$", prefix):
                     has_role = True
@@ -853,6 +868,16 @@ def build_fields(
     put("grounds_ocr", grounds.quote if grounds else None, grounds.quote if grounds else "")
 
     rows, problems, ledger_reasons = [], [], []
+    # Trial patches are scored before merge. Only emit disputes from the chosen rows.
+    disputes = []
+    reviewing = field_review.current.get() is not None and not recover_from_source
+
+    def dispute(key, value, quote, reason):
+        if not reviewing or value is None or value == "":
+            return False
+        disputes.append((f"claims/{len(rows)}/{key}", value, quote, reason))
+        return True
+
     incomplete_layout = False
     if not evidence.claims_complete or evidence.uncertainty:
         problems.append(evidence.uncertainty or "Не подтверждена полнота требований.")
@@ -860,6 +885,7 @@ def build_fields(
     seen_orders: dict[int, list[tuple[str | None, str | None]]] = {}
     act = AwardSource(text)
     for claim_index, claim in enumerate(evidence.claims):
+        layout_issue = ""
         contracts = requisites.contract_numbers(claim.decision_quote)
         scoped_breakdown = len(contracts) > 1
         if scoped_breakdown:
@@ -867,9 +893,12 @@ def build_fields(
             if (len(scoped) != 1 or not scoped.keys() <= contracts.keys()
                     or not quoted(claim.breakdown_quote, text)
                     or not all(quoted(item.quote, claim.breakdown_quote) for item in claim.components)):
-                problems.append("Не разделены суммы по разным договорам.")
-                incomplete_layout = True
-                continue
+                layout_issue = "Не разделены суммы по разным договорам."
+                if not reviewing:
+                    problems.append(layout_issue)
+                    incomplete_layout = True
+                    continue
+                scoped = {}
             contracts = scoped
         number = next(iter(contracts.values())) if len(contracts) == 1 else None
         ledger_reasons.append(
@@ -888,9 +917,11 @@ def build_fields(
         queue = claim.priority_queue.value
         queue_issues = errors if recover_from_source else problems
         if queue not in QUEUES or not queue_supported(claim, text, decision, allow_shared=not recover_from_source):
-            queue_issues.append("Цитата не подтверждает требование за реестром." if queue == "За реестром"
-                                else "Не установлена очередь требования.")
-            queue = None
+            reason = ("Цитата не подтверждает требование за реестром." if queue == "За реестром"
+                      else "Не установлена очередь требования.")
+            if not dispute("priority_queue", queue, claim.priority_queue.quote, reason):
+                queue_issues.append(reason)
+                queue = None
         # Remainder-only claims have no components to deduplicate. A single
         # order can still cover distinct contracts or explicit priority queues.
         prior_claims = seen_orders.setdefault(position, [])
@@ -904,9 +935,18 @@ def build_fields(
         if total_position in seen_amounts or any(
                 (not contract or not other or contract == other) and (not queue or not priority or queue == priority)
                 for other, priority in prior_claims):
-            problems.append("Повтор требования по тому же распоряжению суда.")
+            layout_issue = "Повтор требования по тому же распоряжению суда."
+            # Confirming a row's fields cannot establish a second award.
+            problems.append(layout_issue)
             incomplete_layout = True
-            continue
+            if not reviewing:
+                continue
+        if layout_issue:
+            errors.append(layout_issue)
+            dispute("priority_queue", queue, claim.priority_queue.quote, layout_issue)
+            if claim.pledge_resolution != "unknown":
+                dispute("pledge_resolution", claim.pledge_resolution, claim.pledge_quote, layout_issue)
+            dispute("is_salary_or_severance", claim.is_salary_or_severance, claim.salary_quote, layout_issue)
         prior_claims.append((contract, queue))
         complete = claim.components_complete and (bool(claim.components) or claim.principal_by_remainder)
         if not complete:
@@ -936,7 +976,8 @@ def build_fields(
         amounts = {kind: Decimal(0) for kind in ["principal", "interest", "sanction", "duty", "prior_cost", "contract_cost"]}
         supported_kinds = set()
         invalid_categories = set()
-        for component in claim.components:
+        unsupported_amounts = {}
+        for component_index, component in enumerate(claim.components):
             # The model may call an old order's fee 'duty'; its explicitly
             # quoted origin determines the accounting category, not the label.
             if component.kind == "duty" and previous_cost(component.quote):
@@ -950,11 +991,14 @@ def build_fields(
             if breakdown and (scoped_breakdown or not quoted(component.quote, context)):
                 context = breakdown
             origin = _amount_position(component.amount, component.quote, context, act=act, ranges=ranges)
+            component_errors = list(errors) if reviewing else []
             if amount is None or not quoted(component.quote, context) or origin is None or origin in seen_amounts:
-                invalid_categories.add(category)
-                problems.append("Неподтверждённый, повторный или некорректный денежный компонент.")
-                continue
-            component_errors = []
+                reason = "Неподтверждённый, повторный или некорректный денежный компонент."
+                if not reviewing:
+                    invalid_categories.add(category)
+                    problems.append(reason)
+                    continue
+                component_errors.append(reason)
             patterns = {"principal": r"долг|задолжен|требован", "interest": r"процент",
                         "sanction": r"неустойк|пен[ияеь]|штраф|санкц|мораторн",
                         "duty": r"(?:гос[–-]?)?пошлин", "prior_cost": r"пошлин|судебн\w*\s+расход|издерж|исполнительн\w*\s+надпис",
@@ -986,12 +1030,20 @@ def build_fields(
             if component.kind == "prior_cost" and not notarial_collection_cost(component.quote) and not re.search(
                     r"судебн\w*\s+приказ|решени|ранее|установлен\w*\s+судебн",
                     claim.decision_quote + " " + breakdown, re.IGNORECASE):
-                problems.append("Не подтверждено происхождение ранее присуждённых судебных расходов.")
-            if component_errors:
+                target = component_errors if reviewing else problems
+                target.append("Не подтверждено происхождение ранее присуждённых судебных расходов.")
+            if component_errors and dispute(f"components/{component_index}/{category}", component.amount,
+                                             component.quote, " ".join(component_errors)):
+                if amount is None:
+                    unsupported_amounts.setdefault(category, []).append(component.amount)
+                    invalid_categories.add(category)
+                    continue
+            elif component_errors:
                 problems.extend(component_errors)
                 invalid_categories.add(category)
                 continue
-            seen_amounts.add(origin)
+            if origin is not None:
+                seen_amounts.add(origin)
             amounts[component.kind] += amount
             supported_kinds.add(component.kind)
         principal = amounts["principal"] + amounts["interest"] + amounts["prior_cost"] + amounts["contract_cost"]
@@ -1002,8 +1054,16 @@ def build_fields(
         # component and total, but a second row must have independent evidence.
         if total_position is not None and not invalid_total:
             seen_amounts.add(total_position)
+        if reviewing and errors and stated.value:
+            dispute("included_total", stated.value, stated.quote, " ".join(errors))
+        if reviewing and (claim.components or stated.value):
+            errors.clear()
         if invalid_total:
-            problems.append("Явный итог требования не подтверждён окончательным решением.")
+            reason = "Явный итог требования не подтверждён окончательным решением."
+            if dispute("included_total", stated.value, stated.quote, reason):
+                invalid_total = explicit is None
+            else:
+                problems.append(reason)
         if claim.principal_by_remainder and complete:
             balance = principal_from_award(explicit, claim.total_scope, amounts["sanction"], amounts["duty"])
             if invalid_total or invalid_categories:
@@ -1016,11 +1076,20 @@ def build_fields(
                 principal = balance
         net = principal + amounts["sanction"]
         total = net + amounts["duty"]
+        inconsistent_total = missing_principal = False
         if stated.value and not invalid_total:
             allowed = {"with_duty": {total}, "without_duty": {net}, "unknown": {net, total}}
             lower_bound = total if claim.total_scope == "with_duty" else net
             if explicit is None or explicit < lower_bound or (complete and not invalid_categories and explicit not in allowed[claim.total_scope]):
-                errors.append("Компоненты не совпадают с явно указанным судом итогом.")
+                reason = "Компоненты не совпадают с явно указанным судом итогом."
+                # A missing principal is not a proposed zero. Retry just that absent component.
+                if (reviewing and principal == 0 and not supported_kinds.intersection(CATEGORY_FIELDS["principal_debt"])
+                        and explicit is not None and explicit > total and not claim.principal_by_remainder):
+                    missing_principal = True
+                else:
+                    inconsistent_total = dispute("included_total", stated.value, stated.quote, reason)
+                    if not inconsistent_total:
+                        errors.append(reason)
         elif not stated.value:
             problems.append("Нет независимого явно указанного итога требования; нужна проверка полноты сумм.")
         duty_only = amounts["duty"] > 0 and net == 0
@@ -1046,6 +1115,9 @@ def build_fields(
                 pledge_problems.append("Упоминание залога требует проверки связи с включённым требованием.")
         if pledge == "unknown":
             pledge_problems.append("Неоднозначный залоговый статус.")
+        if pledge_problems and pledge != "unknown" and dispute(
+                "pledge_resolution", pledge, claim.pledge_quote, " ".join(pledge_problems)):
+            pledge_problems.clear()
         if pledge_problems:
             # Collateral uncertainty cannot invalidate independently checked
             # arithmetic. It still requires review and must never publish an
@@ -1068,7 +1140,11 @@ def build_fields(
                 and itemized_debt_excludes_salary(claim.decision_quote + " " + breakdown, claim.components)):
             salary = False
         if salary is None and claim.is_salary_or_severance is not None:
-            problems.append("Не подтверждён признак зарплаты или выходного пособия.")
+            reason = "Не подтверждён признак зарплаты или выходного пособия."
+            if dispute("is_salary_or_severance", claim.is_salary_or_severance, claim.salary_quote, reason):
+                salary = claim.is_salary_or_severance
+            else:
+                problems.append(reason)
         # Unknown salary status must not erase independently supported money.
         # Hold uncertain amounts instead of exporting a partial sum as complete.
         known = set(claim.complete_categories) if not recover_from_source else set()
@@ -1084,7 +1160,7 @@ def build_fields(
             if not complete and not absent and (category not in known or not supported):
                 return None
             return format(amount, ".2f")
-        principal_value = fmt(principal, "principal_debt")
+        principal_value = None if missing_principal else fmt(principal, "principal_debt")
         sanctions_value = fmt(amounts["sanction"], "financial_sanctions")
         duty_value = fmt(amounts["duty"], "pau_only_amount")
         net_value = format(net, ".2f") if principal_value is not None and sanctions_value is not None else None
@@ -1099,6 +1175,11 @@ def build_fields(
                      "principal_debt": principal_value, "financial_sanctions": sanctions_value,
                      "pau_only_amount": duty_value, "claimed_amount": net_value,
                      "total_amount": total_value, "is_salary_or_severance": salary})
+        if reviewing and any(path == f"claims/{len(rows) - 1}/included_total" for path, *_ in disputes):
+            # Preserve the printed total separately from sums computed from the components.
+            rows[-1]["included_total"] = stated.value
+        for category, raw_amounts in unsupported_amounts.items():
+            rows[-1][category] = raw_amounts[0] if len(raw_amounts) == 1 else raw_amounts
         problems.extend(errors)
     if not rows:
         problems.append("Не установлены включённые требования.")
@@ -1107,7 +1188,7 @@ def build_fields(
     payers = [r for r in rows if money(r["claimed_amount"]) is not None and money(r["claimed_amount"]) > 0]
     duties = [r for r in rows if money(r["claimed_amount"]) == 0 and money(r["pau_only_amount"]) is not None
               and money(r["pau_only_amount"]) > 0]
-    if len(payers) == 1 and duties and money(payers[0]["pau_only_amount"]) is not None:
+    if not disputes and len(payers) == 1 and duties and money(payers[0]["pau_only_amount"]) is not None:
         payer = payers[0]
         extra = sum((money(r["pau_only_amount"]) for r in duties), Decimal(0))
         payer["pau_only_amount"] = format(money(payer["pau_only_amount"]) + extra, ".2f")
@@ -1138,6 +1219,10 @@ def build_fields(
         put("pledge_resolution", pledge)
         put("secured_by_pledge", pledge == "yes" if pledge else None)
     put("claims", rows, quote="\n".join(ledger_reasons), problem="; ".join(dict.fromkeys(problems)))
+    if disputes and "claims" in fields:
+        fields["claims"]["_disputes"] = disputes
+    if reviewing and incomplete_layout:
+        fields["claims"]["_incomplete_layout"] = True
     net_values = [money(row["claimed_amount"]) for row in rows]
     put("total_claimed_amount", format(sum(net_values, Decimal(0)), ".2f")
         if rows and evidence.claims_complete and not incomplete_layout and all(v is not None for v in net_values) else None)

@@ -7,7 +7,7 @@ from itertools import pairwise
 
 from requests.exceptions import RequestException
 
-from ocr_platform.services.split_terms import repair_terms
+from ocr_platform.services.split_terms import align_value, contains_literal, literal_pattern, repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services.rtk3_requisites import LEGAL_FORMS, TAX_OFFICE, private_or_mixed_subject, tax_identity
@@ -106,7 +106,7 @@ def _records(text: str, name: str) -> list[str]:
     title = re.search(r"(?im)^[ \t]*заявление\b", source)
     if title and ROLE.search(source[:title.start()]):
         source = source[:title.start()]
-    header = _header_key(source, name, text)
+    header = align_value(_header_key(source, name, text), name)
     # OCR may separate groups of digits inside a labelled identifier.
     header = re.sub(r"(?<!\d)[0-9](?:\s*[0-9]){9,14}(?!\s*\d)",
                     lambda m: re.sub(r"\s+", "", m[0]), header)
@@ -348,9 +348,9 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
         # Without a number, only transmit short corporate names or an explicitly
         # quoted business name. A free-form header may include another person.
         quoted = re.fullmatch(r'[^«»"“”„]{1,25}[«"“„][^«»"“”„]+[»"”]', name.strip())
-        one_line = any(re.search(r"(?<![\w-])" + re.escape(key) + r"(?![\w-])", _key(line))
+        one_line = any(re.search(r"(?<![\w-])" + literal_pattern(key) + r"(?![\w-])", _key(line))
                        for line in text[:10000].splitlines())
-        quoted_in_document = quoted and " ".join(name.split()).casefold() in " ".join(text[:10000].split()).casefold()
+        quoted_in_document = quoted and contains_literal(text[:10000].casefold(), name.casefold())
         if (not one_line and not quoted_in_document) or re.search(r"\b(?:г|д|кв)\.", key) or (not quoted and len(key.split()) > 3):
             _review(inn_field, "Нельзя отделить наименование организации от иных данных для поиска.")
             return

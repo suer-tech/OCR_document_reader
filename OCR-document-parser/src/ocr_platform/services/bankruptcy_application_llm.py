@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from functools import lru_cache
 from typing import Literal
 
 import httpx
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services import bankruptcy_application_jev as jev
+from ocr_platform.services import field_review
 from ocr_platform.services.field_retries import (
     MAX_EMPTY_FIELD_RETRIES,
     empty_value,
@@ -24,11 +26,16 @@ from ocr_platform.services.passport_vision_service import (
     _document_images,
     _normalize_passport_value,
 )
-from ocr_platform.services.split_terms import repair_terms
+from ocr_platform.services.split_terms import (
+    contains_literal,
+    literal_pattern,
+    repair_dates,
+    repair_terms,
+)
 
 SOURCE = "bankruptcy_llm"
-PROMPT_VERSION = "bankruptcy_header_argon_v3"
-VISION_PROMPT_VERSION = "bankruptcy_header_argon_vision_v3"
+PROMPT_VERSION = "bankruptcy_header_argon_v4"
+VISION_PROMPT_VERSION = "bankruptcy_header_argon_vision_v4"
 logger = get_logger(__name__)
 
 
@@ -74,7 +81,9 @@ evidence="", объясни отсутствие. Не ищи сведения �
 passport_series: 4 цифры без пробелов для паспорта РФ; для иностранного строго null.
 passport_number: 6 цифр для РФ, ведущие нули сохранять; иностранный номер целиком,
 не делить на серию/номер и не обрезать до 6 цифр.
-last_name, first_name, patronymic: только должник, с заглавной буквы, сохраняя ё,
+last_name, first_name, patronymic: только должник. Если падеж ясен, верни value
+в именительном падеже, а в debtor_header и evidence оставь исходные формы.
+Пиши с заглавной буквы, сохраняя ё,
 дефисы и составные части. При фамилии в скобках бери первое написание, скобки сохрани
 в evidence. Не раскрывай инициалы догадкой. Отсутствующее отчество — null.
 gender: Мужской/Женский по явному значению либо однозначным имени и отчеству;
@@ -135,6 +144,13 @@ _PARTY = re.compile(
 
 _NAME_LABEL = re.compile(r"(?:ф\.?\s*и\.?\s*о\.?|от|фамилия имя отчество)\s*:\s*", re.I)
 
+# A single table cell may name both uses of the same address. Require an
+# explicit registration statement in the quote, not just adjacent labels.
+_REGISTRATION_WITH_MAIL = re.compile(
+    r"\bадрес регистрации\s*:\s*\((?P<mail>адрес для корреспонденции)\)\s*:\s*"
+    r"зарегистрирована?\s+по адресу\b", re.IGNORECASE,
+)
+
 
 def _unlabelled_name_block(prefix: str, header: str, names: tuple[str, ...]) -> bool:
     # Validate positive evidence of an unlabelled name, not just absence
@@ -150,13 +166,20 @@ def _unlabelled_name_block(prefix: str, header: str, names: tuple[str, ...]) -> 
     body = _NAME_LABEL.sub("", header, count=1) if _NAME_LABEL.match(header) else header
     if not names:
         return ":" not in body.split(",", 1)[0]
-    return any(re.match(re.escape(_canonical(name)) + r"(?!\w)", body, re.I) for name in names if name.strip())
+    return (any(re.match(literal_pattern(name) + r"(?!\w)", body, re.IGNORECASE) for name in names if name.strip())
+            or bool(names[0] and _nominative("last_name", names[0], body, body)))
 
 
 def _validated_header(quote: str, text: str, names: tuple[str, ...] = ()) -> str:
     header = _canonical(quote)
     source = _canonical(text)
-    if not header or header not in source:
+    start = source.find(header)
+    if header and start < 0:
+        # Role and title checks need the actual span, including OCR spaces.
+        match = re.search(literal_pattern(header), source)
+        if match:
+            start, header = match.start(), match[0]
+    if not header or start < 0:
         _reject_header("header_quote", "Верни дословную цитату блока должника, сохраняя буквы и регистр исходника.")
     # A printed "Должник:"/"Заявитель:" label is optional: the source may start
     # the debtor block directly with the debtor's FIO and requisites. Literal
@@ -164,14 +187,15 @@ def _validated_header(quote: str, text: str, names: tuple[str, ...] = ()) -> str
     # other-party/correspondence markers remain mandatory.
     # A model can start the quote just after "Кредитор:". Check the active
     # role in the source as well as markers inside the quote.
-    start = source.index(header)
     end = start + len(header)
     # Match the entire source so a quote can neither truncate a role marker
     # nor conceal one in a separate DOCX cell with no punctuation.
     title = re.search(r"\bзаявление\b", source, re.IGNORECASE)
     if title and end > title.start():
         _reject_header("header_body", "Выбрана цитата из тела заявления вместо шапки.")
-    roles = list(_PARTY.finditer(source, 0, title.start() if title else len(source)))
+    shared_labels = {m.start("mail") for m in _REGISTRATION_WITH_MAIL.finditer(source, start, end)}
+    roles = [m for m in _PARTY.finditer(source, 0, title.start() if title else len(source))
+             if m.start() not in shared_labels]
     active = next((m for m in reversed(roles) if m.start() <= start), None)
     # An unlabelled quote is not a competing candidate when the document
     # explicitly identifies its debtor elsewhere. Require the quote to start
@@ -187,13 +211,15 @@ def _validated_header(quote: str, text: str, names: tuple[str, ...] = ()) -> str
     # describe one party. The second label cannot erase the first one's role.
     mixed_role = False
     if active and active["debtor"]:
+        next_start = active.start()
         for previous in reversed(roles[:roles.index(active)]):
-            between = source[previous.end():active.start()]
+            between = source[previous.end():next_start]
             if not re.fullmatch(r"[\W_]*(?:(?:он[ао]? же|и|или)[\W_]*)?", between, re.I):
                 break
             if not previous["debtor"]:
                 mixed_role = True
                 break
+            next_start = previous.start()
     # A model may crop out an unfamiliar labelled party. Only a genuinely
     # unlabelled block or a recognised name label can use the optional path.
     unknown_label = not active and not _unlabelled_name_block(source[:start], header, names)
@@ -202,6 +228,22 @@ def _validated_header(quote: str, text: str, names: tuple[str, ...] = ()) -> str
             or any(start < m.start() < end for m in roles)):
         _reject_header("header_other_party", "В блок должника попали данные корреспонденции/других лиц.")
     return header
+
+
+def _source_debtor_block(text: str) -> str:
+    """Check individual evidence when a transcription changed part of a shared quote."""
+    prefix = re.split(r"\bзаявление\b", _canonical(text), maxsplit=1, flags=re.IGNORECASE)[0]
+    shared = {m.start("mail") for m in _REGISTRATION_WITH_MAIL.finditer(prefix)}
+    roles = [m for m in _PARTY.finditer(prefix) if m.start() not in shared]
+    debtors = [m for m in roles if m["debtor"]]
+    if len(debtors) != 1:
+        return ""
+    start = debtors[0].start()
+    end = next((m.start() for m in roles if m.start() > start), len(prefix))
+    try:
+        return _validated_header(prefix[start:end], text)
+    except HeaderRejected:
+        return ""
 
 
 def _grounded_block(quote: str, text: str, names: tuple[str, ...]) -> bool:
@@ -226,12 +268,57 @@ def _grounded_block(quote: str, text: str, names: tuple[str, ...]) -> bool:
     return True
 
 
-def _supports_value(name: str, value: str, evidence: str) -> bool:
+_NAME_TAGS = {"last_name": "Surn", "first_name": "Name", "patronymic": "Patr"}
+_FIO = re.compile(
+    r"(?P<last_name>[а-яё-]+)(?:\s*\([^()]*\))?\s+(?P<first_name>[а-яё-]+)"
+    r"(?:\s+(?P<patronymic>[а-яё-]+))?", re.IGNORECASE,
+)
+
+
+def _name_forms(word: str, tag: str) -> set[tuple[str, str]]:
+    """Dictionary readings only, plus regular patronymics of uncommon names."""
+    word = word.casefold()
+    if tag == "Patr":
+        if match := re.fullmatch(r"([а-яё]+(?:ов|ев|ёв|ич)н)(?:а|ы|е|у|ой|ою)", word):
+            return {(match[1] + "а", "femn")}
+        if match := re.fullmatch(r"([а-яё]+(?:ов|ев|ёв)ич)(?:а|у|ем|е)?", word):
+            return {(match[1], "masc")}
+    return {(form.word, p.tag.gender) for p in _dictionary().parse(word)
+            if p.is_known and p.word == word and tag in p.tag and p.tag.number == "sing"
+            and "Fixd" not in p.tag and (form := p.inflect({"nomn", "sing"}))}
+
+
+def _nominative(name: str, value: str, evidence: str, header: str) -> bool:
+    # A grounded quote starting at the same position can restore word
+    # boundaries before we analyse the printed endings.
+    if evidence != header and re.match(literal_pattern(evidence), header):
+        header = evidence
+    role = _PARTY.match(header)
+    body = header[role.end():].lstrip() if role and role["debtor"] else header
+    if label := _NAME_LABEL.match(body):
+        body = body[label.end():]
+    fio = _FIO.match(body)
+    if not fio or not fio[name] or not re.search(r"(?<![\w-])" + re.escape(fio[name]) + r"(?![\w-])", evidence):
+        return False
+    # Resolve Иванова / Иванов from other printed parts, never the predicted gender.
+    forms = {key: _name_forms(fio[key], tag) for key, tag in _NAME_TAGS.items() if fio[key]}
+    genders = {"masc", "femn"}
+    for options in forms.values():
+        if options:
+            genders.intersection_update(g for _, g in options)
+    return {word for word, gender in forms[name] if gender in genders} == {value.casefold()}
+
+
+def _supports_value(name: str, value: str, evidence: str, *, header: str = "") -> bool:
     """Validate a model citation without selecting/extracting a field locally."""
     if name == "gender":
         return True  # The cited FIO may support an inference rather than a literal sex label.
+    if name in _NAME_TAGS:
+        pattern = r"(?<![\w-])" + literal_pattern(value) + r"(?![\w-])"
+        return bool(re.search(pattern, evidence, re.IGNORECASE) and re.search(pattern, header or evidence, re.IGNORECASE)
+                    or _nominative(name, value, _canonical(evidence), header))
     if name in {"birth_date", "issue_date"}:
-        evidence = repair_terms(evidence)
+        evidence = repair_dates(repair_terms(evidence))
         dates = re.findall(r"(?<![0-9])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.\s*([0-9]{4})(?![0-9])", evidence)
         if value in {f"{int(d):02}.{int(m):02}.{y}" for d, m, y in dates}:
             return True
@@ -247,10 +334,63 @@ def _supports_value(name: str, value: str, evidence: str) -> bool:
     return compact(value) in compact(evidence)
 
 
-def _field(name: str, node: FieldEvidence, header: str, kind: str, model: str) -> dict:
+@lru_cache(maxsize=1)
+def _dictionary():
+    from pymorphy3 import MorphAnalyzer
+
+    return MorphAnalyzer()
+
+
+def _supports_wrapped_birth_place(value: str, evidence: str, header: str, text: str) -> bool:
+    # Keep physical wraps as single-character markers aligned with the dashes
+    # in the canonical quote. A space supplied by the model proves no wrap.
+    parts = re.split(r"(?<=[А-Яа-яЁё])-[ \t]*\r?\n[ \t]*(?=[А-Яа-яЁё])", text)
+    if len(parts) == 1:
+        return False
+    marked = "\n".join(_canonical(part) for part in parts)
+    start = marked.replace("\n", "-").find(header)
+    quote = _canonical(evidence)
+    matches = list(re.finditer(literal_pattern(quote), header))
+    if start < 0 or len(matches) != 1:
+        return False
+    printed = marked[start + matches[0].start():start + matches[0].end()]
+    # Only whitespace can differ. Carry the physical line breaks over to
+    # the quote by dash order, so a stray space cannot split a dictionary word.
+    dashes = iter(re.findall(r"[-\n]", printed))
+    printed = re.sub("-", lambda _: next(dashes), quote)
+
+    def join_word(match: re.Match) -> str:
+        left, right = match.groups()
+        joined, hyphenated = left + right, left + "-" + right
+        dictionary = _dictionary()
+        if (dictionary.word_is_known(joined.lower(), strict=True)
+                and not dictionary.word_is_known(hyphenated.lower(), strict=True)):
+            return joined
+        return hyphenated
+
+    checked = re.sub(r"\b([А-Яа-яЁё]{2,})\n([А-Яа-яЁё]{2,})\b", join_word, printed)
+    return _supports_value("birth_place", value, checked.replace("\n", "-"))
+
+
+def _passport_pair_supports(name: str, value: str, header: str) -> bool:
+    # An index, a department code or a substring spanning series and number
+    # cannot corroborate a different passport printed in the same header.
+    pairs = re.findall(
+        r"(?:\bпаспорт\w*(?:\s+(?:данные|реквизиты|гражданина|рф|российской\s+федерации)){0,3}"
+        r"[\s:№,–—-]*(?:сери[ия]|сер\.)?|\bсери[ия])[\s:№,–—-]*"
+        r"(\d(?:\s*\d){3})[\s,;–—-]*(?:(?:номер|№|N)(?:\s+паспорта(?:\s+РФ)?)?)?"
+        r"[\s:№]*(\d(?:\s*\d){5})"
+        r"(?!\d)(?=\s+\d{1,2}[./-]\d{1,2}[./-]\d{4}\b|(?!\s+\d))", header, re.I,
+    )
+    index = 1 if name == "passport_number" else 0
+    supported = {re.sub(r"\s+", "", pair[index]) for pair in pairs}
+    return supported == {value}
+
+
+def _field(name: str, node: FieldEvidence, header: str, kind: str, model: str, *, text: str = "") -> dict:
     value = _normalize_passport_value(name, node.value) if node.value is not None else None
     problem = None
-    if not empty_value(value) and (not node.evidence.strip() or _canonical(node.evidence) not in header):
+    if not empty_value(value) and not contains_literal(header, _canonical(node.evidence)):
         value, problem = None, "Значение не подтверждено дословной цитатой шапки должника."
     if name in {"passport_series", "passport_number", "department_code", "post_index"} and value:
         if not (name == "passport_number" and kind == "foreign"):
@@ -266,21 +406,11 @@ def _field(name: str, node: FieldEvidence, header: str, kind: str, model: str) -
         value = None
     if name == "registration_address" and value:
         value = value.rstrip(" .;")
-    if name in {"passport_series", "passport_number"} and kind != "foreign" and value:
-        # An index, a department code or a substring spanning series and number
-        # cannot corroborate a different passport printed in the same header.
-        pairs = re.findall(
-            r"(?:\bпаспорт\w*(?:\s+(?:данные|реквизиты|гражданина|рф|российской\s+федерации)){0,3}"
-            r"[\s:№,–—-]*(?:сери[ия]|сер\.)?|\bсери[ия])[\s:№,–—-]*"
-            r"(\d{2}\s*\d{2})[\s,;–—-]*(?:(?:номер|№|N)(?:\s+паспорта(?:\s+РФ)?)?)?"
-            r"[\s:№]*(\d(?:\s*\d){5})"
-            r"(?!\d)(?=\s+\d{1,2}[./-]\d{1,2}[./-]\d{4}\b|(?!\s+\d))", header, re.I,
-        )
-        index = 1 if name == "passport_number" else 0
-        supported = {re.sub(r"\s+", "", pair[index]) for pair in pairs}
-        if supported != {value}:
-            value, problem = None, "Не подтверждены серия и номер паспорта в шапке."
-    if value and not _supports_value(name, value, node.evidence):
+    if (name in {"passport_series", "passport_number"} and kind != "foreign" and value
+            and not _passport_pair_supports(name, value, header)):
+        value, problem = None, "Не подтверждены серия и номер паспорта в шапке."
+    if (value and not _supports_value(name, value, node.evidence, header=header)
+            and not (name == "birth_place" and _supports_wrapped_birth_place(value, node.evidence, header, text))):
         value, problem = None, "Напечатанное значение не подтверждено цитатой поля."
     if node.value and value is None and not (name == "passport_series" and kind == "foreign"):
         problem = problem or "Значение отклонено проверкой формата."
@@ -314,6 +444,8 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                      "input_mode": "vision" if vision else "text"}
               for name in profile["fields"]}
     header, kind = None, "unknown"
+    header_problem = None
+    unsupported = False
     original_header = ""
     required = required_names(profile["fields"])
     verification = profile.get("models", {}).get("verification", {})
@@ -333,6 +465,8 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
             definitions["passport_kind"] = (PassportKind, ...)
         schema = create_model("BankruptcyHeaderFields", __config__=ConfigDict(extra="forbid"), **definitions)
         known = {name: info["value"] for name, info in fields.items() if not empty_value(info.get("value"))}
+        if unsupported:
+            known = {}
         system = INSTRUCTION
         if vision:
             system += ("\nИсходник представлен изображениями страниц в порядке документа, без текстового слоя. "
@@ -352,7 +486,7 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                 task_name=prompt_version, provider="router_ai", request_type="bankruptcy_header_fields",
                 profile_id=profile["profile_id"], document_id=document_id, pipeline_run_id=pipeline_run_id,
                 timeout_seconds=float(config.get("timeout_seconds", 180)), models=[config["model"]],
-                system_prompt=system, user_content=header or text or "Прочитай шапку заявления на приложенных страницах.",
+                system_prompt=system, user_content=(text if unsupported else header or text) or "Прочитай шапку заявления на приложенных страницах.",
                 image_parts=images,
                 validate_reply=lambda data, fallback, contract=schema, retry=bool(attempt): validate_fields_reply(
                     data, contract, allow_absent=retry and not fallback,
@@ -373,7 +507,6 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
             # In vision mode this checks only transcription consistency/role;
             # its visual correctness still requires comparison with the source.
             candidate_header = header
-            header_problem = None
             if candidate_header is None:
                 name_values = tuple(getattr(getattr(data, key, None), "value", None) or ""
                                     for key in ("last_name", "first_name"))
@@ -383,22 +516,41 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                 except HeaderRejected as exc:
                     # Without an independent source text the citation cannot be
                     # checked semantically: vision mode keeps its local checks.
-                    if vision or not _canonical(data.debtor_header):
+                    if not field_review.current.get() and (vision or not _canonical(data.debtor_header)):
                         raise
                     header_problem = exc
                     candidate_header = _canonical(data.debtor_header)
             candidate_kind = kind
             if kind == "unknown":
-                if data.passport_kind.value != "unknown" and (not data.passport_kind.evidence.strip()
-                        or _canonical(data.passport_kind.evidence) not in candidate_header):
+                if data.passport_kind.value != "unknown" and not contains_literal(
+                        candidate_header, _canonical(data.passport_kind.evidence)):
                     timeline.rejection("passport_kind")
-                    raise ValueError("Вид паспорта не подтверждён цитатой шапки.")
-                candidate_kind = data.passport_kind.value
-            candidate = {name: _field(name, getattr(data, name), candidate_header, candidate_kind, response.winner_model)
+                    if not field_review.current.get():
+                        raise ValueError("Вид паспорта не подтверждён цитатой шапки.")
+                else:
+                    candidate_kind = data.passport_kind.value
+            candidate = {name: _field(name, getattr(data, name), candidate_header, candidate_kind,
+                                      response.winner_model, text=text)
                          for name in names}
             if any(info.get("validation_issue") for info in candidate.values()):
                 timeline.rejection("field_evidence")
-            if header_problem is not None:
+            if field_review.current.get():
+                if header is None:
+                    unsupported = bool(header_problem and not _grounded_block(candidate_header, text, name_values))
+                source = _source_debtor_block(text) if unsupported and header_problem.code == "header_quote" else ""
+                for key, info in candidate.items():
+                    reason = info.get("validation_issue")
+                    if unsupported and not reason and info["value"]:
+                        if key in {"passport_series", "passport_number"} and candidate_kind != "foreign":
+                            supported = _passport_pair_supports(key, info["value"], source)
+                        else:
+                            supported = source and _supports_value(key, info["value"], source, header=source)
+                        if not supported:
+                            reason = str(header_problem)
+                    if reason and field_review.reject(key, info["raw_value"], info["evidence"], reason):
+                        info["value"] = info["raw_value"]
+                        info.pop("validation_issue", None)
+            elif header is None and header_problem is not None:
                 # A rejected header candidate gets a second opinion about the
                 # selected debtor only. Independent field checks still run; a
                 # negative verdict flags the debtor block for review without
@@ -449,6 +601,10 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
     for name in ["post_index", "region", "city", "street"]:
         value = fields.get(name, {}).get("value")
         if value and (not address or not _supports_value(name, value, address)):
+            info = fields[name]
+            if field_review.reject(name, info["raw_value"], info["evidence"],
+                                   "Компонент адреса не подтверждён выбранной регистрацией."):
+                continue
             fields[name].update(value=None, confidence=None,
                                 validation_issue="Компонент адреса не подтверждён выбранной регистрацией.")
     if vision:

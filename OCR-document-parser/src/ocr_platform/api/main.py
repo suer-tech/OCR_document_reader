@@ -26,6 +26,7 @@ from ocr_platform.orchestration.router import load_profile
 from ocr_platform.queueing.rabbitmq import IngestJob, publish_ingest_job
 from ocr_platform.storage import file_storage, models, repository
 from ocr_platform.services.quality_service import compute_rtk3_quality_scores
+from ocr_platform.services.field_review import public_evidence
 from ocr_platform.services.rtk3_evidence import publication_date_field
 from ocr_platform.services.rtk3_validation import is_v2
 from ocr_platform.services.validation_service import profile_field_issues, review_requirement
@@ -594,7 +595,7 @@ def create_app() -> FastAPI:
                             confidence=value.get("confidence"),
                             source=value.get("source"),
                             extraction_method=value.get("extraction_method"),
-                            evidence=value.get("evidence") if run.profile_id == "financial_manager_report" else None,
+                            evidence=public_evidence(run.profile_id, name, value),
                         )
                     else:
                         fields[name] = schemas.FieldValue(name=name, value=value)

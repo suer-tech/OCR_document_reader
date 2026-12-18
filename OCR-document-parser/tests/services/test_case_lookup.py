@@ -36,7 +36,7 @@ def test_bad_heading(text):
     "found", "missing", "ambiguous", "invented", "bad_quote", "too_long", "reference",
     "no_reply", "timeout", "malformed", "null", "empty", "substring", "conflict",
 ])
-async def test_lookup(monkeypatch, profile, mode):
+async def test_lookup(monkeypatch, profile, mode, field_judge):
     raw = "A01 – 123 / 26-2"
     quote = "Банкротство: " + raw
     text = quote
@@ -86,7 +86,9 @@ async def test_lookup(monkeypatch, profile, mode):
         assert case["value"] == ("А01-123/2026-2" if profile == "rtk" else "А01-123/2026")
         assert case["source"] == "case_number_llm"
     else:
-        assert case["value"] is None
+        rejected = mode in {"ambiguous", "invented", "bad_quote", "too_long", "reference", "substring", "conflict"}
+        assert case["value"] == (data["case_number"] if rejected else None)
+        assert field_judge.call_count == int(rejected)
         status, issues = validate_fields(result, profile, config)
         assert status == "errors" and review_requirement(1, issues)[0]
         assert sum(issue.field_name == "case_number" for issue in issues) == 1
@@ -254,7 +256,7 @@ def test_one_specific_issue(profile, name):
     "По решению суда по делу №\n", "По решению суда по\nделу № ",
     "По решению суда от 01.01.2025\nпо делу номер ",
 ])
-async def test_wrapped_reference(monkeypatch, heading):
+async def test_wrapped_reference(monkeypatch, heading, field_judge):
     config = load_profile("rtk").copy()
     config["fields"] = {"case_number": config["fields"]["case_number"]}
     raw = "А01-123/2026"
@@ -262,7 +264,8 @@ async def test_wrapped_reference(monkeypatch, heading):
     monkeypatch.setattr(lookup, "call_llm_json_with_fallback", gateway)
     result = await document_intel_service.simple_extract_fields(heading + raw, config, "rtk", "run", "doc")
     gateway.assert_called_once()
-    assert result["case_number"]["value"] is None
+    field_judge.assert_called_once()
+    assert result["case_number"]["value"] == raw
     status, issues = validate_fields(result, "rtk", config)
     assert status == "errors" and review_requirement(1, issues)[0]
 

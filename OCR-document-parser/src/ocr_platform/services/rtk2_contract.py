@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from ocr_platform.services.split_terms import repair_terms
+from ocr_platform.services.split_terms import contains_literal, repair_dates, repair_terms
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
 from ocr_platform.services.court_decision_legacy_rules import CASE_NUMBER_RE, MONTHS, extract_case_number
 from ocr_platform.services.rtk3_requisites import tax_identity
@@ -150,8 +150,8 @@ def _set(info: dict, value, reason: str, source: str, *, issue: str | None = Non
 
 
 def _quote(info: dict, text: str) -> str:
-    quote = compact(repair_terms(info.get("evidence_quote") or ""))
-    return quote if quote and quote in compact(text) else ""
+    quote = repair_dates(compact(repair_terms(info.get("evidence_quote") or "")))
+    return quote if contains_literal(text, quote) else ""
 
 
 def _creditor_in_quote(name: str, quote: str) -> bool:
@@ -162,11 +162,11 @@ def _creditor_in_quote(name: str, quote: str) -> bool:
         return bool(re.search(r"(?<!\w)" + re.escape(office) + r"(?!\w)", tax_identity(quote) or ""))
     quoted_name = re.search(r"[«\"]([^»\"]+)[»\"]", name)
     if quoted_name:
-        return compact(quoted_name[1]).casefold() in compact(quote).casefold()
+        return contains_literal(quote.casefold(), compact(quoted_name[1]).casefold())
     common = {"общество", "общества", "акционерное", "публичное", "банк", "пао", "ао", "ооо",
               "ограниченной", "ответственностью", "индивидуальный", "предприниматель"}
     words = [word for word in re.findall(r"[а-яёa-z]+", name.lower()) if len(word) >= 4 and word not in common]
-    return bool(words) and all(word[:-1] in quote.lower() for word in words)
+    return bool(words) and all(contains_literal(quote.lower(), word[:-1]) for word in words)
 
 
 def _ambiguous_date(pending: dict | None, key: str, info: dict, dates: set, quote: str, **context) -> None:
@@ -196,7 +196,7 @@ def _addressed_review(clause: str, proposal: re.Match) -> bool:
 
 def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
     """Validate evidence before storage; preserve unrelated legacy fields."""
-    text = repair_terms(text)
+    text = repair_dates(repair_terms(text))
     if "case_number" in fields:
         fields["case_number"] = case_field(text)
 
@@ -334,7 +334,7 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
                 ambiguous.append(clause)
             elif re.search(r"\bпояснени\w*\b", clause, re.I) and not re.search(r"\b(?:отзыв\w*|возражени\w*)\b", clause, re.I):
                 quote = _quote(info, operative)
-                if info.get("value") is True and quote and quote in clause and "требован" in clause.lower():
+                if info.get("value") is True and contains_literal(clause, quote) and "требован" in clause.lower():
                     duties.append(clause)
                 else:
                     ambiguous.append(clause)

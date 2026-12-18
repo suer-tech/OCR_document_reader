@@ -35,6 +35,7 @@ from ocr_platform.services import (
     ocr_service,
     passport_vision_service,
     quality_service,
+    field_review,
     validation_service,
 )
 from ocr_platform.storage import models, repository
@@ -84,6 +85,7 @@ async def _locked_run(pipeline_run_id: str) -> None:
 
 
 async def _process_pipeline_run_with_timeout(pipeline_run_id: str) -> None:
+    token = field_review.deadline.set(asyncio.get_running_loop().time() + GLOBAL_PIPELINE_TIMEOUT)
     try:
         with timeline.stage("processing"):
             await asyncio.wait_for(
@@ -104,6 +106,8 @@ async def _process_pipeline_run_with_timeout(pipeline_run_id: str) -> None:
                 run.last_error = f"Pipeline timed out after {GLOBAL_PIPELINE_TIMEOUT}s"
                 run.finished_at = datetime.utcnow()
                 session.commit()
+    finally:
+        field_review.deadline.reset(token)
 
 
 async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
@@ -723,8 +727,8 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                             "extraction_method": val.get("extraction_method")
                             if isinstance(val, dict)
                             else None,
-                            **({"evidence": val["evidence"]}
-                               if profile_id == "financial_manager_report" and isinstance(val, dict) and val.get("evidence") else {}),
+                            **({"evidence": evidence} if (evidence := field_review.public_evidence(
+                                profile_id, name, val)) else {}),
                         }
                     )
                     for name, val in fields.items()

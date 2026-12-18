@@ -13,8 +13,9 @@ import re
 import pymupdf
 from pydantic import BaseModel, TypeAdapter, ValidationError, create_model
 
+from ocr_platform.services import field_review
 from ocr_platform.services import ambiguity_jev as jev
-from ocr_platform.services.split_terms import repair_terms
+from ocr_platform.services.split_terms import contains_literal, literal_pattern, repair_dates, repair_terms
 from ocr_platform.services.ocr_service import damaged_pdf_layer
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID, extraction_config
@@ -146,7 +147,7 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
         from ocr_platform.services.case_lookup import court_case_supported
 
         case = schema.model_validate(payload).case_number
-        if case is None or case.value is None:
+        if field_review.current.get() or case is None or case.value is None:
             return
         if (not case.source or case.source.page != pages[0].number or not case.source.quote
                 or not _header_fact("case_number", case, pages[0].number, {pages[0].number: pages[0].native_text})[0]
@@ -222,9 +223,10 @@ def _fact(fact: Fact, page_count: int, field: str | None = None) -> tuple[object
     return value, source, None
 
 
-def _normalize(text: str) -> str:
+def _normalize(text: str, *, page: bool = False) -> str:
     text = re.sub(r"[‐‑‒–—−]", "-", text.casefold().replace("ё", "е"))
-    return " ".join(repair_terms(text).split())
+    text = repair_terms(text)
+    return text if page else " ".join(text.split())
 
 
 def _case_text(text: str) -> str:
@@ -236,7 +238,7 @@ def _contains_quote(page: str, quote: str) -> bool:
     # A model may start its quote inside a date, an INN or a name.
     left = r"(?<!\w)" if quote[0].isalnum() else ""
     right = r"(?!\w)" if quote[-1].isalnum() else ""
-    return bool(re.search(left + re.escape(quote) + right, page))
+    return bool(re.search(left + literal_pattern(quote) + right, page))
 
 
 def _matches_header(name: str, value: str, quote: str, page: str | None) -> bool:
@@ -252,13 +254,13 @@ def _matches_header(name: str, value: str, quote: str, page: str | None) -> bool
         # A partial year or a fragment of a dispute number is not a match.
         if not re.fullmatch(r"а\d{1,3}-\d+(?:-\d+)?/(?:\d{2}|\d{4})(?:[-/][\w.]+)*", value):
             return False
-        match = re.search(rf"(?<![\w/-]){re.escape(value)}(?![\w/-])", quote)
+        match = re.search(rf"(?<![\w/-]){literal_pattern(value)}(?![\w/-])", quote)
         if not match or page is None:
             return bool(match)
         # Bind the boundary check to the cited occurrence, even if the same number recurs.
         left = r"(?<![\w/-])" if match.start() == 0 else ""
         right = r"(?![\w/-])" if match.end() == len(quote) else ""
-        return bool(re.search(left + re.escape(quote) + right, page))
+        return bool(re.search(left + literal_pattern(quote) + right, page))
     if page is not None and not _contains_quote(page, quote):
         return False
     if name == "debtor_inn":
@@ -270,14 +272,14 @@ def _matches_header(name: str, value: str, quote: str, page: str | None) -> bool
         months = ("января февраля марта апреля мая июня июля августа сентября октября ноября декабря").split()
         date = rf"0?{int(day)}[./-]0?{int(month)}[./-]{year}"
         written = rf'0?{int(day)}[»"]?\s+{months[int(month) - 1]}\s+{year}'
-        return bool(re.search(rf"(?<!\d)(?:{value}|{date}|{written})(?!\d)", quote))
-    return bool(re.search(rf"(?<!\w){re.escape(value)}(?!\w)", quote))
+        return bool(re.search(rf"(?<!\d)(?:{literal_pattern(value)}|{date}|{written})(?!\d)", repair_dates(quote)))
+    return _contains_quote(quote, value)
 
 
 def _header_fact(name: str, node: Fact, page_count: int, texts: dict[int, str] | None):
     value, evidence, reason = _fact(node, page_count)
     if value is not None:
-        page = _normalize(texts.get(evidence["page"], "")) if texts is not None else None
+        page = _normalize(texts.get(evidence["page"], ""), page=True) if texts is not None else None
         if not _matches_header(name, value, evidence.get("quote", ""), page):
             return None, evidence, "unsupported_source"
     return value, evidence, reason
@@ -311,7 +313,7 @@ def _row_money_evidence(row: BaseModel, page_count: int) -> tuple[dict, list[dic
     for field, fact in row:
         if isinstance(fact, Fact[Money]):
             value, source, reason = _fact(fact, page_count, field)
-            if reason in UNCERTAIN_REASONS:
+            if reason in UNCERTAIN_REASONS and not (field_review.current.get() and fact.value is not None):
                 uncertain_cells.append((field, source or {}))
             elif value is not None:
                 anchors.append(source)
@@ -443,10 +445,16 @@ class PageAmounts:
             amounts: dict[str, list[str]] = {}
             for i, field in columns.items():
                 amounts.setdefault(field, []).append(cells[i])
+                # Only a column-delimited cell can corroborate an irregular
+                # digit split. Never concatenate adjacent page amounts.
+                self.tokens.update(_printed_amounts(cells[i].replace(" ", "")))
             self.rows.append(_PrintedRow(fields, labels, {k: cells[i] for i, k in anchors.items()},
                                          amounts, heading, line))
 
     def confirms(self, row: BaseModel, field: str, source: dict, value: str) -> bool:
+        def matches_label(label: str, proposed: str) -> bool:
+            return label == proposed or bool(re.fullmatch(literal_pattern(proposed), label))
+
         if _normalize(source["quote"]).replace(" ", "") not in self.tokens:
             return False
         row_label = _normalize(source["row"])
@@ -471,14 +479,14 @@ class PageAmounts:
                         matches.append(value)
                 continue
             relevant_table = True
-            if labels.isdisjoint(identities):
+            if not any(matches_label(label, candidate) for label in labels for candidate in identities):
                 continue
             numbers = {s for s in labels if s.isdigit()}
             if numbers and row_label.isdigit() and row_label not in numbers:
                 continue
-            if name and labels - numbers and name not in labels:
+            if name and labels - numbers and not any(matches_label(label, name) for label in labels):
                 continue
-            if any(names[k] != text for k, text in printed.anchors.items() if k in names):
+            if any(not matches_label(text, names[k]) for k, text in printed.anchors.items() if k in names):
                 continue
             matches.extend(printed.amounts.get(field, ()))
         # In a matching table a missing column cannot be supplied by another cell.
@@ -513,7 +521,7 @@ def _cell_option(section, row, field, fact, source, page):
         return None
     # Require the actual header and row, never assemble a table from model-supplied labels.
     spans = [r for r in page.rows if field in r.amounts and _normalize(source["row"]) in r.labels
-             and _normalize(quote) in _normalize(r.fragment)
+             and contains_literal(_normalize(r.fragment, page=True), _normalize(quote))
              and any(_quoted_money(v, fact.value) for v in r.amounts[field])]
     if len(spans) == 1:
         column = spans[0].amounts[field]
@@ -525,6 +533,8 @@ def _cell_option(section, row, field, fact, source, page):
 
 
 async def _verify_report(nodes, texts, printed, config, cache):
+    if field_review.current.get():
+        return
     pending = []
     for name, node in nodes:
         if isinstance(node, Fact) and node.value and node.source and node.source.quote:
@@ -580,6 +590,9 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
             target = targets.get(cell.target_id)
             if target is None or counts[cell.target_id] != 1:
                 continue
+            if preview and field_review.current.get() and cell.fact.value is not None:
+                accepted.append((target, cell))
+                continue
             if preview and verification and option(target, cell.fact):
                 accepted.append((target, cell))
                 continue
@@ -590,7 +603,12 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
                     or source["page"] not in printed
                     or not printed[source["page"]].confirms(target.row, target.field, source, value)
                     or any(_normalize(source[key]) != label for key, label in target.labels.items())):
-                continue
+                path = f"{target.context['section']}/rows/{target.context['row_index'] - 1}/{target.field}"
+                if preview or not field_review.reject(
+                    path, cell.fact.value, cell.fact.source.quote if cell.fact.source else "",
+                    "Источник суммы не соответствует запрошенной ячейке.",
+                ):
+                    continue
             accepted.append((target, cell))
         return accepted
 
@@ -607,7 +625,7 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
         response = MoneyRetry.model_validate(response)
     except ValidationError:
         return
-    if verification:
+    if verification and not field_review.current.get():
         disputed = [(cell.fact, *candidate) for target, cell in accepted_cells(response.cells, preview=True)
                     if (candidate := option(target, cell.fact))]
         await _resolve_pending(disputed, verification, cache if cache is not None else {})
@@ -691,15 +709,34 @@ def _row_has_value(row: BaseModel, values: dict) -> bool:
 def _section(name: str, section: Section, page_count: int, texts: dict[int, str] | None = None,
              printed: dict[int, PageAmounts] | None = None) -> tuple[dict, str | None]:
     status, source, rows, uncertain = section.status, _source(section.source, page_count), [], False
-    for row in section.rows:
+    for index, row in enumerate(section.rows):
         result, row_uncertain = _row(row, page_count, source, printed)
+        if field_review.current.get():
+            for key, cell in row:
+                if not isinstance(cell, Fact) or result[key] is not None:
+                    continue
+                reason = result["null_reasons"].get(key)
+                quote = cell.source.quote if cell.source else ""
+                if field_review.reject(f"{name}/rows/{index}/{key}", cell.value, quote,
+                                       MISSING_REASONS.get(reason) or "Не подтверждён источник ячейки."):
+                    result[key] = cell.value
+                    result["null_reasons"].pop(key, None)
+            row_uncertain = any(r in UNCERTAIN_REASONS for r in result["null_reasons"].values()) or any(
+                isinstance(cell, Source) and result[key] is None for key, cell in row
+            )
         rows.append(result)
         uncertain |= row_uncertain or not _row_has_value(row, result)
     quote = _normalize(source.get("quote", "")) if source else ""
     page = texts.get((source or {}).get("page"), "") if texts is not None else None
-    if (status == "listed" and (not rows or uncertain)
-            or status == "none_declared" and (rows or not _declared_empty(name, quote, page))
-            or status in {"unreadable", "not_found"} and rows):
+    conflict = (status == "none_declared" and (rows or not _declared_empty(name, quote, page))
+                or status in {"unreadable", "not_found"} and rows)
+    if conflict and field_review.reject(
+        f"{name}/status", status, section.source.quote if section.source else "",
+        "Статус раздела противоречит строкам или не подтверждён цитатой.",
+    ):
+        issue = "В разделе остались неоднозначные или нечитаемые ячейки." if uncertain else None
+        return {"status": status, "source": source, "rows": rows}, issue
+    if conflict or status == "listed" and (not rows or uncertain):
         status = "partial"
     issue = {
         "partial": "Раздел прочитан частично или содержит неподтверждённые ячейки.",
@@ -710,6 +747,15 @@ def _section(name: str, section: Section, page_count: int, texts: dict[int, str]
 
 
 def _has_required_value(name: str, node: object, texts: dict[int, str], printed: dict[int, PageAmounts]) -> bool:
+    if field_review.current.get():
+        if isinstance(node, Fact) and node.value is not None and node.value != "":
+            return True
+        if isinstance(node, Section) and node.status == "none_declared" and not node.rows:
+            return True
+        if isinstance(node, Section) and any(
+            isinstance(cell, Fact) and cell.value is not None for row in node.rows for _, cell in row
+        ):
+            return True
     if isinstance(node, Fact):
         return _header_fact(name, node, len(texts), texts)[0] is not None
     if isinstance(node, Section):
@@ -744,6 +790,9 @@ def build_fields(report: FinancialManagerReport | None, page_count: int, profile
             reasoning = MISSING_REASONS.get(reason) if reason else evidence.get("quote")
             if value is None and (cfg.get("required") or reason in UNCERTAIN_REASONS):
                 issue = reasoning
+            if value is None and field_review.reject(name, node.value, node.source.quote if node.source else "",
+                                                     reasoning or "Поле отчёта не подтверждено источником."):
+                value, issue = node.value, None
         elif isinstance(node, Section):
             value, issue = _section(name, node, page_count, texts, printed)
             reasoning = issue
@@ -933,9 +982,13 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
                                 {**config, "model": CASE_MODEL}, task="financial_manager_report_case_retry",
                                 case_failure=case_failure, **context)
             case = _parse_report_fields(case_schema, answer).get("case_number")
-            if (case and case.source and case.source.page == first.number and case.value and case.source.quote
-                    and court_case_supported(case.value, case.source.quote, first.native_text, PROFILE_ID)):
-                payload["case_number"] = answer["case_number"]
+            if case and case.value:
+                quote = case.source.quote if case.source else ""
+                supported = (case.source and case.source.page == first.number and quote
+                             and court_case_supported(case.value, quote, first.native_text, PROFILE_ID))
+                if supported or field_review.reject("case_number", case.value, quote,
+                                                    "Номер дела не подтверждён в шапке отчёта."):
+                    payload["case_number"] = answer["case_number"]
         for name in still_missing:
             if name in pending and name in payload:
                 proposed = _parse_report_fields(FinancialManagerReport, {name: payload[name]})

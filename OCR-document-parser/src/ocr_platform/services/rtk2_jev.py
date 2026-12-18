@@ -1,7 +1,7 @@
 """Restore only the proposed RTK2 values confirmed by both JEV decisions."""
 from ocr_platform.services import ambiguity_jev as jev
 from ocr_platform.services.rtk2_contract import bounded_header, case_candidates, compact
-from ocr_platform.services.split_terms import repair_terms
+from ocr_platform.services.split_terms import contains_literal, repair_terms
 
 
 async def verify_fields(fields: dict, pending_dates: dict, config: dict, text: str) -> None:
@@ -39,7 +39,7 @@ async def verify_fields(fields: dict, pending_dates: dict, config: dict, text: s
         if key in jev.RTK2_DOCUMENT_FIELDS:
             reason = "JEV подтвердил значение и его однозначность по полному тексту документа."
             # A positive decision verifies the value, not the model's transcription.
-            if compact(repair_terms(quote)) not in compact(repair_terms(text)):
+            if not contains_literal(repair_terms(text), compact(repair_terms(quote))):
                 quote = ""
         fields[key].update(value=candidate.value, evidence_quote=quote, confidence=score,
                            source="rtk2_jev", reasoning=reason)

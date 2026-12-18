@@ -292,7 +292,8 @@ def rtk2_answer(**changes):
               "review_required_quote": DUTY, "has_text_distortions": False}
     for name, info in fields().items():
         result.update({name: info["value"], name + "_confidence": .95, name + "_reasoning": "Из текста"})
-    return {**result, **changes}
+    # Default recovery fixture agrees with the hearing and act date in TEXT.
+    return {**result, "decision_date": "04.09.2026", "hearing_date": None, **changes}
 
 
 def agent_transport(monkeypatch, responses):
@@ -373,7 +374,7 @@ async def test_rtk2_json_content(monkeypatch, mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["partial", "vision", "refusal", "backup", "initial"])
-async def test_rtk2_guard_after_failure(monkeypatch, mode):
+async def test_rtk2_guard_after_failure(monkeypatch, mode, field_judge):
     from unittest.mock import AsyncMock
 
     from test_rtk2_contract import TEXT
@@ -406,15 +407,16 @@ async def test_rtk2_guard_after_failure(monkeypatch, mode):
         assert fields["hearing_date"]["value"] is None
         assert fields["decision_date"]["value"] == "04.09.2026"
         if mode == "partial":
-            assert fields["creditor_name"]["value"] is None
-            assert fields["financial_manager_full_name"]["value"] is None
+            assert fields["creditor_name"]["value"] == "ООО Чужое"
+            assert fields["financial_manager_full_name"]["value"] == "Иванов И.И."
+            assert field_judge.call_count >= 2
         else:
             assert fields["creditor_name"]["value"] == good["creditor_name"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["refusal", "partial", "backup"])
-async def test_rtk_keeps_verified_data(monkeypatch, mode):
+async def test_rtk_keeps_verified_data(monkeypatch, mode, field_judge):
     from test_rtk_identity import response
 
     good = vars(response("ООО Чужое", "1234567890").data)
@@ -432,7 +434,9 @@ async def test_rtk_keeps_verified_data(monkeypatch, mode):
         assert len(calls) == 1 and "отказ" in reason
     else:
         assert len(calls) == (3 if mode == "partial" else 2) and calls[-1]["model"] == BACKUP
-        assert fields["creditor"]["value"] is None and fields["creditor_inn"]["value"] is None
+        assert fields["creditor"]["value"] == good["creditor_header"]
+        assert fields["creditor_inn"]["value"] == good["creditor_inn"]
+        assert field_judge.call_count == 2
         if mode == "partial":
             assert BACKUP in reason
         else:
@@ -598,7 +602,7 @@ async def test_filter_error_stops_retries(monkeypatch, replies, profile, status)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["missing_count", "missing_amount", "tax", "clarify"])
-async def test_rtk_amount_and_clarification(monkeypatch, mode):
+async def test_rtk_amount_and_clarification(monkeypatch, mode, field_judge):
     from test_rtk_identity import response
 
     good = vars(response("ООО Чужое", "1234567890").data)
@@ -616,9 +620,11 @@ async def test_rtk_amount_and_clarification(monkeypatch, mode):
     config = load_profile("rtk")
     fields = await document_intel_service.simple_extract_fields(text, config, "rtk", "run", "doc")
     primary = config["models"]["llm_extraction"]["model"]
-    assert [r["model"] for r in calls] == ([primary] * 3 if mode == "clarify" else [primary, BACKUP])
+    assert [r["model"] for r in calls] == ([primary] if mode == "clarify" else [primary, BACKUP])
     assert fields["claims_amount"]["value"] == "500.00"
-    assert fields["grounds"]["value"] == "кредитный договор"
+    assert fields["grounds"]["value"] == ("прочее" if mode == "clarify" else "кредитный договор")
+    if mode == "clarify":
+        assert not fields["grounds"]["field_verifications"]["grounds"]["accepted"]
 
 
 @pytest.mark.asyncio
@@ -856,7 +862,7 @@ async def test_empty_component_patch(replies, kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("vision", ["success", "failed", "unavailable"])
-async def test_rtk_vision_precedes_clarification(monkeypatch, vision):
+async def test_rtk_vision_precedes_clarification(monkeypatch, vision, field_judge):
     from unittest.mock import AsyncMock
 
     from test_rtk_identity import response
@@ -876,11 +882,16 @@ async def test_rtk_vision_precedes_clarification(monkeypatch, vision):
     fields = await document_intel_service.simple_extract_fields(text, config, "rtk", "run", "doc", "test.pdf")
     read.assert_awaited_once()
     primary = config["models"]["llm_extraction"]["model"]
-    assert [r["model"] for r in calls] == [primary, primary] + ([BACKUP] if vision == "failed" else [])
+    assert [r["model"] for r in calls] == {
+        "failed": [primary, primary, BACKUP], "success": [primary, primary], "unavailable": [primary],
+    }[vision]
     assert fields["claims_amount"]["value"] == "500.00"
     if vision == "failed":
         review, reason = review_requirement(1, profile_field_issues(fields, "rtk"))
         assert review and BACKUP in reason and not fields.get("grounds", {}).get("value")
+    elif vision == "unavailable":
+        assert fields["grounds"]["value"] == "прочее"
+        assert not fields["grounds"]["field_verifications"]["grounds"]["accepted"]
     else:
         assert fields["grounds"]["value"] == "кредитный договор"
     if vision == "success":
@@ -1233,7 +1244,7 @@ async def test_targeted_retry(monkeypatch, replies, tmp_path, kind, mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["financial_manager_report", "procedure_completion", "court_decision_ru"])
 @pytest.mark.parametrize("mode", ["recovery", "broken", "unsupported"])
-async def test_invalid_case_retry(replies, profile, mode):
+async def test_invalid_case_retry(replies, profile, mode, field_judge):
     calls, responses = replies
     config = load_profile(profile).copy()
     if profile == "procedure_completion":
@@ -1267,6 +1278,12 @@ async def test_invalid_case_retry(replies, profile, mode):
         text, config, profile, "run", "doc", "synthetic.txt", content_type="text",
     )
     attempts = [call for call in calls if call["model"] == BACKUP]
+    if mode == "unsupported":
+        assert len(attempts) == 1
+        field_judge.assert_called_once()
+        assert fields["case_number"]["value"] == expected.replace("А01-", "А02-").replace("А12-", "А02-")
+        assert review_requirement(1, profile_field_issues(fields, profile))[0]
+        return
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert "PRIVATE_BODY" not in attempts[0]["messages"][-1]["content"]
     assert fields.get("case_number", {}).get("value") == (expected if mode == "recovery" else None)
@@ -1293,7 +1310,7 @@ async def test_retry_completion_literal(replies, reason):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", [" «Б»", ' "Б"', " «Ф»", " (3-484)"])
-async def test_court_retry_full_index(replies, suffix):
+async def test_court_retry_full_index(replies, suffix, field_judge):
     from test_court_selective_llm import field
 
     calls, responses = replies
@@ -1306,5 +1323,7 @@ async def test_court_retry_full_index(replies, suffix):
     fields = await document_intel_service.simple_extract_fields(
         quote, config, "court_decision_ru", "run", "doc", "synthetic.txt", content_type="text",
     )
-    assert len(calls) == 2 and calls[0] == calls[1] and calls[1]["model"] == BACKUP
-    assert fields["case_number"]["value"] == "А40-123/2026-187-90" + suffix.strip()
+    assert len(calls) == 1 and calls[0]["model"] == BACKUP
+    field_judge.assert_called_once()
+    assert fields["case_number"]["value"] == base
+    assert review_requirement(1, profile_field_issues(fields, "court_decision_ru"))[0]

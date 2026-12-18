@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ocr_platform.api.schemas import ValidationIssue
+from ocr_platform.services import field_review
 from ocr_platform.services.court_decision_additional import (
     ADDITIONAL_FIELDS,
     COURT_ISSUE_CODE,
@@ -108,7 +109,11 @@ def profile_field_issues(
         issues.extend(rtk3_issues(fields))
     if profile_id and any(isinstance(info, dict) and info.get("empty_field_retries") for info in fields.values()):
         from ocr_platform.orchestration.router import load_profile
-        from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, required_names
+        from ocr_platform.services.field_retries import (
+            MAX_EMPTY_FIELD_RETRIES,
+            empty_value,
+            required_names,
+        )
 
         config = profile_config or load_profile(profile_id)
         for name in required_names(config.get("fields", {})):
@@ -119,6 +124,17 @@ def profile_field_issues(
                     code="required_field_retry_exhausted", field_name=name, severity="error",
                     message="Обязательное поле осталось пустым после трёх повторов; требуется ручная проверка.",
                 ))
+    for info in fields.values():
+        if not isinstance(info, dict):
+            continue
+        for path, decision in info.get("field_verifications", {}).items():
+            # Revalidation on GET and in the worker must respect the same decision.
+            issues = [i for i in issues if not (i.field_name == path and (
+                i.message == decision["local_reason"] or i.message in decision.get("resolved_issues", ())
+            ))]
+            if not decision["accepted"]:
+                issues.append(ValidationIssue(code=field_review.REVIEW_CODE, field_name=path,
+                                              message=decision["message"], severity="error"))
     return issues
 
 
@@ -129,7 +145,7 @@ def review_requirement(overall: float | None, issues: list[ValidationIssue]) -> 
     if any(issue.code == COURT_ISSUE_CODE for issue in issues):
         return True, "court_field_requires_review"
     for issue in issues:
-        if issue.code == "rtk_identity_requires_review":
+        if issue.code in {field_review.REVIEW_CODE, "rtk_identity_requires_review"}:
             return True, issue.code
         if issue.code == "required_field_retry_exhausted":
             return True, issue.code

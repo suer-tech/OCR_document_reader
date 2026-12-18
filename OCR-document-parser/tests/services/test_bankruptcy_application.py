@@ -63,7 +63,9 @@ def test_profile_matches_passport_union_and_uses_argon():
     assert set(profile["fields"]) == (set(load_profile("passport_main")["fields"]) |
                                      set(load_profile("passport_registration")["fields"]))
     assert resolve_profile("external", app.PROFILE_ID).profile_id == app.PROFILE_ID
-    assert profile["models"]["ocr"] == {"pdf_text_engine": "pymupdf", "direct_vision_fallback": True}
+    assert profile["models"]["ocr"] == {
+        "pdf_text_engine": "pymupdf", "pdf_header_title": "Заявление", "direct_vision_fallback": True,
+    }
     assert profile["extraction_mode"] == "llm_header"
     assert profile["models"]["llm_extraction"]["model"] == "google/gemini-4-argon"
 
@@ -165,7 +167,8 @@ def test_profile_pdf_reader_preserves_spaces_without_ocr(monkeypatch, tmp_path, 
     def plumber(_):
         readers.append("pdfplumber")
         return "РеспубликаТатарстан"
-    def mupdf(_):
+    def mupdf(_, *, header_title):
+        assert header_title == "Заявление"
         readers.append("pymupdf")
         return "Республика Татарстан"
     monkeypatch.setattr(ocr_service, "extract_text_from_pdf", plumber)
@@ -421,13 +424,140 @@ def test_scan_routes_directly_to_argon_and_ignores_cached_text(local_api, monkey
     assert worker._trigger_webhook_safely.await_args.args[1]["status"] == "done"
 
 
+def _application_pdf(header, *, reversed_order=True, top=90, title="Заявление"):
+    import textwrap
+
+    import pymupdf
+
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        lines = "\n".join(textwrap.fill(line, width=58) for line in header.splitlines())
+        blocks = [(top, lines), (265, "Кредитор: Чужой, паспорт 9911 999999")]
+        body = [(320, title), (370, "Текст заявления, паспорт 9999 888888")]
+        for y, text in (body + blocks if reversed_order else blocks + body):
+            page.insert_text((60, y), text, fontname="china-s", fontsize=9)
+        pdf.new_page().insert_text((60, 90), "Вторая страница", fontname="china-s")
+        return pdf.tobytes()
+
+
+@pytest.mark.parametrize("case", ["reversed", "combined", "typo", "wrapped", "inflected"])
+def test_pdf_debtor_header_delivery(local_api, monkeypatch, case):
+    import test_bankruptcy_application_llm as f
+
+    from ocr_platform.storage import models
+
+    client, worker, sessions = local_api
+    header = f.HEADER
+    if case != "reversed":
+        header = header.replace("адрес регистрации:", "Адрес регистрации: (адрес для корреспонденции): "
+                                "Зарегистрирован по адресу:")
+    typo = case == "typo"
+    overrides = {"patronymic": "Ивановиг"} if typo else {}
+    if case == "wrapped":
+        header = header.replace("г. Тест.", "г. Тест, Свердлов-\nской области.")
+        overrides["birth_place"] = "Г. ТЕСТ, СВЕРДЛОВСКОЙ ОБЛАСТИ"
+    if case == "inflected":
+        header = header.replace("Тестов Иван Иванович", "Петрова Ивана Ивановича").replace("Промывочный", "Промы вочный")
+        overrides["last_name"] = "Петров"
+    pdf = _application_pdf(header, reversed_order=case != "combined")
+    header = header.replace("\n", " ")
+    printed = header
+    header = header.replace("Промы вочный", "Промывочный")
+    argon = MagicMock(side_effect=lambda **kw: f.answer(
+        kw, header=header, values=overrides))
+    from ocr_platform.services import field_review
+
+    jev = MagicMock(side_effect=lambda **kw: f.jev_reply(kw, .1))
+    monkeypatch.setattr(f.llm, "call_llm_json_with_fallback", argon)
+    monkeypatch.setattr(field_review, "request_decision", jev)
+    response = client.post("/documents/ingest", json={
+        "source_type": "external", "document_type": app.PROFILE_ID, "content_type": "pdf",
+        "content_base64": base64.b64encode(pdf).decode(), "webhook_url": "https://callback.invalid/ocr",
+    })
+    assert response.status_code == 202
+    ids = response.json()
+    asyncio.run(worker._process_pipeline_run_impl(ids["pipeline_run_id"]))
+    asyncio.run(worker._process_pipeline_run_impl(ids["pipeline_run_id"]))
+    argon.assert_called_once()
+    text = argon.call_args.kwargs["user_content"]
+    assert text.index("Должник:") < text.index("Кредитор:") < text.index("Заявление") < text.index("Вторая")
+    assert printed in " ".join(text.split())
+    assert not argon.call_args.kwargs["image_parts"]
+    if typo:
+        jev.assert_called_once()
+        assert list(jev.call_args.kwargs["decisions_questions"]) == ["patronymic"]
+    else:
+        jev.assert_not_called()
+    expected = dict(f.VALUES)
+    if case == "inflected":
+        expected["last_name"] = "Петров"
+    if typo:
+        expected["patronymic"] = "Ивановиг"
+    if case == "wrapped":
+        assert "Свердлов-\nской" in text
+        expected["birth_place"] = "Г. ТЕСТ, СВЕРДЛОВСКОЙ ОБЛАСТИ"
+    worker._trigger_webhook_safely.assert_awaited_once()
+    webhook = worker._trigger_webhook_safely.await_args.args[1]
+    result = client.get(f'/documents/{ids["document_id"]}/result').json()
+    for data in (result, webhook):
+        assert {k: data["fields"][k]["value"] for k in expected} == expected
+        assert data["human_review_required"] is typo
+        assert data["validation_status"] == ("errors" if typo else "ok")
+        if typo:
+            assert {issue["field_name"] for issue in data["validation_issues"]} == {"patronymic"}
+    with sessions() as session:
+        assert session.query(models.TextVersion).one().text == text
+        saved = session.query(models.StructuredVersion).one().data
+        assert {k: saved[k]["value"] for k in expected} == expected
+        assert saved["passport_number"]["source"] == "bankruptcy_llm"
+        if case == "wrapped":
+            assert saved["birth_place"]["evidence"] == header
+            assert saved["birth_place"]["confidence"] == 0.93
+        assert session.get(models.PipelineRun, ids["pipeline_run_id"]).status == "done"
+
+
+@pytest.mark.parametrize("case", ["body", "overlap", "disabled", "different_title"])
+def test_pdf_header_order_guards(tmp_path, case):
+    import pymupdf
+
+    path = tmp_path / "input.pdf"
+    top = {"body": 460, "overlap": 321}.get(case, 90)
+    title = "Заявление принято судом" if case == "different_title" else "Заявление"
+    path.write_bytes(_application_pdf("Должник: Только в тексте", top=top, title=title))
+    with pymupdf.open(path) as doc:
+        original = "\n".join(page.get_text() for page in doc).strip()
+    config = load_profile(app.PROFILE_ID)["models"]["ocr"] if case != "disabled" else {"pdf_text_engine": "pymupdf"}
+    text, used, _, source = extract_text_at_ingest(str(path), "pdf", ocr_config=config)
+    assert not used and source == "pymupdf"
+    if case == "body":
+        # Only the creditor is above the title. The debtor in the body must stay below it.
+        assert text.index("Кредитор:") < text.index(title) < text.index("Должник:")
+    else:
+        assert text == original
+
+
+def test_pdf_header_keeps_original_when_block_text_differs():
+    from ocr_platform.services.ocr_service import _restore_pdf_header
+
+    text = "Заявление\nСодержание\nДолжник: Тестов Иван\n"
+    page = MagicMock()
+    page.get_text.return_value = [
+        (0, 100, 300, 120, "Заявление\n"),
+        (0, 140, 300, 150, "Содержание\n"),
+        (0, 20, 300, 50, "Должник: Тестов\n"),
+    ]
+    assert _restore_pdf_header(page, text, "Заявление") == text
+
+
 def test_jev_refusal_persists_to_get_and_webhook(local_api, monkeypatch):
     from ocr_platform.storage import models
     import test_bankruptcy_application_llm as f
 
     client, worker, sessions = local_api
-    monkeypatch.setattr(f.llm, "call_llm_json_with_fallback", lambda **kw: f.answer(kw))
-    monkeypatch.setattr(f.jev, "call_llm_json_with_fallback", lambda **kw: f.jev_reply(kw, .599))
+    monkeypatch.setattr(f.llm, "call_llm_json_with_fallback", lambda **kw: f.answer(kw, values={"birth_place": "ДРУГОЙ"}))
+    from ocr_platform.services import field_review
+
+    monkeypatch.setattr(field_review, "request_decision", lambda **kw: f.jev_reply(kw, .599))
     response = client.post("/documents/ingest", json={
         "source_type": "external", "document_type": app.PROFILE_ID, "content_type": "docx",
         "content_base64": base64.b64encode(docx_bytes(f.NOLABEL_TEXT)).decode(),
@@ -441,7 +571,8 @@ def test_jev_refusal_persists_to_get_and_webhook(local_api, monkeypatch):
     assert data["human_review_required"] is sent["human_review_required"] is True
     assert data["validation_status"] == sent["validation_status"] == "errors"
     assert data["validation_issues"] == sent["validation_issues"]
-    assert any(issue["field_name"] == "debtor_header" for issue in data["validation_issues"])
+    assert [issue["field_name"] for issue in data["validation_issues"]] == ["birth_place"]
+    assert data["fields"]["birth_place"]["value"] == sent["fields"]["birth_place"]["value"] == "ДРУГОЙ"
     with sessions() as session:
         saved = session.query(models.StructuredVersion).one().data
-        assert saved["passport_number"]["identity_verification"]["status"] == "rejected"
+        assert saved["birth_place"]["field_verifications"]["birth_place"]["accepted"] is False
