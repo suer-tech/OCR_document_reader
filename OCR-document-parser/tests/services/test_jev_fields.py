@@ -318,6 +318,7 @@ async def test_disputed_missing_amount_retry(monkeypatch, decisions):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("presence_yes")
 async def test_untrusted_header_retry(monkeypatch, decisions):
     from test_bankruptcy_application_llm import HEADER
 
@@ -563,6 +564,7 @@ async def test_rtk_vision_dispute(monkeypatch, decisions, final):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("presence_yes")
 async def test_passport_terminal_refusal(monkeypatch, decisions):
     import json
     from unittest.mock import AsyncMock

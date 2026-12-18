@@ -180,6 +180,7 @@ async def test_large_answer(replies):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["repair", "backup", "partial", "nulls", "empty_backup"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_application(replies, mode):
     from test_bankruptcy_application_llm import TEXT, VALUES, answer
 
@@ -374,6 +375,7 @@ async def test_rtk2_json_content(monkeypatch, mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["partial", "vision", "refusal", "backup", "initial"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_rtk2_guard_after_failure(monkeypatch, mode, field_judge):
     from unittest.mock import AsyncMock
 
@@ -416,6 +418,7 @@ async def test_rtk2_guard_after_failure(monkeypatch, mode, field_judge):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["refusal", "partial", "backup"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_rtk_keeps_verified_data(monkeypatch, mode, field_judge):
     from test_rtk_identity import response
 
@@ -505,6 +508,7 @@ async def test_verified_profile_backup(replies, profile):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("only", ["case_number", "review_required"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_rtk2_business_fields(monkeypatch, only):
     from test_rtk2_contract import TEXT
 
@@ -525,6 +529,7 @@ async def test_rtk2_business_fields(monkeypatch, only):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["vision", "patch", "unknown_tool", "bad_arguments"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_rtk_stops_safely(monkeypatch, mode):
     from unittest.mock import AsyncMock
 
@@ -642,6 +647,7 @@ async def test_rtk3_fallback_source(replies):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.usefixtures("presence_yes")
 async def test_rtk2_patch_checks_requested_value(monkeypatch, filled):
     from test_rtk2_contract import TEXT
 
@@ -1244,6 +1250,7 @@ async def test_targeted_retry(monkeypatch, replies, tmp_path, kind, mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["financial_manager_report", "procedure_completion", "court_decision_ru"])
 @pytest.mark.parametrize("mode", ["recovery", "broken", "unsupported"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_invalid_case_retry(replies, profile, mode, field_judge):
     calls, responses = replies
     config = load_profile(profile).copy()

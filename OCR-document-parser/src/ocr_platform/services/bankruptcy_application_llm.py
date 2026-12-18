@@ -455,6 +455,8 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
         pending = {name for name in required if empty_value(fields[name]["value"])}
         if kind == "foreign":
             pending -= {"passport_series", "department_code"}
+        if attempt and header is not None:
+            pending = await field_review.retryable(pending, document=original_header if vision else text)
         if attempt and not pending:
             break
         names = list(profile["fields"]) if not attempt else [n for n in profile["fields"] if n in pending]
@@ -608,6 +610,9 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
             fields[name].update(value=None, confidence=None,
                                 validation_issue="Компонент адреса не подтверждён выбранной регистрацией.")
     if vision:
-        fields["passport_number"]["validation_issue"] = "Шапка прочитана моделью по изображению; требуется визуальная сверка."
+        if not field_review.current.get():
+            fields["passport_number"]["validation_issue"] = (
+                "Шапка прочитана моделью по изображению. Требуется визуальная сверка."
+            )
         fields["_raw_text"] = original_header
     return fields

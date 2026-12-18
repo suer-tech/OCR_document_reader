@@ -1283,6 +1283,10 @@ async def extract_rtk3(text: str, profile: dict) -> dict:
                    if name in required_names(profile["fields"])
                    and not info.get("external_data_required")
                    and (_missing_claim_values(name, info.get("value")) or info.get("validation_issue"))}
+        if evidence and field_review.current.get():
+            nulls = {key for name, outputs in _FACT_OUTPUTS.items() if getattr(evidence, name).value is None
+                     for key in outputs & required_names(profile["fields"]) if fields[key]["value"] is None}
+            pending = (pending - nulls) | await field_review.retryable(nulls)
         if attempt and not pending:
             break
         groups = _retry_groups(pending)

@@ -639,6 +639,7 @@ def test_gateway_recovers_required_fields_after_empty_response(tmp_path, monkeyp
     assert not service.field_issues(fields, profile)
 
 
+@pytest.mark.usefixtures("presence_yes")
 def test_missing_required_values_recovered_selectively_through_api(local_api, monkeypatch):
     client, worker, _, webhook = local_api
     full = model_report()

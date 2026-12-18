@@ -260,7 +260,7 @@ async def extract_court_llm_fields(
 ) -> dict[str, dict]:
     """Reuse the profile model/prompts/gateway without requesting approved fields.
 
-    Initial extraction plus at most three retries. Empty values and
+    JEV selects required nulls for one retry. Technical and
     schema/type/confidence/citation failures retry only
     the invalid fields. Successfully extracted fields never enter JEV again.
     """
@@ -296,8 +296,15 @@ async def extract_court_llm_fields(
             raise ValueError("unsupported case")
 
     # The gateway owns the single retry of a dedicated lookup, including bad evidence.
-    for attempt in range(1 if case_only else MAX_EMPTY_FIELD_RETRIES + 1):
+    review = field_review.current.get()
+    for attempt in range((2 if review else 1) if case_only else MAX_EMPTY_FIELD_RETRIES + 1):
         if attempt:
+            if review:
+                nulls = absent.keys() & pending.keys()
+                retry = await field_review.retryable(nulls)
+                for key in nulls - retry:
+                    results[key] = absent[key]
+                    del pending[key]
             for name in set(pending) - required_names(fields_config):
                 optional_failed[name] = pending.pop(name)
         if not pending:
@@ -383,7 +390,7 @@ async def extract_court_llm_fields(
             request_type="field_extraction", profile_id="court_decision_ru", document_id=document_id,
             pipeline_run_id=pipeline_run_id, timeout_seconds=float(config.get("timeout_seconds", 180)),
             validate_reply=lambda data, fallback, contract=schema_model, retry=bool(attempt): validate_fields_reply(
-                data, contract, partial=True, allow_absent=not fallback and (retry or not required_names(pending)),
+                data, contract, partial=True, allow_absent=bool(review) or (not fallback and (retry or not required_names(pending))),
             ),
             models=models, system_prompt=system, user_content=request_text, response_schema=schema,
             check_case=check_case if case_only else None,
@@ -392,7 +399,7 @@ async def extract_court_llm_fields(
             failure_details=failure_details,
         )
         if result is None:
-            if failure_details.get("terminal"):
+            if failure_details.get("terminal") or case_only:
                 break
             continue
         errors = {}
@@ -404,9 +411,13 @@ async def extract_court_llm_fields(
         for name in sorted(pending, key=lambda field: order.get(field, 2)):
             try:
                 raw = result.parsed.get(name)
-                review = field_review.current.get()
                 if review:
                     item = field_result_model(name).model_validate(raw)
+                    if item.value is None and name in required_names(fields_config):
+                        absent[name] = {"value": None, "confidence": item.confidence, "reasoning": item.reasoning,
+                                        "source": "court_llm_fallback", "model": result.winner_model}
+                        errors[name] = "Проверь поле по полному тексту документа."
+                        continue
                     review.remember(name, raw.get("value"), raw.get("evidence", ""))
                     output = _field_output(name, raw, text)
                     if output.get("validation_issue") and item.value is not None:

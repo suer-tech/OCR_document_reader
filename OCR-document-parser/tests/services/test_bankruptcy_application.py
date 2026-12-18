@@ -302,7 +302,16 @@ def local_api(monkeypatch, tmp_path):
 @pytest.mark.parametrize("file_format", ["docx", "doc"])
 @pytest.mark.parametrize("route", ["upload", "ingest"])
 @pytest.mark.parametrize("case", ["russian", "foreign", "missing_date"])
-def test_word_load_worker_storage_and_result(local_api, route, case, file_format):
+def test_word_load_worker_storage_and_result(local_api, route, case, file_format, monkeypatch):
+    from types import SimpleNamespace
+
+    from ocr_platform.services import field_review
+
+    def absent(**kwargs):
+        assert list(kwargs["decisions_questions"]) == ["issue_date"]
+        return SimpleNamespace(parsed={"answers": {"issue_date": {"type": "noul", "noul": .05}}})
+
+    monkeypatch.setattr(field_review, "request_presence", absent)
     client, worker, sessions = local_api
     from ocr_platform.storage import models
     text = HEADER
@@ -334,9 +343,13 @@ def test_word_load_worker_storage_and_result(local_api, route, case, file_format
     assert data["fields"]["registration_address"]["value"].startswith("123456")
     assert data["fields"]["passport_number"]["source"] == "bankruptcy_llm"
     assert data["fields"]["passport_number"]["extraction_method"] == "llm"
-    assert all(data["fields"][name]["confidence"] == 0.92 for name in load_profile(app.PROFILE_ID)["fields"])
-    assert data["validation_status"] == ("errors" if case == "missing_date" else "ok")
-    assert data["human_review_required"] is (case == "missing_date")
+    for name in load_profile(app.PROFILE_ID)["fields"]:
+        if case == "missing_date" and name == "issue_date":
+            assert data["fields"][name]["value"] is None
+        else:
+            assert data["fields"][name]["confidence"] == 0.92
+    assert data["validation_status"] == "ok"
+    assert not data["human_review_required"]
     with sessions() as session:
         stored = session.query(models.DocumentFile).one()
         assert stored.file_type == file_format and Path(stored.storage_path).suffix == "." + file_format
@@ -372,7 +385,7 @@ def test_doc_upload_detection_and_invalid_content(local_api, filename, mime):
         assert session.query(models.Document).count() == 0
 
 
-@pytest.mark.parametrize("content_type", ["pdf", "image", "mixed_pdf"])
+@pytest.mark.parametrize("content_type", ["pdf", "image", "mixed_pdf", "missing_number"])
 def test_scan_routes_directly_to_argon_and_ignores_cached_text(local_api, monkeypatch, content_type):
     client, worker, sessions = local_api
     expected_pages = 2 if content_type == "mixed_pdf" else 1
@@ -396,7 +409,22 @@ def test_scan_routes_directly_to_argon_and_ignores_cached_text(local_api, monkey
     tesseract = MagicMock(side_effect=AssertionError("Tesseract must not run when Gemini succeeds"))
     monkeypatch.setattr(worker.ocr_service, "run_ocr", tesseract)
     from ocr_platform.services import bankruptcy_application_llm as llm
-    argon = MagicMock(wraps=llm.call_llm_json_with_fallback)
+    missing_number = content_type == "missing_number"
+    if missing_number:
+        content_type = "image"
+    provider = llm.call_llm_json_with_fallback
+
+    def scan(**kwargs):
+        reply = provider(**kwargs)
+        if missing_number:
+            reply.parsed["passport_number"].update(value=None, evidence="")
+        return reply
+
+    from ocr_platform.services import field_review
+
+    absent = MagicMock(return_value=SimpleNamespace(parsed={"answers": {"passport_number": {"type": "noul", "noul": .01}}}))
+    monkeypatch.setattr(field_review, "request_presence", absent)
+    argon = MagicMock(side_effect=scan)
     monkeypatch.setattr(llm, "call_llm_json_with_fallback", argon)
     response = client.post("/documents/ingest", json={"source_type": "external", "document_type": app.PROFILE_ID,
         "content_type": content_type, "content_base64": base64.b64encode(content).decode(),
@@ -417,11 +445,17 @@ def test_scan_routes_directly_to_argon_and_ignores_cached_text(local_api, monkey
         assert session.query(models.StructuredVersion).count() == 1
         saved = session.query(models.StructuredVersion).one().data
         assert saved["passport_number"]["input_mode"] == "vision"
+        assert absent.call_count == int(missing_number)
+        if missing_number:
+            assert field_review.confirmed_absent(saved["passport_number"])
         assert saved["passport_number"]["prompt_version"] == llm.VISION_PROMPT_VERSION
         assert session.query(models.TextVersion).one().text.startswith("Должник:")
     result = client.get(f'/documents/{ids["document_id"]}/result').json()
-    assert result["human_review_reason"] == app.REVIEW_CODE
-    assert worker._trigger_webhook_safely.await_args.args[1]["status"] == "done"
+    sent = worker._trigger_webhook_safely.await_args.args[1]
+    assert sent["status"] == "done"
+    assert result["human_review_reason"] == sent["human_review_reason"] == app.REVIEW_CODE
+    assert result["human_review_required"] is sent["human_review_required"] is True
+    assert any("изображени" in issue["message"] for issue in result["validation_issues"])
 
 
 def _application_pdf(header, *, reversed_order=True, top=90, title="Заявление"):

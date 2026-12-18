@@ -189,7 +189,7 @@ async def _gemini(
             system_prompt=instructions, user_content=json.dumps(body, ensure_ascii=False),
             validate_reply=lambda data, fallback: validate_fields_reply(
                 data, model, partial=True, allow_absent=not fallback and bool(
-                    evidence_questions or money_questions or creditor_subject or principal_retry is not None
+                    document_retry or evidence_questions or money_questions or creditor_subject or principal_retry is not None
                 ),
             ),
             response_schema={"type": "json_schema", "json_schema": {
@@ -393,10 +393,14 @@ def _scalar_fields(
     return result
 
 
-def _registry_suggestions(subject: str) -> list[dict]:
+def _registry_suggestions(subject: str, *, short_query: str | None = None) -> list[dict]:
+    # The name fallback and the existing transport retry share one retry budget.
     for can_retry in (True, False):
         try:
-            return dadata_party_suggestions(subject)
+            rows = dadata_party_suggestions(subject)
+            if rows or not can_retry or not short_query:
+                return rows
+            subject = short_query
         except (RequestException, ValueError) as exc:
             if not can_retry or not isinstance(exc, (ConnectionError, Timeout)):
                 logger.warning("rtk3_party_registry_failed", error=type(exc).__name__)
@@ -490,7 +494,9 @@ def registered_company_inn(subject: str, act_date: str | None) -> str | None:
                              or not re.match(r"^(?:ооо|пао|ао|пко|фгку|фгбу|банк)\s+", identity)):
         return None
     registrations = []
-    for suggestion in _registry_suggestions(_NAME_DASH.sub("-", subject)):
+    query = _NAME_DASH.sub("-", subject)
+    short_query = None if entrepreneur else req.short_company_query(query)
+    for suggestion in _registry_suggestions(query, short_query=short_query):
         data = suggestion.get("data")
         if not isinstance(data, dict):
             continue
@@ -1159,7 +1165,8 @@ async def _recover_numbers(text: str, config: dict, fields: dict) -> None:
     from ocr_platform.services.case_lookup import recover_case
 
     found = {}
-    await recover_case(text, "rtk3", found, config)
+    missing = {key for key in ("case_number", "document_case_number") if key in fields and not fields[key]["value"]}
+    await recover_case(text, "rtk3", found, config, missing_names=missing)
     if not found:
         return
     info = found["case_number"]
@@ -1196,6 +1203,14 @@ async def extract_fields(
         if compact_types:
             response = await _gemini(text, profile["models"]["llm_extraction"], context, compact_types, [], verified,
                                      document_retry=True)
+    if field_review.current.get():
+        nulls = {key for key in types if key in SCALAR_FIELDS and response.get(key)
+                 and response[key].value is None and profile["fields"][key].get("required")}
+        retry = await field_review.retryable(nulls)
+        if retry:
+            patch = await _gemini(text, profile["models"]["llm_extraction"], context,
+                                  {key: types[key] for key in retry}, [], verified, document_retry=True)
+            response.update({key: patch[key] for key in retry if key in patch})
     fields = _scalar_fields(
         text, profile["fields"], verified, response, candidates.fields, candidates.creditor_tax_subject,
     )
@@ -1212,6 +1227,11 @@ async def extract_fields(
         answer = await _gemini(text, profile["models"]["llm_extraction"], context, {"creditor_inn": (Fact, ...)},
                                [], {}, creditor_subject=unresolved)
         fact = answer.get("creditor_inn")
+        if (fact and fact.value is None and field_review.current.get()
+                and await field_review.retryable({"creditor_inn"})):
+            answer = await _gemini(text, profile["models"]["llm_extraction"], context,
+                                   {"creditor_inn": (Fact, ...)}, [], {}, creditor_subject=unresolved)
+            fact = answer.get("creditor_inn")
         value = _model_fact("creditor_inn", fact, text, unresolved, unresolved)
         if (review := field_review.current.get()) and fact:
             review.remember("creditor_inn", fact.value, fact.quote)

@@ -1,6 +1,6 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from fastapi.testclient import TestClient
@@ -156,6 +156,7 @@ def test_native_fallback_and_valid_text(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cache", ["broken", "digits", "mixed", "missing", "bank", "branch", "short", "no_case"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker
@@ -243,7 +244,7 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
             assert offline.await_count == 1
             return
         if missing:
-            assert recover.await_count == 3
+            assert recover.await_count == 1
             assert api_result["fields"]["creditor"]["value"] is None
             assert api_result["human_review_required"] and sent["human_review_required"]
             rtk_identity.dadata_party_suggestions.assert_not_called()
@@ -425,7 +426,9 @@ async def test_representative_cannot_replace_applicant(offline):
     body = f"Кредитор: ООО Пример\nПредставитель: {OTHER} ИНН {IND}"
     result = await extract(offline, "ООО Пример", None, body)
     assert result["creditor"]["value"] == "ООО Пример"
-    rtk_identity.dadata_party_suggestions.assert_called_once_with("ООО Пример", by_inn=False)
+    assert rtk_identity.dadata_party_suggestions.call_args_list == [
+        call("ООО Пример", by_inn=False), call("Пример", by_inn=False),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1081,7 +1084,9 @@ async def test_address_never_inherits_representative_inn(offline):
     fields = await extract(offline, BANK, IND, text)
     assert fields["creditor"]["value"] == BANK
     assert fields["creditor_inn"]["value"] is None
-    rtk_identity.dadata_party_suggestions.assert_called_once_with(BANK, by_inn=False)
+    assert rtk_identity.dadata_party_suggestions.call_args_list == [
+        call(BANK, by_inn=False), call("Тестбанк", by_inn=False),
+    ]
 
 
 @pytest.mark.asyncio

@@ -181,8 +181,18 @@ async def test_creditor_before_date_and_independent_review(monkeypatch, mode):
         assert review_requirement(1, profile_field_issues(result, "rtk2"))[0]
 
 
+OBJECTIONS = "представить возражения (при наличии)"
+PARTIES = ("Финансовому управляющему, должнику, другим лицам, участвующим в деле о банкротстве "
+           "и в арбитражном процессе по делу о банкротстве должника")
+ORDER = f"{PARTIES}, {OBJECTIONS} относительно требований кредитора в течение тридцати дней."
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order", [
+    pytest.param(ORDER, id="objections-comma"),
+    pytest.param(f"Должнику, кредитору {OBJECTIONS} по требованию.", id="joint-creditor"),
+    pytest.param(f"{PARTIES} - представить возражения (при\nналичии) относительно требований кредитора "
+                 "в срок, установленный п. 2 ст. 71, п. 3 ст. 100 Закона о банкротстве.", id="objections-dash"),
     pytest.param("Предложить лицам, участвующим в деле, в срок до 14.11.2026 представить: "
                  "заявителю: документы в обоснование требований (при наличии); "
                  "финансовому управляющему и должнику: письменный отзыв на заявление, "
@@ -393,3 +403,62 @@ async def test_separate_registration_clause(monkeypatch, submitted, subject):
     assert result[F]["value"] == date
     if not submitted:
         assert F in {i.field_name for i in profile_field_issues(result, "rtk2")}
+
+
+@pytest.mark.asyncio
+async def test_objections_dispute(monkeypatch):
+    from ocr_platform.services.ambiguity_questions import QUESTIONS
+
+    key = "review_required"
+    text = TEXT.replace(DUTY, ORDER)
+    calls = decisions(monkeypatch, {key: score(.1)})
+    result = await extract(monkeypatch, text, review_required=False, review_required_quote=ORDER)
+    assert len(calls) == 1
+    body = calls[0][1]
+    assert body["state"] == {"document": text, "fields": {key: {"value": False, "quote": ORDER}}}
+    assert list(body["questions"]) == [key]
+    assert OBJECTIONS in body["questions"][key]["instructions"]
+    assert all(OBJECTIONS in q for q in QUESTIONS["rtk2", key])
+    assert result[key]["value"] is False
+    assert [issue.field_name for issue in profile_field_issues(result, "rtk2")] == [key]
+
+
+@pytest.mark.asyncio
+async def test_objections_presence(monkeypatch):
+    from ocr_platform.services import extraction_agent
+
+    key = "review_required"
+    text = TEXT.replace(DUTY, ORDER)
+    cfg = load_profile("rtk2")
+    assert OBJECTIONS in cfg["fields"][key]["prompt_instruction"]
+    monkeypatch.setattr(extraction_agent, "get_field_instruction", lambda *a, **kw: "old instruction")
+    calls = decisions(monkeypatch, {key: score(.95)})
+    outputs = [rtk2_answer(creditor_name_quote=FILING[:-1], review_required=v, review_required_quote=ORDER)
+               for v in (None, True)]
+    patch = {k: v for k, v in outputs[1].items() if k.startswith(key)}
+    outputs[1] = patch
+    agent = agent_transport(monkeypatch, outputs)
+    result = await document_intel_service.simple_extract_fields(text, cfg, "rtk2", "run", "doc")
+    assert set(agent[1]["tools"][0]["function"]["parameters"]["properties"]) == set(patch)
+    assert len(calls) == 1
+    body = calls[0][1]
+    assert body["state"] == {"document": text, "fields": {key: {"value": None}}}
+    assert OBJECTIONS in body["questions"][key]["instructions"]
+    assert len(agent) == 2
+    for request in agent:
+        prompt = json.dumps(request["messages"], ensure_ascii=False)
+        assert OBJECTIONS in prompt.split("RTK2 contract", 1)[1]
+    assert result[key]["value"] is True
+    assert result[key]["empty_field_retries"] == 1
+    assert not profile_field_issues(result, "rtk2")
+
+
+@pytest.mark.asyncio
+async def test_right_to_object(monkeypatch):
+    key = "review_required"
+    order = f"Должнику разъясняется право {OBJECTIONS} по требованию кредитора."
+    calls = decisions(monkeypatch, {key: score(.1)})
+    result = await extract(monkeypatch, TEXT.replace(DUTY, order), review_required=True, review_required_quote=order)
+    assert len(calls) == 1 and list(calls[0][1]["questions"]) == [key]
+    assert result[key]["value"] is True
+    assert [issue.field_name for issue in profile_field_issues(result, "rtk2")] == [key]

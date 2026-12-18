@@ -453,9 +453,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 content_type=content_type,
             )
             if profile_id == "bankruptcy_application" and (ocr_was_used or text_source == "direct_vision"):
-                fields["passport_number"]["validation_issue"] = (
-                    "Шапка прочитана моделью по изображению; требуется сверка с изображением."
-                )
+                fields["passport_number"]["header_image_review"] = True
             timeline.snapshot("extracted", fields)
             saved_text = text
             corrected_text = fields.pop("_raw_text", None)

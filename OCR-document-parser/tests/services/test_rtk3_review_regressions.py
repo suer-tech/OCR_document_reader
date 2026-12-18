@@ -479,7 +479,7 @@ async def test_debtor_inn_cannot_be_credited_to_a_different_party(extract, party
                                            model_inn=DEBTOR_INN)
     assert fields["debtor_inn"]["value"] == DEBTOR_INN
     assert fields["creditor_inn"]["value"] is None
-    assert queries == [party]
+    assert queries == ([party] if registry else [party, "Пример"])
     assert calls.count("rtk3_creditor_inn") == int(route == "gemini_argon")
     assert fields["creditor_inn"]["extraction_route"] == route
     assert "ИНН" in fields["creditor_inn"]["validation_issue"]

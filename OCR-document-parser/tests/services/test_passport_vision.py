@@ -60,6 +60,7 @@ def transport(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("presence_yes")
 async def test_direct_image_retries_only_missing_required_fields_bypasses_text_agent(picture, transport, monkeypatch):
     profile = router.load_profile("passport_main")
     client, respond = transport
@@ -230,6 +231,7 @@ def test_rejected_values_keep_contract_and_raw_text():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile_id", ["passport_main", "passport_registration"])
 @pytest.mark.parametrize("content_type", ["text", "doc", "docx", "image"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_passport_source_follows_input_on_initial_and_retry(picture, transport, profile_id, content_type):
     profile = router.load_profile(profile_id)
     client, respond = transport
@@ -284,7 +286,7 @@ async def test_registration_verifies_index_without_another_model_request(
 @pytest.mark.parametrize("page_type,profile_id", [(None,"passport_main"),("registration","passport_registration")])
 @pytest.mark.parametrize("response_kind", ["success", "invalid", "empty", "http_error", "render_error", "text", "docx", "doc"])
 async def test_worker_routes_passport_input_and_saves_results(
-    picture, transport, monkeypatch, page_type, profile_id, response_kind
+    picture, transport, monkeypatch, page_type, profile_id, response_kind, presence_yes
 ):
     engine = create_engine("sqlite:///:memory:")
     models.Base.metadata.create_all(engine)
@@ -344,6 +346,12 @@ async def test_worker_routes_passport_input_and_saves_results(
     model_text = "" if response_kind == "empty" else "ТЕСТОВ 03 06 001234"
     expected_text = source_text if from_text else model_text
     respond("broken JSON" if response_kind == "invalid" else answer(profile, raw_text=model_text))
+    typed_null = response_kind == "success" or from_text
+    required = {key for key, spec in profile["fields"].items() if spec["required"]}
+    if typed_null:
+        first_reply = client.post.return_value
+        respond({**dict.fromkeys(required), "raw_text": model_text})
+        client.post.side_effect = [first_reply, client.post.return_value]
     if response_kind == "http_error":
         respond({}, status=503)
     if response_kind == "render_error":
@@ -374,12 +382,20 @@ async def test_worker_routes_passport_input_and_saves_results(
         ocr.assert_not_called()
     assert client.post.await_count == 2
     assert all("max_tokens" not in c.kwargs["json"] for c in client.post.await_args_list)
-    assert client.post.await_args.kwargs["json"]["model"] == "deepseek/deepseek-v4.1-flash-1214"
+    if typed_null:
+        assert presence_yes.call_count == len(required)
+        assert client.post.await_args.kwargs["json"]["model"] == profile["models"]["llm_extraction"]["model"]
+    else:
+        presence_yes.assert_not_called()
+        assert client.post.await_args.kwargs["json"]["model"] == "deepseek/deepseek-v4.1-flash-1214"
     if response_kind in {"invalid", "http_error"}:
         expected_text = ""
     lookup.assert_not_called()
     webhook.assert_awaited_once()
-    assert "deepseek/" in webhook.await_args.args[1]["human_review_reason"]
+    if typed_null:
+        assert webhook.await_args.args[1]["human_review_reason"] == "jev_field_requires_review"
+    else:
+        assert "deepseek/" in webhook.await_args.args[1]["human_review_reason"]
     assert webhook.await_args.args[1]["raw_text"] == expected_text
     assert webhook.await_args.args[1]["status"] == "done"
     assert webhook.await_args.args[1]["validation_status"] == "errors"
@@ -396,7 +412,11 @@ async def test_worker_routes_passport_input_and_saves_results(
         first = next(iter(profile["fields"]))
         assert fields[first]["source"] == "passport_vision"
         assert fields[first]["reasoning"] == webhook.await_args.args[1]["fields"][first]["reasoning"]
-        assert set(fields) == {first, "processing_started_at"}
+        if typed_null:
+            assert all(fields[key]["empty_field_retries"] == 1 for key in required)
+            assert all(fields[key]["presence_check"]["status"] == "present" for key in required)
+        else:
+            assert set(fields) == {first, "processing_started_at"}
         if from_text:
             assert "изображения" not in fields[first]["reasoning"]
         quality = session.scalar(select(models.QualityScore))
@@ -525,3 +545,33 @@ async def test_passport_refusal_before_choices(picture, transport, kind):
     assert client.post.await_count == 1
     reason = fields[next(iter(profile["fields"]))]["llm_failure"]
     assert "отказ" in reason and "private" not in reason and "deepseek/" not in reason
+
+
+@pytest.mark.asyncio
+async def test_presence_refusal_blocks_sibling_retry(picture, transport, monkeypatch):
+    from ocr_platform.services import field_review
+
+    profile = router.load_profile("passport_main")
+    client, respond = transport
+    values = {name: passport_values()[name] for name in profile["fields"]}
+    values.update(birth_place=None, issued_by=None)
+    respond(answer(profile, **values))
+    calls = []
+
+    def assess(**request):
+        key, = request["decisions_questions"]
+        calls.append(key)
+        if key == "issued_by":
+            request["failure_details"]["code"] = "provider_refusal"
+            return None
+        return SimpleNamespace(parsed={"answers": {key: {"type": "noul", "noul": .95}}})
+
+    monkeypatch.setattr(field_review, "request_presence", assess)
+    result = await document_intel_service.simple_extract_fields(
+        "", profile, "passport_main", "run", "doc", str(picture), content_type="image",
+    )
+    assert sorted(calls) == ["birth_place", "issued_by", "issued_by"]
+    assert client.post.await_count == 1
+    for name in ("birth_place", "issued_by"):
+        assert result[name]["value"] is None and result[name]["validation_issue"]
+        assert not result[name].get("empty_field_retries")

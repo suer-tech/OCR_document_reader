@@ -159,6 +159,19 @@ def _bound_legal_forms(name: str, source: str) -> set[str]:
     return found
 
 
+def short_company_query(name: str) -> str | None:
+    """Shorten only an already checked organization name for a second registry search."""
+    original = normalize_creditor(name)
+    if tax_identity(original) or not re.match(r"^(?:ООО|НАО|ПАО|АО|ПКО|ФГКУ|ФГБУ|Банк)\b", original, re.IGNORECASE):
+        return None
+    quoted = re.fullmatch(r"[^«»]*«([^«»]+)»", original)
+    short = quoted[1] if quoted else original
+    short = re.sub(r"^(?:(?:ООО|НАО|ПАО|АО|ПКО|МФК|МКК|ФГКУ|ФГБУ|Банк)\s+)+", "", short, flags=re.IGNORECASE).strip()
+    if not short or short == original or private_or_mixed_subject(short):
+        return None
+    return short
+
+
 def registry_name_key(name: str) -> str:
     return compact(re.sub(r'[«»"“”„]', " ", name))
 

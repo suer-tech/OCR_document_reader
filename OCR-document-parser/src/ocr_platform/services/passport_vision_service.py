@@ -339,7 +339,9 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
                 fields = _parse_fields(content, requested_profile, from_text=from_text, model=model)
                 transcription = transcription or fields["_raw_text"]
                 # A valid null for a missing field is not a broken full response.
-                if (requested_profile is profile or reasons) and not any(
+                if not (field_review.current.get() and (from_text or transcription.strip())) and (
+                    requested_profile is profile or reasons
+                ) and not any(
                     not empty_value(fields[name]["value"]) for name in requested_profile["fields"]
                     if name != "post_index"
                 ):
@@ -371,6 +373,9 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
             # below owns it. Do not spend model requests on an intentional null.
             pending = {name for name in required_names(profile["fields"]) if name != "post_index"
                        and empty_value(results[name]["value"])}
+            pending = await field_review.retryable(
+                pending, document=source_text if from_text else results.get("_raw_text", ""),
+            )
             if not pending:
                 break
             subset = {**profile, "fields": {name: cfg for name, cfg in profile["fields"].items() if name in pending}}

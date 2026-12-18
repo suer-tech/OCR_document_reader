@@ -194,7 +194,10 @@ def court_case_supported(value: str, quote: str, text: str, profile: str = "cour
     return _confirmed(CaseReply(case_number=value, quote=quote), header, profile) is not None
 
 
-async def recover_case(text: str, profile: str, fields: dict, config: dict) -> None:
+async def recover_case(
+    text: str, profile: str, fields: dict, config: dict, *,
+    missing_names: set[str] | None = None, presence_retry: bool = False,
+) -> None:
     recovery = current_recovery.get()
     if (str(fields.get("case_number", {}).get("value") or "").strip() or not text.strip()
             or config.get("provider") != "router_ai" or (recovery and recovery.blocked)):
@@ -237,6 +240,14 @@ async def recover_case(text: str, profile: str, fields: dict, config: dict) -> N
     value = _confirmed(reply, header, profile) if reply else None
     timeline.event("case_number_lookup", private={"confirmed": bool(value)})
     name = "document_case_number" if profile == "rtk3" else "case_number"
+    if reply and reply.case_number is None and not presence_retry and field_review.current.get():
+        names = missing_names if missing_names is not None else {name}
+        retry = await field_review.retryable(names)
+        if retry:
+            await recover_case(text, profile, fields, config, missing_names=retry, presence_retry=True)
+        return
+    if missing_names == {"case_number"}:
+        name = "case_number"
     if not value and reply and field_review.reject(
         name, reply.case_number, reply.quote, "Номер дела не подтверждён в шапке документа."
     ):

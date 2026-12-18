@@ -18,7 +18,7 @@ from ocr_platform.services.model_json import (
     ExtractionStopped, agent_completion, agent_result_type, current_recovery, recover_fields,
 )
 from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, create_model, field_validator
 
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.rtk3_claims import format_claimed_amount
@@ -148,7 +148,11 @@ class RtkTaxCombinedResult(RtkCombinedResult):
     """ФНС указывается с номером и регионом подразделения."""
 
 
-class Rtk2Result(BaseModel):
+class _Rtk2Output(BaseModel):
+    """Full response or a field-only retry of the same extraction."""
+
+
+class Rtk2Result(_Rtk2Output):
     """Результат извлечения данных из судебного Определения (профиль rtk2)."""
 
     local_only_fields: ClassVar[frozenset[str]] = frozenset({"case_number"})
@@ -205,6 +209,7 @@ class Rtk2Result(BaseModel):
         description=(
             "True — прямая обязанность должника/управляющего подать отзыв, возражения по требованию "
             "или заменяющие отзыв пояснения. False — обязанности нет; общие права и служебные фразы не учитываются. "
+            "Адресное «представить возражения (при наличии)» по текущему требованию означает true. "
             "Null — смысл неоднозначен, требуется ручная проверка."
         )
     )
@@ -214,6 +219,14 @@ class Rtk2Result(BaseModel):
 
     has_text_distortions: bool = Field(
         description="True, если текст документа содержит искажения/ошибки OCR. False, если текст чёткий."
+    )
+
+
+def _rtk2_retry_type(fields):
+    keys = {key + suffix for key in fields for suffix in ("", "_confidence", "_reasoning", "_quote")}
+    return create_model(
+        "Rtk2Retry", __base__=_Rtk2Output,
+        **{key: (info.annotation, info) for key, info in Rtk2Result.model_fields.items() if key in keys},
     )
 
 
@@ -856,7 +869,9 @@ class ReasoningEffortOpenAIAgentModel(OpenAIAgentModel):
         result_type = agent_result_type.get()
         if not stream and recovery and result_type not in (None, str):
             return await agent_completion(
-                self.client, kwargs, recovery, result_type, accept_json_result=result_type is Rtk2Result,
+                self.client, kwargs, recovery, result_type, accept_json_result=(
+                    isinstance(result_type, type) and issubclass(result_type, _Rtk2Output)
+                ),
             )
         response = await self.client.chat.completions.create(**kwargs)
         if not stream and not response.choices:
@@ -1415,6 +1430,17 @@ async def run_agent_extraction(
                            if name in required_names(fields_config) and name != "post_index" and cfg.get("extraction_method", "llm") in {
                                "llm", "llm_with_tools", "llm_claims_amount"}
                            and empty_value(result.get(name, {}).get("value"))}
+                if field_review.current.get():
+                    # Recover a partial calculation once. It is not a model null.
+                    incomplete = {key for key in pending if result.get(key, {}).get("incomplete_components")}
+                    pending = await field_review.retryable(
+                        {key for key in pending - incomplete if key in result and result[key].get("value") is None},
+                        document=result.get("_raw_text") or text,
+                    )
+                    if retry == 1 and incomplete:
+                        signal = field_review.refusal_signal.get()
+                        if signal is None or not signal.is_set():
+                            pending.update(incomplete)
                 if not pending:
                     break
                 logger.info("agent_empty_fields_retry", profile_id=profile_id, retry=retry,
@@ -1472,7 +1498,11 @@ async def run_agent_extraction(
 
             timeline.snapshot("before_rtk2_guard", result)
             pending_dates = {}
+            # A header or an inferred boolean must not overwrite an adjudicated null.
+            locked = {key: result.pop(key) for key in review.presence
+                      if key in result and result[key].get("value") is None} if review else {}
             guarded = guard_rtk2_results(result.get("_raw_text") or text, result, pending_dates=pending_dates)
+            guarded.update(locked)
             verification = (profile_config or {}).get("models", {}).get("verification")
             if verification and not (recovery and recovery.error):
                 await verify_fields(guarded, {} if review else pending_dates, verification, result.get("_raw_text") or text)
@@ -1492,6 +1522,12 @@ async def run_agent_extraction(
     finally:
         _active_model.reset(token)
         _active_temperature.reset(temp_token)
+
+
+def _check_claim_components(info, data):
+    # Only two explicit nulls mean that the model found no amount information.
+    if info["value"] is None and (data.amounts is not None or data.commitments_count is not None):
+        info["incomplete_components"] = True
 
 
 def _claims_total(amounts):
@@ -1625,6 +1661,7 @@ async def _run_agent_extraction_impl(
                     "reasoning": combined_data.claims_amount_reasoning,
                     "source": "rtk_combined",
                 }
+                _check_claim_components(results["claims_amount"], combined_data)
 
                 grounds_val = None
                 grounds_conf = combined_data.grounds_confidence
@@ -1827,6 +1864,7 @@ async def _run_agent_extraction_impl(
                     "reasoning": combined_data.claims_amount_reasoning,
                     "source": "rtk_tax_combined",
                 }
+                _check_claim_components(results["claims_amount"], combined_data)
                 results["grounds"] = {
                     "value": combined_data.grounds,
                     "confidence": combined_data.grounds_confidence,
@@ -2057,12 +2095,13 @@ async def _run_agent_extraction_impl(
 
             combined_prompt += "\n\n" + CONTRACT_INSTRUCTION
 
-            max_attempts = 3 if required_names(fields_config) else 1
+            max_attempts = 3 if required_names(fields_config) and retained_fields is None else 1
             combined_rtk2_data = None
             for attempt in range(1, max_attempts + 1):
                 try:
                     result = await agent_rtk2_combined.run(
                         combined_prompt,
+                        **({"result_type": _rtk2_retry_type(present_rtk2_fields)} if retained_fields is not None else {}),
                         deps=text,
                         model_settings=_active_model_settings(),
                     )
@@ -2071,6 +2110,8 @@ async def _run_agent_extraction_impl(
                 except (UsageLimitExceeded, ExtractionStopped):
                     raise
                 except Exception as e:
+                    if retained_fields is not None:
+                        raise
                     logger.warning(
                         f"Combined rtk2 extraction attempt {attempt} failed: {e}"
                     )
@@ -2828,7 +2869,7 @@ async def _run_agent_extraction_impl(
 
                 elif field_name == "claims_amount":
                     agent = agent_claims_amount
-                    max_attempts = 3 if field_def.get("required") is True else 1
+                    max_attempts = 3 if field_def.get("required") is True and retained_fields is None else 1
                     for attempt in range(1, max_attempts + 1):
                         try:
                             result = await agent.run(
@@ -2886,7 +2927,7 @@ async def _run_agent_extraction_impl(
                         ]
                     )
                     agent = agent_grounds
-                    max_attempts = 3 if field_def.get("required") is True else 1
+                    max_attempts = 3 if field_def.get("required") is True and retained_fields is None else 1
                     val = None
                     confidence = 0.0
                     reasoning = ""
@@ -3051,6 +3092,9 @@ async def _run_agent_extraction_impl(
                         else extraction_method
                     ),
                 }
+
+                if field_name == "claims_amount" and profile_id == "rtk":
+                    _check_claim_components(results[field_name], data)
 
             except (UsageLimitExceeded, ExtractionStopped):
                 raise

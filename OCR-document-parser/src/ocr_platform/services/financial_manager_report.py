@@ -925,6 +925,13 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
     await _verify_report(report, texts, printed, verification, cache)
     while remaining:
         pending = _missing_fields(report, profile, texts, printed)
+        if field_review.current.get():
+            nulls = {name for name in pending if isinstance(getattr(report, name, None), Fact)
+                     and getattr(report, name).value is None}
+            # Never certify absence from unread pages. Recover the transcription first.
+            retry = set() if incomplete else await field_review.retryable(nulls, document=_numbered_text(text_pages))
+            for name in nulls - retry:
+                del pending[name]
         # A scan can need both text and fields. Share one budget and request only missing page IDs.
         missing = incomplete if scanned else []
         if not pending and not missing:

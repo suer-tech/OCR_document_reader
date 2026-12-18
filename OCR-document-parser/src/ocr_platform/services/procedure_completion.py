@@ -716,13 +716,13 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
             timeline.event("completion_validation", "error", retry=attempt, private={"model": model, "cause": error})
             timeline.model_outcome("completion", signals, model, error=code)
             failures.append(f"{model}: {error}")
-            if fallback or failure.get("terminal"):
+            if fallback or failure.get("terminal") or (data is not None and field_review.current.get()):
                 break
             continue
 
         initial = data is None
         data, fields = merged, candidate
-        if initial and empty_value(fields["case_number"]["value"]):
+        if initial and empty_value(fields["case_number"]["value"]) and await field_review.retryable({"case_number"}):
             data, fields, terminal = await _retry_case(text, config, data, fields, document_id, pipeline_run_id)
             if terminal:
                 return fields
@@ -743,13 +743,15 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
         pending = {name for name in required if empty_value(fields[name]["value"])}
         if act_checked:
             pending.discard(ACT_FLAG)
+        if field_review.current.get():
+            pending = await field_review.retryable(pending - {"case_number"})
         if pending == {"case_number"} and not fallback:
             break
         timeline.event("completion_validation", retry=attempt, private={"model": model, "pending": sorted(pending)})
         if not pending:
             timeline.model_outcome("completion", signals, model)
             break
-        if fallback:
+        if fallback and not field_review.current.get():
             timeline.model_outcome("completion", signals, model, error="incomplete_fields")
             failures.append(f"{model}: неполный ответ")
             break

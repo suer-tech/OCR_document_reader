@@ -70,6 +70,12 @@ def profile_field_issues(
             issues.append(ValidationIssue(code="llm_extraction_failed", field_name=name,
                                           message=info["llm_failure"], severity="error"))
     if profile_id == "rtk":
+        amount = fields.get("claims_amount")
+        if isinstance(amount, dict) and amount.get("incomplete_components") and amount.get("value") is None:
+            issues.append(ValidationIssue(
+                code=field_review.REVIEW_CODE, field_name="claims_amount", severity="error",
+                message="Для расчёта суммы требований не хватает данных. Требуется ручная сверка.",
+            ))
         case = fields.get("case_number")
         if ((isinstance(case, dict) and not str(case.get("value") or "").strip())
                 or ("case_number" not in fields and {"grounds", "claims_amount"} <= fields.keys())):
@@ -135,6 +141,13 @@ def profile_field_issues(
             if not decision["accepted"]:
                 issues.append(ValidationIssue(code=field_review.REVIEW_CODE, field_name=path,
                                               message=decision["message"], severity="error"))
+    for name, info in fields.items():
+        if not isinstance(info, dict) or not info.get("presence_check") or info.get("value") is not None:
+            continue
+        issues = [i for i in issues if i.field_name != name or i.code == "llm_extraction_failed"]
+        if not field_review.confirmed_absent(info):
+            issues.append(ValidationIssue(code=field_review.REVIEW_CODE, field_name=name, severity="error",
+                                          message=info.get("validation_issue") or "Требуется ручная сверка."))
     return issues
 
 
@@ -214,8 +227,10 @@ def validate_fields(
             "inclusion_date", "creditor", "secured_by_pledge"}]
 
     for name in required_fields:
+        if field_review.confirmed_absent(fields.get(name)):
+            continue
         if any(issue.field_name == name and issue.code in {
-            "rtk_identity_requires_review", "required_field_retry_exhausted", "missing_required_field", COURT_ISSUE_CODE,
+            "rtk_identity_requires_review", "required_field_retry_exhausted", "missing_required_field", COURT_ISSUE_CODE, field_review.REVIEW_CODE,
         } for issue in issues):
             continue
         if name not in fields or fields[name].get("value") in (None, "", []):

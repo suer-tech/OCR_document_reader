@@ -166,6 +166,16 @@ def field_issues(fields: dict, profile: dict) -> list[ValidationIssue]:
     number_info = fields.get("passport_number")
     foreign = isinstance(number_info, dict) and number_info.get("passport_kind") == "foreign"
     issues = []
+    # Reading the header from a scan requires review independently of any
+    # field-level decision about the presence of the passport number.
+    image_review = isinstance(number_info, dict) and (
+        number_info.get("header_image_review") or number_info.get("input_mode") == "vision"
+    )
+    if image_review:
+        issues.append(ValidationIssue(
+            code=REVIEW_CODE, field_name="debtor_header", severity="error",
+            message="Шапка прочитана моделью по изображению. Требуется сверка с изображением.",
+        ))
     for info in fields.values():
         verification = info.get("identity_verification") if isinstance(info, dict) else None
         if isinstance(verification, dict) and not verification.get("accepted"):

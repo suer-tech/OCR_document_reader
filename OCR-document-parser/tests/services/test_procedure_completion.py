@@ -289,6 +289,7 @@ def test_completion_is_explicit_only(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_missing_date", [False, True, "manual", "no_case", "foreign", "jev", "rejected"])
+@pytest.mark.usefixtures("presence_yes")
 async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_path, retry_missing_date, field_judge):
     from ocr_platform.api.main import app
     from ocr_platform.orchestration import run_processor as worker

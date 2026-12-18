@@ -29,6 +29,7 @@ _SUBMISSION = r"(?:представить|предоставить|направ�
 _SUBMIT = re.compile(rf"\b{_SUBMISSION}\b", re.I)
 _REVIEW = re.compile(r"\b(?:отзыв\w*|возражени\w*|пояснени\w*)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:вправе|могут|может|при\s+наличии|при\s+необходимости)\b", re.I)
+_OBJECTIONS_IF_ANY = re.compile(r"\bпредставить\s+возражения\s*\(\s*при\s+наличии\s*\)", re.IGNORECASE)
 _PROPOSE = re.compile(r"\bпредложить\b", re.I)
 _CONDITION = re.compile(
     r"\b(?:при\s+(?:условии|(?:их\s+|его\s+)?наличии|необходимости|несогласии)|в\s+случае|если|только\s+при)\b", re.I,
@@ -81,6 +82,9 @@ explanations that replace a review. General rights ('вправе'), service phr
 An explicit 'предложить' to the debtor or manager to submit a review counts
 as true, including a named entry under 'предложить представить:'. Apply each
 condition only to the instruction and recipient it qualifies.
+An order to the debtor or manager to «представить возражения (при наличии)»
+on this claim means review_required=true, even in a list of recipients.
+The parenthetical phrase does not make this order ambiguous.
 Return false when there is no duty, null when ambiguous. For every non-null
 creditor_name and creditor_application_date provide a verbatim evidence quote
 in <field>_quote; the filing quote must name this creditor and the filing action.
@@ -177,6 +181,36 @@ def _ambiguous_date(pending: dict | None, key: str, info: dict, dates: set, quot
     value = date_value(raw)
     if value in dates and DATE.fullmatch(compact(raw)):
         pending[key] = {"value": value, "quote": quote, **context}
+
+
+def _objections_duty(clause: str, order: re.Match) -> bool | None:
+    """Interpret «представить возражения (при наличии)» in the current order."""
+    lead, tail = clause[:order.start()], clause[order.end():]
+    if re.search(r"\b(?:вправе|могут|может|право|правом|возможность)\b", lead, re.IGNORECASE):
+        return False
+    # Bind the addressee to this instruction. Earlier actions (e.g. delivery
+    # of a copy to the debtor) can name unrelated recipients.
+    for action in re.finditer(r"\b[а-яё]+ть(?:ся)?\b", lead, re.IGNORECASE):
+        if action[0].lower() not in {"предложить", "обязать"}:
+            _, separator, recipients = lead[action.end():].partition(",")
+            if not separator:
+                return False
+            lead = recipients
+            break
+    party = r"(?:должник|(?:финансов|арбитражн)\w+\s+управляющ)"
+    if not re.search(_REVIEW_TARGET, lead, re.IGNORECASE) and not re.search(
+        rf"\b(?:обязать\s+{party}(?:а|его)|{party}(?:ий)?\s+обязан)\b", lead, re.IGNORECASE,
+    ):
+        return False
+    # Ignore only the parenthesis attached to the objections.
+    if _CONDITION.search(lead) or _CONDITION.search(tail):
+        return None
+    if re.search(r"\b(?:ин\w{1,3}|друг\w+)\s+требован\w*", tail, re.IGNORECASE):
+        return None
+    subject = re.match(r"\s*(?:на|по|относительно)\s+", tail, re.IGNORECASE)
+    if subject and not re.search(r"\bтребован\w*", tail, re.IGNORECASE):
+        return None
+    return True
 
 
 def _addressed_review(clause: str, proposal: re.Match) -> bool:
@@ -315,13 +349,23 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
         for clause in clauses:
             # A conditional request to the creditor in the same numbered item
             # must not make the preceding unconditional manager duty ambiguous.
-            clause = re.split(r",\s*(?:а\s+)?(?=кредитору\b)", clause, flags=re.I)[0]
+            first = re.split(r",\s*(?:а\s+)?(?=кредитору\b)", clause, flags=re.IGNORECASE)[0]
+            if _SUBMIT.search(first) or not _OBJECTIONS_IF_ANY.search(clause):
+                clause = first
             if not _REVIEW.search(clause):
                 continue
             service.append(clause)
             if re.search(r"\b(?:апелляцион\w*|кассацион\w*)\s+жалоб\w*", clause, re.I):
                 continue
             if not (_RECIPIENT.search(clause) and _SUBMIT.search(clause)) or _NEGATED.search(clause):
+                continue
+            objections = _OBJECTIONS_IF_ANY.search(clause)
+            if objections:
+                duty = _objections_duty(clause, objections)
+                if duty is True:
+                    duties.append(clause)
+                elif duty is None:
+                    ambiguous.append(clause)
                 continue
             proposal = _PROPOSE.search(clause)
             if proposal and headings and _addressed_review(clause, proposal):

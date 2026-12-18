@@ -64,11 +64,14 @@ def dadata_party_suggestions(creditor_name: str, *, by_inn: bool = False) -> lis
         headers={"Accept": "application/json", "Authorization": f"Token {api_key}"},
         timeout=5,
     )
+    # Only a successful empty search permits a second query by short name.
     if response.status_code != 200:
-        return []
+        raise requests.HTTPError(f"DaData returned HTTP {response.status_code}")
     body = response.json()
     suggestions = body.get("suggestions") if isinstance(body, dict) else None
-    return [item for item in suggestions if isinstance(item, dict)] if isinstance(suggestions, list) else []
+    if not isinstance(suggestions, list) or not all(isinstance(item, dict) for item in suggestions):
+        raise ValueError("Invalid DaData suggestions")
+    return suggestions
 
 
 def search_creditor_inn(ctx: RunContext[str], creditor_name: str) -> str:

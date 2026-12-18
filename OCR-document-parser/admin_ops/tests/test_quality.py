@@ -28,6 +28,7 @@ def test_contracts():
         for name, spec in fields.items():
             assert (repr(name) in branch) == bool(spec.get("required"))
     assert "GRANT SELECT ON public.ops_result_health TO ops_reader" in sql
+    assert "-> k -> 'presence_check' ->> 'status') IS DISTINCT FROM 'absent'" in sql
 
 
 def test_thresholds():

@@ -10,7 +10,7 @@ from requests.exceptions import RequestException
 from ocr_platform.services.split_terms import align_value, contains_literal, literal_pattern, repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.services.agent_tools import dadata_party_suggestions
-from ocr_platform.services.rtk3_requisites import LEGAL_FORMS, TAX_OFFICE, private_or_mixed_subject, tax_identity
+from ocr_platform.services.rtk3_requisites import LEGAL_FORMS, TAX_OFFICE, private_or_mixed_subject, short_company_query, tax_identity
 
 CANDIDATE_CONFIDENCE = 0.20
 PARTY = r"\b(?:заявитель|кредитор|взыскатель|истец)\b"
@@ -218,11 +218,11 @@ def _numbers(records: list[str], personal: bool) -> tuple[set[str], set[str]]:
     return inns, ogrns
 
 
-def _registry(query: str, by_inn: bool) -> list[dict]:
+def _registry(query: str, by_inn: bool) -> list[dict] | None:
     try:
         return dadata_party_suggestions(query, by_inn=by_inn)
     except (RequestException, ValueError):
-        return []
+        return None
 
 
 def _candidates(rows: list[dict], key: str, personal: bool, ogrns: set[str]) -> tuple[set[str], set[str]]:
@@ -361,17 +361,21 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
     recovered = False
     with timeline.stage("directory_search", private={"by_name": by_name}):
         rows = await asyncio.to_thread(_registry, printed or " ".join(name.split()), bool(printed))
-        found, matched = _candidates(rows, key, personal, ogrns)
+        short_query = short_company_query(name) if rows == [] and by_name and not personal else None
+        if short_query:
+            rows = await asyncio.to_thread(_registry, short_query, False)
+        found, matched = _candidates(rows or [], key, personal, ogrns)
         candidate = printed
         if not printed:
-            choices = matched or found
+            # A shortened query can return unrelated namesakes. Never use a weak match here.
+            choices = matched if short_query else matched or found
             if len(choices) == 1:
                 candidate = next(iter(choices))
             if candidate:
                 # Check the proposed number even for a weak name match. The
                 # reverse lookup cannot by itself prove a person's identity.
                 rows = await asyncio.to_thread(_registry, candidate, True)
-                reverse_found, verified = _candidates(rows, key, personal, ogrns)
+                reverse_found, verified = _candidates(rows or [], key, personal, ogrns)
                 # Require the same unique legal entity in both directions.
                 # Intersection alone would hide an ambiguous reverse lookup.
                 recovered = (len(fragments) == 1 and len(ogrns) == 1

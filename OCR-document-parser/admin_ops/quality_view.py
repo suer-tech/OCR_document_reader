@@ -28,8 +28,9 @@ SELECT r.id, r.finished_at, r.profile_id,
        ARRAY(SELECT k FROM unnest(CASE r.profile_id
 {branches}
 ELSE ARRAY[]::text[] END) k
-             WHERE obj -> k IS NULL OR obj -> k IN ('null','[]','{{}}')
-                OR obj ->> k ~ '^[[:space:]]*$') AS missing
+             WHERE (s.data::jsonb -> k -> 'presence_check' ->> 'status') IS DISTINCT FROM 'absent'
+               AND (obj -> k IS NULL OR obj -> k IN ('null','[]','{{}}')
+                OR obj ->> k ~ '^[[:space:]]*$')) AS missing
 FROM public.pipeline_runs r
 LEFT JOIN (SELECT pipeline_run_id, max(id) AS latest FROM public.structured_versions
            GROUP BY pipeline_run_id) ids ON ids.pipeline_run_id=r.id
