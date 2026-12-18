@@ -108,7 +108,6 @@ def resolve_profile(
             document_type=llm_result.document_type,
             confidence=llm_result.confidence,
             source=llm_result.source,
-            reasoning=llm_result.reasoning,
             model=llm_result.model_name,
         )
         detected_type = llm_result.document_type

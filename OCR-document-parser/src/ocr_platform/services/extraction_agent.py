@@ -1501,7 +1501,22 @@ async def run_agent_extraction(
             # A header or an inferred boolean must not overwrite an adjudicated null.
             locked = {key: result.pop(key) for key in review.presence
                       if key in result and result[key].get("value") is None} if review else {}
-            guarded = guard_rtk2_results(result.get("_raw_text") or text, result, pending_dates=pending_dates)
+            document = result.get("_raw_text") or text
+            filing = result.pop("creditor_application_date", None) if review else None
+            guarded = guard_rtk2_results(document, result, pending_dates=pending_dates)
+            if filing is not None:
+                from ocr_platform.services.rtk2_contract import guard_filing
+                from ocr_platform.services.split_terms import repair_dates, repair_terms
+
+                review.text = document
+                if "creditor_name" in pending_dates and "creditor_name" in review.proposals:
+                    info = guarded["creditor_name"]
+                    review.reject("creditor_name", *review.proposals["creditor_name"], info["validation_issue"])
+                    if not await review.unconfirmed("creditor_name"):
+                        info["value"] = review.proposals["creditor_name"][0]
+                        info.pop("validation_issue")
+                guarded["creditor_application_date"] = filing
+                guard_filing(repair_dates(repair_terms(document)), guarded, pending_dates)
             guarded.update(locked)
             verification = (profile_config or {}).get("models", {}).get("verification")
             if verification and not (recovery and recovery.error):
@@ -1617,7 +1632,7 @@ async def _run_agent_extraction_impl(
             combined_prompt = (
                 f"Instruction: You are extracting multiple fields at once. Here are the specific instructions for each field:\n\n"
                 f"{combined_instructions}\n\n"
-                f"Document Text:\n{text[:10000]}"
+                f"Document Text:\n{text}"
             )
 
             max_attempts = 3 if required_names(fields_config) else 1
@@ -1745,7 +1760,7 @@ async def _run_agent_extraction_impl(
                         f"Grounds validation failed for combined result '{clean_val_str}'. Launching retry loop with agent_grounds."
                     )
                     current_prompt = (
-                        f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text[:10000]}\n\n"
+                        f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text}\n\n"
                         f"CRITICAL WARNING: В предыдущей попытке было получено значение '{clean_val_str}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
                         f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
                         f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
@@ -1790,7 +1805,7 @@ async def _run_agent_extraction_impl(
                                 break
                             else:
                                 current_prompt = (
-                                    f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text[:10000]}\n\n"
+                                    f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text}\n\n"
                                     f"CRITICAL WARNING: В предыдущей попытке ты вернул значение '{g_clean}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
                                     f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
                                     f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
@@ -1821,7 +1836,7 @@ async def _run_agent_extraction_impl(
                 f"Instruction: You are extracting multiple fields at once from a tax document. "
                 f"Here are the specific instructions for each field:\n\n"
                 f"{combined_instructions}\n\n"
-                f"Document Text:\n{text[:10000]}"
+                f"Document Text:\n{text}"
             )
 
             max_attempts = 3 if required_names(fields_config) else 1
@@ -2621,12 +2636,8 @@ async def _run_agent_extraction_impl(
             )
             if profile_id == "rtk3" and field_name == "claims":
                 prompt_instruction += "\n\n" + field_def.get("claimed_amount_instruction", "")
-            # Court appointments and signatures can be on later pages. Keep the
-            # full document in individual extraction, including combined fallback.
-            field_input_text = (
-                text if profile_id == "court_decision_ru" or (profile_id == "rtk3" and field_name == "claims")
-                else text[:10000]
-            )
+            # Select fields for a retry, never a prefix of the document.
+            field_input_text = text
             if profile_id == "passport_registration" and field_name in {
                 "post_index",
                 "region",

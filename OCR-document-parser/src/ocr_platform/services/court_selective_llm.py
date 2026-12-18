@@ -278,14 +278,9 @@ async def extract_court_llm_fields(
     optional_failed = {}
     verification = profile_config.get("models", {}).get("verification", {})
     cache = {}
-    from ocr_platform.services.case_lookup import (
-        CASE_MODEL,
-        case_header,
-        court_case_supported,
-    )
+    from ocr_platform.services.case_lookup import CASE_MODEL, court_case_supported
 
     case_only = set(pending) == {"case_number"} and models == [CASE_MODEL]
-    request_text = case_header(text, "court_decision_ru") if case_only else text
 
     def check_case(payload):
         schema_model.model_validate(payload)
@@ -364,6 +359,8 @@ async def extract_court_llm_fields(
         known_fields = {name: results[name] for name in (
             'procedure_end_date', 'next_session_date', 'early_report_required'
         ) if name in results}
+        if review and known_fields:
+            known_fields = await review.confirmed_context(known_fields)
         known_fields.update(reference_fields or {})
         if known_fields:
             instructions.append("Уже подтверждённые значения других полей (не меняй их; для подстановки "
@@ -392,7 +389,7 @@ async def extract_court_llm_fields(
             validate_reply=lambda data, fallback, contract=schema_model, retry=bool(attempt): validate_fields_reply(
                 data, contract, partial=True, allow_absent=bool(review) or (not fallback and (retry or not required_names(pending))),
             ),
-            models=models, system_prompt=system, user_content=request_text, response_schema=schema,
+            models=models, system_prompt=system, user_content=text, response_schema=schema,
             check_case=check_case if case_only else None,
             temperature=float(config.get("temperature", 0)), reasoning_effort=config.get("reasoning_effort"),
             mlflow_params={"requested_fields": ",".join(pending), "validation_attempt": attempt + 1},
@@ -428,6 +425,10 @@ async def extract_court_llm_fields(
                     raise ValueError("Номер дела не подтверждён в шапке судебного акта.")
                 if name == 'next_session_date' and not output.get('validation_issue'):
                     end = (reference_fields or {}).get('procedure_end_date', results.get('procedure_end_date', {})).get('value')
+                    if review and await review.unconfirmed("procedure_end_date"):
+                        if output.get("selection_basis") == "procedure_end_fallback":
+                            raise ValueError("Для подстановки не подтверждена дата окончания процедуры.")
+                        end = None
                     appointment = extract_next_session_date_candidates(text)
                     if (end and appointment.problem == 'no_explicit_appointment'
                             and output.get('selection_basis') != 'explicit_appointment'
@@ -438,9 +439,10 @@ async def extract_court_llm_fields(
                         and output["source"] != "court_ambiguity_jev"):
                     from ocr_platform.services.court_report_validation import validate_report_deadline
 
+                    session = (reference_fields or {}).get("next_session_date", results.get("next_session_date", {}))
+                    blocked = review and await review.unconfirmed("next_session_date")
                     validate_report_deadline(text, output['value'], output['deadline_basis'], output.get('evidence'),
-                                             (reference_fields or {}).get('next_session_date',
-                                                 results.get('next_session_date', {})).get('value'))
+                                             None if blocked else session.get("value"))
             except (ValidationError, ValueError, TypeError) as exc:
                 if review and name in review.proposals and not isinstance(exc, ValidationError):
                     value, quote = review.proposals[name]

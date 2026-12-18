@@ -1275,7 +1275,7 @@ async def test_invalid_case_retry(replies, profile, mode, field_judge):
         expected = "А01-123/2026"
         text = "Банкротство " + expected
         good = {"case_number": field(expected, evidence=text)}
-    text += "\nПриложение\nPRIVATE_BODY"
+    text += "\nПриложение\n" + "Строка приложения.\n" * 550 + "Конец документа"
     if mode == "unsupported":
         bad = json.dumps(good, ensure_ascii=False).replace("А01-","А02-").replace("А12-", "А02-")
         responses.extend([bad, bad])
@@ -1292,7 +1292,7 @@ async def test_invalid_case_retry(replies, profile, mode, field_judge):
         assert review_requirement(1, profile_field_issues(fields, profile))[0]
         return
     assert len(attempts) == 2 and attempts[0] == attempts[1]
-    assert "PRIVATE_BODY" not in attempts[0]["messages"][-1]["content"]
+    assert all(text in attempt["messages"][-1]["content"] for attempt in attempts)
     assert fields.get("case_number", {}).get("value") == (expected if mode == "recovery" else None)
     if mode == "broken":
         assert review_requirement(1, profile_field_issues(fields, profile))[0]
@@ -1334,3 +1334,84 @@ async def test_court_retry_full_index(replies, suffix, field_judge):
     field_judge.assert_called_once()
     assert fields["case_number"]["value"] == base
     assert review_requirement(1, profile_field_issues(fields, "court_decision_ru"))[0]
+
+
+def test_classifier_full_text(monkeypatch):
+    from ocr_platform.services import document_type_service as classifier
+
+    text = "Пояснения.\n" * 2100 + "Заявление о включении в реестр требований кредиторов."
+    gateway = MagicMock(return_value=None)
+    monkeypatch.setattr(classifier, "call_llm_json_with_fallback", gateway)
+    monkeypatch.setattr(classifier, "get_doc_type_detection_prompt", lambda: "Тип документа")
+    classifier._llm_detect_openrouter(text, ["rtk"], {"model": "test"})
+    assert gateway.call_args.kwargs["user_content"] == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tax", [False, True], ids=["rtk", "tax"])
+@pytest.mark.parametrize("mode", ["first", "partial", "null", "fallback"])
+async def test_rtk_full_text(monkeypatch, tax, mode, presence_yes, field_judge):
+    from test_rtk_identity import BANK, response
+
+    from ocr_platform.services import rtk_identity
+
+    name = "Межрайонная инспекция Федеральной налоговой службы № 9 по Тестовой области" if tax else BANK
+    text = f"Кредитор: {name}\nДело № А71-8761/2026\nЗаявление\n" + "Строка таблицы платежей.\n" * 920
+    text += "Общая сумма задолженности составляет 30451.73 рублей.\nПРОСИМ включить требование в реестр."
+    assert text.index("30451.73") > 22000
+    initial = vars(response(name, None).data)
+    initial["amounts"] = [30451.73] if mode == "first" else None
+    if mode == "null":
+        initial["commitments_count"] = None
+    retry = {"commitments_count": 1, "amounts": [30451.73], "confidence": .95, "reasoning": "Итог"}
+    replies = [initial]
+    if mode == "fallback":
+        replies.append("broken")
+    if mode != "first":
+        replies.append(retry)
+    expected = len(replies)
+    calls = agent_transport(monkeypatch, replies)
+    monkeypatch.setattr(rtk_identity, "dadata_party_suggestions", lambda *a, **k: [])
+    result = await document_intel_service.simple_extract_fields(text, load_profile("rtk"), "rtk", "run", "doc")
+    assert len(calls) == expected
+    for request in calls:
+        assert any(text in message["content"] for message in request["messages"] if message["role"] == "user")
+    if mode == "fallback":
+        assert calls[-1]["model"] == BACKUP
+    assert presence_yes.call_count == int(mode == "null")
+    if mode == "null":
+        assert presence_yes.call_args.kwargs["decisions_state"]["document"] == text
+    assert result["claims_amount"]["value"] == "30451.73"
+    assert result["claims_amount"].get("empty_field_retries", 0) == int(mode != "first")
+    assert result["creditor"]["value"] == name
+
+
+def test_classification_echo(monkeypatch):
+    from types import SimpleNamespace
+
+    from ocr_platform.orchestration import router
+    from ocr_platform.services import document_type_service as classifier
+
+    marker = "private-echo-marker"
+    text = "x" * 8000 + marker
+    events = MagicMock()
+    result = SimpleNamespace(
+        parsed={"document_type": "rtk", "confidence": .99, "reasoning": marker},
+        attempts=[{"model": "test", "response_text": marker}], winner_model="test",
+        total_latency_ms=1, token_usage=None, avg_total_tokens=0,
+    )
+    gateway = MagicMock(return_value=result)
+    monkeypatch.setattr(classifier, "call_llm_json_with_fallback", gateway)
+    monkeypatch.setattr(classifier, "_provider_has_credentials", lambda *_: True)
+    monkeypatch.setattr(classifier, "get_doc_type_detection_prompt", lambda: "Тип документа")
+    monkeypatch.setattr(router, "logger", events)
+    monkeypatch.setattr(classifier, "logger", events)
+    for name in ("mlflow_run", "mlflow_set_tag", "mlflow_log_metric", "mlflow_log_param", "mlflow_log_text"):
+        monkeypatch.setattr(classifier, name, getattr(events, name), raising=False)
+    router.resolve_profile("crm", None, detection_text=text)
+    assert gateway.call_args.kwargs["user_content"] == text
+    assert marker not in repr(events.mock_calls)
+    result.parsed["confidence"] = marker
+    detection = classifier.detect_document_type(text, ["rtk"])
+    assert detection.source == "llm_unresolved"
+    assert marker not in repr(events.mock_calls)

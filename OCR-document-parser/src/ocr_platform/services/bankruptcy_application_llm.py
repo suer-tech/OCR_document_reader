@@ -469,6 +469,8 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
         known = {name: info["value"] for name, info in fields.items() if not empty_value(info.get("value"))}
         if unsupported:
             known = {}
+        elif attempt and (review := field_review.current.get()):
+            known = await review.confirmed_context(known, document=original_header if vision else text)
         system = INSTRUCTION
         if vision:
             system += ("\nИсходник представлен изображениями страниц в порядке документа, без текстового слоя. "
@@ -488,7 +490,8 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
                 task_name=prompt_version, provider="router_ai", request_type="bankruptcy_header_fields",
                 profile_id=profile["profile_id"], document_id=document_id, pipeline_run_id=pipeline_run_id,
                 timeout_seconds=float(config.get("timeout_seconds", 180)), models=[config["model"]],
-                system_prompt=system, user_content=(text if unsupported else header or text) or "Прочитай шапку заявления на приложенных страницах.",
+                system_prompt=system,
+                user_content="Прочитай шапку заявления на приложенных страницах." if vision else text,
                 image_parts=images,
                 validate_reply=lambda data, fallback, contract=schema, retry=bool(attempt): validate_fields_reply(
                     data, contract, allow_absent=retry and not fallback,
@@ -600,6 +603,10 @@ async def extract_fields(text: str, profile: dict, *, document_id=None, pipeline
     if verdict is not None:
         fields["passport_number"]["identity_verification"] = verdict
     address = fields.get("registration_address", {}).get("value")
+    if review := field_review.current.get():
+        review.text = original_header if vision else text
+        if await review.unconfirmed("registration_address"):
+            address = None
     for name in ["post_index", "region", "city", "street"]:
         value = fields.get(name, {}).get("value")
         if value and (not address or not _supports_value(name, value, address)):

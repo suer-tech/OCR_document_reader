@@ -435,7 +435,7 @@ def test_uncertain_money_is_recovered_through_api_without_replacing_other_cells(
             return SimpleNamespace(parsed=document)
         assert kwargs["task_name"] == "financial_manager_report_money_retry"
         _, targets_json, text = kwargs["user_content"].split("\n", 2)
-        assert "[Страница 2]" in text and "NATIVE PAGE 1" not in text
+        assert "NATIVE PAGE 1" in text and "[Страница 2]" in text
         assert kwargs["image_parts"] is None
         targets = json.loads(targets_json)
         assert {(target["section"], target["field"]) for target in targets} == {
@@ -1735,4 +1735,7 @@ def test_report_case_after_cover(monkeypatch):
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     fields = asyncio.run(service.extract_fields("report.pdf", load_profile(service.PROFILE_ID)))
     assert fields["case_number"]["value"] == "А01-42/2026" and fields["case_number"]["evidence"]["page"] == 2
-    assert "Сопроводительный лист" not in gateway.call_args.kwargs["user_content"]
+    assert service._numbered_text(pages) in gateway.call_args.kwargs["user_content"]
+    gateway.call_args.kwargs["check_case"]({"case_number": original_case})
+    with pytest.raises(ValueError, match="unsupported case"):
+        gateway.call_args.kwargs["check_case"]({"case_number": fact("А01-42/2026", src(1, "Дело А01-42/2026"))})

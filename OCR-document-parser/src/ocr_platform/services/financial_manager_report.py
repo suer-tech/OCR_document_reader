@@ -104,7 +104,7 @@ def _numbered_text(pages: list[ReportPage]) -> str:
 
 
 async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run_id, targets=None,
-               transcript_pages=None, accepted_cells=None, case_failure=None) -> dict:
+               transcript_pages=None, accepted_cells=None, case_failure=None, case_page=None) -> dict:
     numbers = ", ".join(str(page.number) for page in pages)
     images = [page.image for page in pages if page.image is not None]
     if images:
@@ -149,9 +149,9 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
         case = schema.model_validate(payload).case_number
         if field_review.current.get() or case is None or case.value is None:
             return
-        if (not case.source or case.source.page != pages[0].number or not case.source.quote
-                or not _header_fact("case_number", case, pages[0].number, {pages[0].number: pages[0].native_text})[0]
-                or not court_case_supported(case.value, case.source.quote, pages[0].native_text, PROFILE_ID)):
+        if (not case_page or not case.source or case.source.page != case_page.number or not case.source.quote
+                or not _header_fact("case_number", case, len(pages), {case_page.number: case_page.native_text})[0]
+                or not court_case_supported(case.value, case.source.quote, case_page.native_text, PROFILE_ID)):
             raise ValueError("unsupported case")
 
     case_retry = task == "financial_manager_report_case_retry"
@@ -571,7 +571,6 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
     if not pending:
         return
     targets = dict(enumerate(pending, 1))
-    requested_pages = set().union(*(target.pages for target in pending))
 
     def option(target, fact):
         source = _source(fact.source, len(pages)) or {}
@@ -612,8 +611,13 @@ async def _retry_money(report: FinancialManagerReport, pages: list[ReportPage], 
             accepted.append((target, cell))
         return accepted
 
+    # Text reports keep all pages. For image-only reports retain the targeted image request.
+    inputs = pages
+    if any(page.image is not None for page in pages):
+        requested_pages = set().union(*(target.pages for target in pending))
+        inputs = [page for page in pages if page.number in requested_pages]
     response = await _ask(
-        MoneyRetry, RETRY_MONEY, [page for page in pages if page.number in requested_pages], config,
+        MoneyRetry, RETRY_MONEY, inputs, config,
         task="financial_manager_report_money_retry", accepted_cells=lambda cells: accepted_cells(cells, preview=True), **context,
         targets=[
             {"target_id": target_id, "field": target.field, "pages": sorted(target.pages),
@@ -985,9 +989,14 @@ async def _extract_report(pages: list[ReportPage], profile: dict, config: dict, 
                 page = next(p for p in text_pages if p.native_text.strip())
                 first = ReportPage(page.number, case_header(page.native_text, PROFILE_ID), None)
             case_schema = create_model("MissingCaseNumber", __base__=ReportModel, case_number=pending["case_number"])
-            answer = await _ask(case_schema, EXTRACT_REPORT + RETRY_REQUIRED, [first],
+            # Keep all pages for context. Only the report header can support its case number.
+            case_prompt = EXTRACT_REPORT + RETRY_REQUIRED + (
+                f"\nИщи номер дела в шапке отчёта на странице {first.number}. "
+                "Не используй номера других дел из приложений."
+            )
+            answer = await _ask(case_schema, case_prompt, text_pages,
                                 {**config, "model": CASE_MODEL}, task="financial_manager_report_case_retry",
-                                case_failure=case_failure, **context)
+                                case_failure=case_failure, case_page=first, **context)
             case = _parse_report_fields(case_schema, answer).get("case_number")
             if case and case.value:
                 quote = case.source.quote if case.source else ""

@@ -35,9 +35,10 @@ CREDITOR_INN = {"value": "0123456789", "quote": "требование ПАО «�
     ("Дело № А21-219/2026; дело № А21-220/2026", None, None),
     ("", None, None),
 ])
-def test_current_heading_survives_missing_model_reply(heading, document, main):
+@pytest.mark.asyncio
+async def test_current_heading_survives_missing_model_reply(heading, document, main):
     text = heading + "\nРассмотрев заявление, суд установил: по делу № А13-900/2023 ранее взысканы расходы."
-    fields = service._scalar_fields(text, {"document_case_number": {}, "case_number": {}}, {}, {}, {})
+    fields = await service._scalar_fields(text, {"document_case_number": {}, "case_number": {}}, {}, {}, {})
     assert (fields["document_case_number"]["value"], fields["case_number"]["value"]) == (document, main)
     if document:
         assert fields["document_case_number"]["reasoning"] in heading

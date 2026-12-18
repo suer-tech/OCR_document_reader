@@ -329,7 +329,7 @@ def _same_tax_owner(creditor: str, subject: str | None) -> bool:
     return bool(parts and subject and req.tax_identity(parts[1]) == req.tax_identity(subject))
 
 
-def _scalar_fields(
+async def _scalar_fields(
     text: str, configured: dict, verified: dict, response: dict, proposals: dict,
     tax_subject: str | None = None,
 ) -> dict:
@@ -340,6 +340,9 @@ def _scalar_fields(
         approved = verified.get(name)
         fact = approved.value if approved else response.get(name)
         creditor = result.get("creditor", {}).get("value")
+        if (name in {"creditor_inn", "grounds"} and (review := field_review.current.get())
+                and await review.unconfirmed("creditor")):
+            creditor = None
         value = fact.value if approved else _model_fact(name, fact, text, creditor, tax_subject)
         if name == "creditor" and not approved and fact and fact.value and quoted(fact.quote, text):
             original = proposals.get(name)
@@ -484,6 +487,10 @@ def _registry_company_name(name: str) -> str:
 
 
 def registered_company_inn(subject: str, act_date: str | None) -> str | None:
+    from ocr_platform.services.rtk_identity import safe_directory_name
+
+    if not safe_directory_name(subject):
+        return None
     identity = _registry_company_name(subject)
     entrepreneur = identity.startswith("ип ")
     # This lookup accepts only an identified sole trader or a legal entity.
@@ -527,9 +534,20 @@ async def _enrich_creditor_inn(fields: dict, text: str, tax_subject: str | None,
     if not creditor:
         return None
     quote = fields["creditor"].get("reasoning", "") if fields.get("creditor", {}).get("value") else candidate.quote
-    # Apply the same source check to a fallback candidate as to a model fact.
-    if not req.tax_identity(creditor) and not req.creditor_value(creditor, quote, text).value:
+    review = field_review.current.get()
+    blocked = await review.unconfirmed("creditor", "inclusion_date") if review else set()
+    if "creditor" in blocked:
         return None
+    confirmed = review and "creditor" in review.verdicts
+    if not confirmed and not req.tax_identity(creditor) and not req.creditor_value(creditor, quote, text).value:
+        return None
+    allow_registry = True
+    if confirmed and not req.tax_identity(creditor) and not req.entrepreneur_person(creditor):
+        # JEV may approve the field even when the quote cannot delimit the
+        # applicant. Forward only a standalone brand, never a free-form block.
+        clean = req.compact(creditor)
+        quoted_brand = re.fullmatch(r'[^«»"“”„]{1,25}[«"“„][^«»"“”„]+[»"”]', clean)
+        allow_registry = bool(quoted_brand or len(clean.split()) <= 3)
     subject, lookup = creditor, registered_company_inn
     if req.tax_identity(creditor):
         parts = tax_claimant_parts(creditor)
@@ -537,8 +555,9 @@ async def _enrich_creditor_inn(fields: dict, text: str, tax_subject: str | None,
         lookup = registered_tax_inn
 
     source = req.source_inn(text, "creditor_inn", subject)
-    act_date = fields.get("inclusion_date", {}).get("value") or req.ruling_date(text).value
-    registry = await asyncio.to_thread(lookup, subject, act_date)
+    act_date = None if "inclusion_date" in blocked else fields.get("inclusion_date", {}).get("value")
+    act_date = act_date or req.ruling_date(text).value
+    registry = await asyncio.to_thread(lookup, subject, act_date) if allow_registry else None
     if registry:
         reason = f"ИНН найден в DaData по наименованию кредитора «{subject}»."
         if source.value and source.value != registry:
@@ -1174,6 +1193,8 @@ async def _recover_numbers(text: str, config: dict, fields: dict) -> None:
     if (review := field_review.current.get()) and "document_case_number" in review.disputes:
         fields["document_case_number"] = _field(info["value"], quote=info["evidence"], route="deepseek")
     pair = {"document_case_number": document, "case_number": main}
+    if review and await review.unconfirmed("document_case_number", "case_number"):
+        return
     if not main or any(fields.get(k, {}).get("value") not in (None, v) for k, v in pair.items()):
         return
     for key, value in pair.items():
@@ -1211,7 +1232,7 @@ async def extract_fields(
             patch = await _gemini(text, profile["models"]["llm_extraction"], context,
                                   {key: types[key] for key in retry}, [], verified, document_retry=True)
             response.update({key: patch[key] for key in retry if key in patch})
-    fields = _scalar_fields(
+    fields = await _scalar_fields(
         text, profile["fields"], verified, response, candidates.fields, candidates.creditor_tax_subject,
     )
     if any(key in fields and not fields[key]["value"] for key in ("case_number", "document_case_number")):
@@ -1244,7 +1265,9 @@ async def extract_fields(
         elif not field_review.current.get():
             await _resolve_fact("creditor_inn", fact, fields, text, verification, unresolved)
     debtor_inn = fields.get("debtor_inn", {}).get("value")
-    if debtor_inn and debtor_inn == fields.get("creditor_inn", {}).get("value"):
+    review = field_review.current.get()
+    if (debtor_inn and debtor_inn == fields.get("creditor_inn", {}).get("value")
+            and not (review and await review.unconfirmed("debtor_inn", "creditor_inn"))):
         fields["creditor_inn"] = _field(
             issue="Один ИНН указан у двух разных участников.", route=fields["creditor_inn"]["extraction_route"],
         )
@@ -1322,6 +1345,19 @@ async def extract_fields(
                 "document_included_total": printed.model_dump(include={"amount", "scope", "quote"})
             }
     fields.update(claims)
+    if review := field_review.current.get():
+        fields["claims"].pop("_incomplete_layout", None)
+        pledge_rows = {}
+        for path, value, quote, reason in fields["claims"].pop("_disputes", []):
+            review.reject(path, value, quote, reason)
+            if path.endswith("/pledge_resolution"):
+                pledge_rows[path] = int(path.split("/")[1])
+        if pledge_rows and (blocked := await review.unconfirmed(*pledge_rows)):
+            # Preserve the proposal in its row, but do not derive collateral flags from it.
+            for path in blocked:
+                final_rows[pledge_rows[path]]["secured_by_pledge"] = None
+            for key in ("pledge_resolution", "secured_by_pledge"):
+                fields[key] = _field(None, issue="Не подтверждён залоговый статус требования.", route="computed")
     if fields.get("pledge_resolution", {}).get("value") is None:
         pledge = response.get("document_pledge")
         status = _document_pledge(pledge, text, claims["claims"]["value"])
@@ -1332,11 +1368,9 @@ async def extract_fields(
         if status is not None:
             route = response.get("_pledge_route", response.get("_route", "gemini_argon"))
             fields["pledge_resolution"] = _field(status, quote=pledge.quote, route=route)
-            fields["secured_by_pledge"] = _field(status == "yes", quote=pledge.quote, route="computed")
-    if review := field_review.current.get():
-        fields["claims"].pop("_incomplete_layout", None)
-        for path, value, quote, reason in fields["claims"].pop("_disputes", []):
-            review.reject(path, value, quote, reason)
+            review = field_review.current.get()
+            if not review or not await review.unconfirmed("pledge_resolution"):
+                fields["secured_by_pledge"] = _field(status == "yes", quote=pledge.quote, route="computed")
     if text != original:
         # Keep verbatim grounds and cited fragments in the source spelling.
         for name, item in fields.items():

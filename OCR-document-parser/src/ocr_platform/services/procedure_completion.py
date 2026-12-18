@@ -613,7 +613,7 @@ def _validate_reply(
 
 
 async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
-    from ocr_platform.services.case_lookup import CASE_MODEL, case_header
+    from ocr_platform.services.case_lookup import CASE_MODEL
 
     schema = create_model("MissingCase", __base__=StrictModel,
                           case_number_raw=(CompletionEvidence.model_fields["case_number_raw"].annotation, ...))
@@ -635,7 +635,7 @@ async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
         call_llm_json_with_fallback, task_name=PROMPT_VERSION, failure_details=failure, provider=config["provider"],
         request_type="procedure_completion_fields", profile_id=PROFILE, document_id=document_id,
         pipeline_run_id=pipeline_run_id, models=[CASE_MODEL], timeout_seconds=config["timeout_seconds"],
-        system_prompt=prompt, user_content=case_header(text, "court_decision_ru"),
+        system_prompt=prompt, user_content=text,
         temperature=0, response_schema={"type": "json_object"},
         check_case=check_case,
     )
@@ -689,6 +689,10 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
             })
             known = {name: fields[name]["value"] for name in sorted(required - pending)
                      if name != "resolutive_part_text" and not empty_value(fields[name]["value"])}
+            if review := field_review.current.get():
+                if "case_number" in known and await review.unconfirmed("case_number_raw"):
+                    known.pop("case_number")
+                known = await review.confirmed_context(known)
             system += ("\nЭто повтор для пропусков. Верни только поля из схемы. Сохрани согласованность "
                        "с уже подтверждёнными значениями: " + json.dumps(known, ensure_ascii=False))
         # Argon rejects this nested schema as response_format. Keep it in the
@@ -722,10 +726,20 @@ async def extract_fields(text: str, profile: dict, *, document_id: str, pipeline
 
         initial = data is None
         data, fields = merged, candidate
+        terminal = False
         if initial and empty_value(fields["case_number"]["value"]) and await field_review.retryable({"case_number"}):
             data, fields, terminal = await _retry_case(text, config, data, fields, document_id, pipeline_run_id)
-            if terminal:
-                return fields
+        if review := field_review.current.get():
+            blocked = await review.unconfirmed(
+                ACT_FLAG, "completion_result", "completed_procedure_type", "next_procedure_type",
+                "new_procedure_start_date", "new_procedure_end_date",
+            )
+            if blocked and fields["new_procedure_end_date_is_calculated"]["value"] is True:
+                # A calculated date has no independent proposal to validate.
+                _invalidate(fields["new_procedure_end_date"], "Не подтверждено основание расчёта даты окончания.")
+                fields["new_procedure_end_date_is_calculated"]["value"] = None
+        if terminal:
+            return fields
         flag = fields[ACT_FLAG]
         proposed = flag.get("model_value")
         if not field_review.current.get() and not act_checked and isinstance(proposed, bool) and flag.get("validation_issue") == UNSUPPORTED_QUOTE:

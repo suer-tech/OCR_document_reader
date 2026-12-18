@@ -182,10 +182,11 @@ async def test_only_required_empty_fields_get_three_retries(monkeypatch):
         calls.append(kwargs)
         return answer(kwargs, values={"issue_date": None, "patronymic": None, "post_index": None})
     monkeypatch.setattr(llm, "call_llm_json_with_fallback", provider)
-    fields = await llm.extract_fields(TEXT, load_profile("bankruptcy_application"))
+    text = TEXT + "\n" + "Приложение.\n" * 1000 + "Конец документа"
+    fields = await llm.extract_fields(text, load_profile("bankruptcy_application"))
     assert len(calls) == 4
     assert all(properties(call) == {"issue_date"} for call in calls[1:])
-    assert all(call["user_content"] == HEADER for call in calls[1:])
+    assert all(call["user_content"] == text for call in calls)
     assert fields["issue_date"]["value"] is None and fields["issue_date"]["empty_field_retries"] == 3
     assert "empty_field_retries" not in fields["patronymic"]
     assert fields["passport_number"]["value"] == "001234"
@@ -423,7 +424,7 @@ async def test_jev_accepted_header_continues_only_missing_required_retries(monke
     fields = await llm.extract_fields(NOLABEL_TEXT, load_profile("bankruptcy_application"))
     assert len(argon) == 2 and len(verifications) == 1
     assert properties(argon[1]) == {missing}
-    assert argon[1]["user_content"] == HEADER
+    assert argon[1]["user_content"] == NOLABEL_TEXT
     assert {name: info["value"] for name, info in fields.items()} == VALUES
     assert fields[missing]["empty_field_retries"] == 1
     assert fields["passport_number"]["identity_verification"] == {

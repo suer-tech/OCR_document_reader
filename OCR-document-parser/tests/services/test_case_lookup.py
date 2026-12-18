@@ -135,7 +135,7 @@ async def test_rtk3_request(monkeypatch):
     fields = await service.extract_fields(text, load_profile("rtk3"))
     assert {"case_number", "document_case_number"}.isdisjoint(gemini.await_args_list[0].args[3])
     assert gateway.call_args.kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]
-    assert quote in gateway.call_args.kwargs["user_content"] and "Рассмотрев" not in gateway.call_args.kwargs["user_content"]
+    assert gateway.call_args.kwargs["user_content"] == text
     assert fields["case_number"]["extraction_route"] == "deepseek"
     assert fields["case_number"]["value"] == "А01-123/2026"
     assert fields["document_case_number"]["value"] == "А01-123/2026-2"
@@ -174,7 +174,9 @@ async def test_court_evidence(monkeypatch, valid):
     monkeypatch.setattr(court_selective_llm, "get_field_instruction", lambda *a, **k: k["default"])
     monkeypatch.setattr(court_regex_jev, "extract_court_candidates",
                         lambda *a, **k: SimpleNamespace(fields={}, problems={}))
+    text += "\nРассмотрев заявление\n" + "Описание дела.\n" * 900 + "Подпись судьи"
     fields = await court_regex_jev.extract_court_regex_jev(text, cfg, document_id="d", pipeline_run_id="r")
+    assert all(c.kwargs["user_content"] == text for c in gateway.call_args_list)
     assert gateway.call_count and all(c.kwargs["models"] == [lookup.CASE_MODEL] for c in gateway.call_args_list)
     assert fields["case_number"]["value"] == ("А01-123/2026" if valid else None)
     status, issues = validate_fields(fields, "court_decision_ru", cfg)
@@ -333,10 +335,12 @@ async def test_inline_attachment(monkeypatch):
     pattern = load_profile("rtk")["fields"]["case_number"]["regex_pattern"]
     text = "В суд. Прошу включить требования. Приложение: копия судебного акта по делу номер А01-1/2026"
     assert lookup.rtk_case_field(text, pattern)["value"] is None
-    gateway = MagicMock(return_value=None)
+    gateway = MagicMock(return_value=SimpleNamespace(parsed={"case_number": "А01-1/2026", "quote": "А01-1/2026"}))
     monkeypatch.setattr(lookup, "call_llm_json_with_fallback", gateway)
-    await lookup.recover_case(text, "rtk", {}, {"provider": "router_ai"})
-    assert gateway.call_args.kwargs["user_content"].strip() == "В суд."
+    fields = {}
+    await lookup.recover_case(text, "rtk", fields, {"provider": "router_ai"})
+    assert gateway.call_args.kwargs["user_content"] == text
+    assert not fields
 
 
 @pytest.mark.asyncio
@@ -347,7 +351,7 @@ async def test_rtk_title(monkeypatch):
     gateway = MagicMock(return_value=None)
     monkeypatch.setattr(lookup, "call_llm_json_with_fallback", gateway)
     await lookup.recover_case(text, "rtk", {}, {"provider": "router_ai"})
-    assert gateway.call_args.kwargs["user_content"].strip() == "В суд\nКредитор: Тест"
+    assert gateway.call_args.kwargs["user_content"] == text
     for label in ("Дело №", "Номер дела:", "Дело номер:", "По делу №", "По делу номер:", "Делу N\n"):
         standalone = "В суд\nЗАЯВЛЕНИЕ\n" + label + " А02-2/2026\nПрошу включить требования"
         assert lookup.rtk_case_field(standalone, pattern)["value"] == "А02-2/2026"

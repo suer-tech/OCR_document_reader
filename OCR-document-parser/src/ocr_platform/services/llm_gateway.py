@@ -145,6 +145,12 @@ def decision_probabilities(
 _P = ParamSpec("_P")
 
 
+def _document_request(task: str | None, kind: str | None) -> bool:
+    return task in {"case_number_lookup", "court_selective_llm"} or kind in {
+        "document_type_detection", "procedure_completion_fields", "bankruptcy_header_fields",
+    }
+
+
 def _observe_generation(
     func: Callable[_P, LlmJsonResult | None],
 ) -> Callable[_P, LlmJsonResult | None]:
@@ -163,9 +169,9 @@ def _observe_generation(
     def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> LlmJsonResult | None:
         state = kwargs.get("decisions_state")
         # A full source document belongs only in the provider request and sealed trace.
-        if kwargs.get("profile_id") == REPORT_PROFILE_ID or (
-            isinstance(state, dict) and "document" in state
-        ):
+        if (_document_request(kwargs.get("task_name"), kwargs.get("request_type"))
+                or kwargs.get("profile_id") == REPORT_PROFILE_ID
+                or (isinstance(state, dict) and "document" in state)):
             return report(*args, **kwargs)
         if timeline.active():
             return func(*args, **kwargs)
@@ -471,7 +477,8 @@ def call_llm_json_with_fallback(
                 # Procedure completion owns its fallback across separate gateway calls.
                 if not completion and not single_attempt:
                     timeline.model_outcome("gateway", failures, model_name, error=code)
-                error = code if targeted or recovery or completion or normalized_profile_id == REPORT_PROFILE_ID or timeline.active() else str(exc)
+                private = _document_request(task_name, request_type) or normalized_profile_id == REPORT_PROFILE_ID
+                error = code if targeted or recovery or completion or private or timeline.active() else str(exc)
                 if recovery:
                     reasons.append(f"{model_name}: {describe_error(details)}")
                 if failure_details is not None:
@@ -582,7 +589,7 @@ def _log_llm_call_to_mlflow(
 ) -> None:
     try:
         with mlflow_run(task_name):
-            private = (profile_id == REPORT_PROFILE_ID or timeline.active()
+            private = (profile_id == REPORT_PROFILE_ID or timeline.active() or _document_request(task_name, request_type)
                        or (profile_id in {"rtk2", "procedure_completion", "bankruptcy_application"}
                            and request_type == "decisions"))
             if private:

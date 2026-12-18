@@ -868,7 +868,8 @@ def test_collateral_refusal_is_linked_to_its_contract_in_the_same_queue():
     assert "validation_issue" not in result["pledge_resolution"]
 
 
-def test_missing_explicit_basis_and_publication_stay_null_in_model_fallback():
+@pytest.mark.asyncio
+async def test_missing_explicit_basis_and_publication_stay_null_in_model_fallback():
     from ocr_platform.services.rtk3_evidence import Fact
     from ocr_platform.services.rtk3_regex_jev import _scalar_fields
 
@@ -876,7 +877,7 @@ def test_missing_explicit_basis_and_publication_stay_null_in_model_fallback():
     publication = "Дата публикации в КАД: 05.10.2026"
     text = f"{publication}\nОПРЕДЕЛИЛ:\n{order}"
     proposals = extract_candidates(text).fields
-    result = _scalar_fields(text, {"creditor": {}, "grounds": {}, "kad_publication_date": {}}, {}, {
+    result = await _scalar_fields(text, {"creditor": {}, "grounds": {}, "kad_publication_date": {}}, {}, {
         "creditor": Fact(value="БРС", quote=order),
         "grounds": Fact(value="Кредитный договор", quote=order),
         "kad_publication_date": Fact(value="05.10.2026", quote=publication),

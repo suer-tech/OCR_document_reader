@@ -404,7 +404,11 @@ async def test_rtk_amount_components(monkeypatch, no_data, count, amounts):
 
 @pytest.mark.asyncio
 async def test_rtk3_present_retry(monkeypatch, presence_yes, field_judge):
+    import json
+
     from ocr_platform.services import rtk3_regex_jev as service
+
+    text = TEXT + "\n" + "Приложение.\n" * 1050 + "Конец документа"
 
     def request(**kw):
         if kw["request_type"] == "rtk3_document_facts_retry":
@@ -415,13 +419,14 @@ async def test_rtk3_present_retry(monkeypatch, presence_yes, field_judge):
                     "creditor": {"value": "Банк Русский Стандарт", "quote": FILING}}
         else:
             return None
+        assert json.loads(kw["user_content"])["document"] == text
         kw["validate_reply"](data, False)
         return SimpleNamespace(parsed=data, winner_model="test")
 
     gateway = Mock(side_effect=request)
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     monkeypatch.setattr(service, "dadata_party_suggestions", lambda *a, **k: [])
-    result = await simple_extract_fields(TEXT, load_profile("rtk3"), "rtk3", "run", "doc")
+    result = await simple_extract_fields(text, load_profile("rtk3"), "rtk3", "run", "doc")
     assert presence_yes.call_count == 1
     assert sum(c.kwargs["request_type"] == "rtk3_document_facts_retry" for c in gateway.call_args_list) == 1
     assert result["debtor_inn"]["empty_field_retries"] == 1

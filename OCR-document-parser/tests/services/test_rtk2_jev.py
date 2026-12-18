@@ -428,7 +428,7 @@ async def test_objections_presence(monkeypatch):
     from ocr_platform.services import extraction_agent
 
     key = "review_required"
-    text = TEXT.replace(DUTY, ORDER)
+    text = TEXT.replace(DUTY, "Обстоятельства дела.\n" * 550 + ORDER)
     cfg = load_profile("rtk2")
     assert OBJECTIONS in cfg["fields"][key]["prompt_instruction"]
     monkeypatch.setattr(extraction_agent, "get_field_instruction", lambda *a, **kw: "old instruction")
@@ -446,6 +446,7 @@ async def test_objections_presence(monkeypatch):
     assert OBJECTIONS in body["questions"][key]["instructions"]
     assert len(agent) == 2
     for request in agent:
+        assert any(text in message["content"] for message in request["messages"] if message["role"] == "user")
         prompt = json.dumps(request["messages"], ensure_ascii=False)
         assert OBJECTIONS in prompt.split("RTK2 contract", 1)[1]
     assert result[key]["value"] is True

@@ -228,7 +228,7 @@ async def recover_case(
                 "договоры или приказы. При отсутствии или неоднозначности верни оба поля null. "
                 "Ответ строго в JSON по схеме " + schema
             ),
-            user_content=header, failure_details=failure, check_case=check_case,
+            user_content=text, failure_details=failure, check_case=check_case,
         )
         reply = CaseReply.model_validate(result.parsed) if result else None
     except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):

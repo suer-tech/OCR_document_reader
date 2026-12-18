@@ -97,7 +97,7 @@ def _llm_detect_openrouter(
         timeout_seconds=timeout_seconds,
         models=model_chain,
         system_prompt=prompt,
-        user_content=text[:6000],
+        user_content=text,
         response_schema=response_format,
         temperature=temperature,
         reasoning_effort=reasoning_effort,
@@ -121,18 +121,19 @@ def _llm_detect_openrouter(
     reasoning = str(parsed.get("reasoning", "")).strip() or None
     logger.info(
         "document_type_llm_raw_received",
-        parsed=parsed,
-        reasoning=reasoning,
         winner_model=llm_result.winner_model,
         attempts_count=len(attempts),
         total_latency_ms=llm_result.total_latency_ms,
-        attempts=attempts,
         token_usage=llm_result.token_usage,
         avg_total_tokens=llm_result.avg_total_tokens,
     )
     detected_type = str(parsed.get("document_type", "unknown"))
-    confidence = float(parsed.get("confidence", 0.0))
-    if detected_type not in allowed:
+    try:
+        confidence = float(parsed.get("confidence", 0.0))
+    except (TypeError, ValueError, OverflowError):
+        # A malformed response can echo private text in a conversion error.
+        return None, attempts
+    if detected_type not in allowed or not 0 <= confidence <= 1:
         return None, attempts
 
     return (
@@ -166,7 +167,8 @@ def _log_detection_to_mlflow(
             mlflow_log_param("input_text_length", text_length)
             mlflow_log_metric("final_confidence", final_result.confidence)
             mlflow_log_text(
-                json.dumps(attempts, ensure_ascii=False, indent=2),
+                json.dumps([{k: a[k] for k in ("model", "status", "latency_ms") if k in a}
+                            for a in attempts], ensure_ascii=False, indent=2),
                 "document_type_attempts.json",
             )
     except Exception:

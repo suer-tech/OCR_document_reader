@@ -161,3 +161,21 @@ def test_jev_document_is_private(telemetry, client, profile, timeout):
     assert post.call_count == (2 if timeout else 1)
     assert all(call.kwargs["json"]["state"]["document"] == MARKER for call in post.call_args_list)
     _assert_private(telemetry)
+
+
+@pytest.mark.parametrize("kind", [
+    "document_type_detection", "bankruptcy_header_fields", "procedure_completion_fields", "case_number_lookup", "court_selective_llm",
+])
+def test_document_payload_private(telemetry, client, kind):
+    text = "x" * 11000 + MARKER
+    answer = gateway.call_llm_json_with_fallback(
+        task_name=kind,
+        provider=CONFIG["provider"], profile_id="all",
+        request_type="field_extraction" if kind in {"case_number_lookup", "court_selective_llm"} else kind,
+        models=[CONFIG["model"]], timeout_seconds=5, system_prompt="test",
+        user_content=text, response_schema={"type": "json_object"},
+    )
+    assert answer.parsed == ANSWER
+    payload = client.return_value.__enter__.return_value.post.call_args.kwargs["json"]
+    assert text in str(payload)
+    _assert_private(telemetry)

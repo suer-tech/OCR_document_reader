@@ -251,7 +251,16 @@ async def _extract_verified_court_fields(
     review = field_review.current.get()
     if not review or "early_report_required" not in review.proposals:
         await _verify_report_flag(output, text, verification)
-    _validate_relationships(output, text)
+    if review:
+        review.check_guard(output)
+        blocked = await review.unconfirmed(
+            "procedure_end_date", "next_session_date", "early_report_required", "early_report_deadline",
+            "decision_date", "resolutive_part_date", "application_acceptance_date",
+        )
+        # An unconfirmed prerequisite must not invalidate an independent value.
+        _validate_relationships({k: v for k, v in output.items() if k not in blocked}, text)
+    else:
+        _validate_relationships(output, text)
     for name, item in output.items():
         if fields_config[name].get("required", False) and item.get("value") in (None, "", []):
             item.setdefault("validation_issue", "Обязательное поле не найдено; требуется ручная проверка")

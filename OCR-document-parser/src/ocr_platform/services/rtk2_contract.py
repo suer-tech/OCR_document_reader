@@ -228,6 +228,46 @@ def _addressed_review(clause: str, proposal: re.Match) -> bool:
                for item in items.split(";"))
 
 
+def guard_filing(text: str, fields: dict[str, dict], pending_dates: dict | None) -> None:
+    creditor = fields.get("creditor_name")
+    filing = fields.get("creditor_application_date")
+    if filing:
+        quote = _quote(filing, text)
+        name = (creditor or {}).get("value")
+        dates = {date_value(m[0]) for m in DATE.finditer(quote)} - {None}
+        raw_value = filing.get("value")
+        value = date_value(raw_value) if isinstance(raw_value, str) else None
+        action = re.search(r"\b(?:обратил\w*|подал\w*|подан\w*|направил\w*|направлен\w*)\b", quote, re.I)
+        claim = re.search(r"\b(?:заявлен\w*|требован\w*)\b", quote, re.I)
+        if _INCOMING.search(quote):
+            _set(filing, None, "Указана входящая дата поступления/регистрации заявления; она не заменяет отдельную дату подачи.",
+                 "rtk2_evidence_guard", issue="Входящая дата не подтверждает дату подачи заявления; требуется ручная проверка.")
+        elif raw_value is None:
+            pass
+        elif not value or not name or not _creditor_in_quote(name, quote) or not action or not claim:
+            _set(filing, None, "Дата не подтверждена цитатой о подаче заявления именно этим кредитором.", "rtk2_evidence_guard",
+                 issue="Не подтверждена дата подачи заявления текущим кредитором.")
+        elif dates != {value}:
+            # Preserve a grounded filing candidate even if a separate receipt
+            # clause lies outside the cited passage in the same sentence.
+            _ambiguous_date(pending_dates, "creditor_application_date", filing, dates, quote)
+            _set(filing, None, "Дата подачи не установлена однозначно по цитате.", "rtk2_evidence_guard",
+                 issue="Не подтверждена дата подачи заявления текущим кредитором.")
+        else:
+            _set(filing, value, f'Дата подачи заявления кредитором. Цитата: «{quote}».', "rtk2_combined")
+
+        # A footer may break both quotes. Keep the date pending until the
+        # creditor is confirmed, but never accept a date absent from the source.
+        if (pending_dates is not None and "creditor_application_date" not in pending_dates
+                and filing.get("value") is None and value
+                and (name or "creditor_name" in pending_dates)
+                and DATE.fullmatch(compact(raw_value)) and not _INCOMING.search(quote)
+                and _has_non_receipt_date(text, value)):
+            pending_dates["creditor_application_date"] = {
+                "value": value, "quote": filing.get("evidence_quote") or "",
+            }
+
+
 def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
     """Validate evidence before storage; preserve unrelated legacy fields."""
     text = repair_dates(repair_terms(text))
@@ -266,42 +306,8 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
             _set(creditor, compact(name), f'Наименование по тексту рассматриваемого требования. Цитата: «{quote}».',
                  "rtk2_combined")
 
-    filing = fields.get("creditor_application_date")
-    if filing:
-        quote = _quote(filing, text)
-        name = (creditor or {}).get("value")
-        dates = {date_value(m[0]) for m in DATE.finditer(quote)} - {None}
-        raw_value = filing.get("value")
-        value = date_value(raw_value) if isinstance(raw_value, str) else None
-        action = re.search(r"\b(?:обратил\w*|подал\w*|подан\w*|направил\w*|направлен\w*)\b", quote, re.I)
-        claim = re.search(r"\b(?:заявлен\w*|требован\w*)\b", quote, re.I)
-        if _INCOMING.search(quote):
-            _set(filing, None, "Указана входящая дата поступления/регистрации заявления; она не заменяет отдельную дату подачи.",
-                 "rtk2_evidence_guard", issue="Входящая дата не подтверждает дату подачи заявления; требуется ручная проверка.")
-        elif raw_value is None:
-            pass
-        elif not value or not name or not _creditor_in_quote(name, quote) or not action or not claim:
-            _set(filing, None, "Дата не подтверждена цитатой о подаче заявления именно этим кредитором.", "rtk2_evidence_guard",
-                 issue="Не подтверждена дата подачи заявления текущим кредитором.")
-        elif dates != {value}:
-            # Preserve a grounded filing candidate even if a separate receipt
-            # clause lies outside the cited passage in the same sentence.
-            _ambiguous_date(pending_dates, "creditor_application_date", filing, dates, quote)
-            _set(filing, None, "Дата подачи не установлена однозначно по цитате.", "rtk2_evidence_guard",
-                 issue="Не подтверждена дата подачи заявления текущим кредитором.")
-        else:
-            _set(filing, value, f'Дата подачи заявления кредитором. Цитата: «{quote}».', "rtk2_combined")
-
-        # A footer may break both quotes. Keep the date pending until the
-        # creditor is confirmed, but never accept a date absent from the source.
-        if (pending_dates is not None and "creditor_application_date" not in pending_dates
-                and filing.get("value") is None and value
-                and (name or "creditor_name" in pending_dates)
-                and DATE.fullmatch(compact(raw_value)) and not _INCOMING.search(quote)
-                and _has_non_receipt_date(text, value)):
-            pending_dates["creditor_application_date"] = {
-                "value": value, "quote": filing.get("evidence_quote") or "",
-            }
+    if "creditor_application_date" in fields:
+        guard_filing(text, fields, pending_dates)
 
     headings = list(_OPERATIVE.finditer(text))
     operative = text[headings[-1].end():] if headings else text

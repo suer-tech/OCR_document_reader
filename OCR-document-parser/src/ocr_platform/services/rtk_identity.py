@@ -7,10 +7,24 @@ from itertools import pairwise
 
 from requests.exceptions import RequestException
 
-from ocr_platform.services.split_terms import align_value, contains_literal, literal_pattern, repair_terms
 from ocr_platform.observability import timeline
+from ocr_platform.services import field_review
 from ocr_platform.services.agent_tools import dadata_party_suggestions
-from ocr_platform.services.rtk3_requisites import LEGAL_FORMS, TAX_OFFICE, private_or_mixed_subject, short_company_query, tax_identity
+from ocr_platform.services.rtk3_requisites import (
+    FEDERAL_TAX_NAME,
+    LEGAL_FORMS,
+    TAX_OFFICE,
+    normalize_creditor,
+    private_or_mixed_subject,
+    short_company_query,
+    tax_identity,
+)
+from ocr_platform.services.split_terms import (
+    align_value,
+    contains_literal,
+    literal_pattern,
+    repair_terms,
+)
 
 CANDIDATE_CONFIDENCE = 0.20
 PARTY = r"\b(?:заявитель|кредитор|взыскатель|истец)\b"
@@ -225,8 +239,9 @@ def _registry(query: str, by_inn: bool) -> list[dict] | None:
         return None
 
 
-def _candidates(rows: list[dict], key: str, personal: bool, ogrns: set[str]) -> tuple[set[str], set[str]]:
-    found, matched = set(), set()
+def _candidates(rows: list[dict], key: str, personal: bool, ogrns: set[str], *,
+                active_only: bool = False) -> tuple[set[str], set[str], set[str]]:
+    found, matched, registrations = set(), set(), set()
     for row in rows:
         data = row.get("data")
         if not isinstance(data, dict):
@@ -246,8 +261,18 @@ def _candidates(rows: list[dict], key: str, personal: bool, ogrns: set[str]) -> 
             continue
         if not personal and data.get("branch_type") != "MAIN":
             continue
+        if active_only:
+            state = data.get("state")
+            status = state.get("status") if isinstance(state, dict) else None
+            if status == "LIQUIDATED":
+                continue
+            if status != "ACTIVE":
+                # A namesake with unknown status cannot be ruled out.
+                return found, set(), set()
         matched.add(inn)
-    return found, matched
+        if isinstance(data.get("ogrn"), str) and data["ogrn"]:
+            registrations.add(data["ogrn"])
+    return found, matched, registrations
 
 
 def _reset(field: dict) -> None:
@@ -311,6 +336,77 @@ async def _resolve_inn(name, records, inns, value, personal, config):
     return bool(await jev.verify("rtk", config, {"creditor_inn": item}))
 
 
+def safe_directory_name(name: str) -> bool:
+    """A positive model verdict never authorizes sending contact details."""
+    if not isinstance(name, str) or len(name) > 200 or len(name.strip().splitlines()) != 1:
+        return False
+    key = _key(name)
+    if re.search(r"\s(?:ооо|нао|ао|пао|ип|фгку|фгбу)\s", key):
+        return False
+    return bool(3 <= len(key) <= 200 and not (
+        OTHER.search(key) or ROLE.search(key) or DETAILS.search(key)
+        or re.search(r"\b(?:менеджер|специалист|секретарь|подписант|контакты|доверенное лицо)\b", key)
+        or re.search(r"[@+:;/]", name) or sum(c.isdigit() for c in name) > 5
+    ))
+
+
+def _safe_subject(name: str, key: str, personal: bool) -> bool:
+    return safe_directory_name(name) and (bool(PERSON.fullmatch(key)) if personal else not _mixed_name(name))
+
+
+def _confirmed_subject(name: str) -> str | None:
+    """Derive a single directory query without changing the confirmed model value."""
+    if not isinstance(name, str) or len(name) > 200:
+        return None
+    office = re.fullmatch(rf"{FEDERAL_TAX_NAME}\s+в\s+лице\s+({TAX_OFFICE})", name.strip(), re.IGNORECASE)
+    if office and re.search(r"\bпо\s+", office[1], re.IGNORECASE):
+        return re.sub(r"^МИФНС\b", "Межрайонная ИФНС", office[1], flags=re.IGNORECASE)
+    if re.fullmatch(r'(?:ООО|АО|ПАО|НАО)\s+["«]ПКО\s+["«][^"«»\n]+["»]{1,2}', name.strip(), re.IGNORECASE):
+        clean = normalize_creditor(name)
+        if _key(clean) == _key(name):
+            return clean
+    return None
+
+
+def _header_conflict(text: str, key: str, inn: str, registrations: set[str], *, tax: bool) -> bool:
+    """Detect contrary requisites even if a heading has no role or uses a different abbreviation."""
+    header = re.split(r"(?im)^\s*заявление\b", text[:10000].replace("**", ""), maxsplit=1)[0]
+    header = repair_terms(header)
+    if not tax:
+        header = _key(header)
+    pattern = TAX_OFFICE if tax else rf"(?<![\w-]){re.escape(key)}(?![\w-])"
+    for subject in re.finditer(pattern, header, re.IGNORECASE):
+        if not _same_name(key, _key(subject[0]), False):
+            continue
+        tail = re.sub(rf"\(\s*(?:далее\s*[-–—:]?\s*)?{PARTY}\s*\)", " ", _key(header[subject.end():]))
+        tail = OTHER.split(ROLE.split(tail, maxsplit=1)[0], maxsplit=1)[0]
+        tail = re.sub(r"(?<!\d)[0-9](?:\s*[0-9]){9,14}(?!\s*\d)",
+                      lambda m: re.sub(r"\s+", "", m[0]), tail)
+        # A label after free text can contradict the directory even if the
+        # intervening text prevents using the number for a positive match.
+        for label, value in REQUISITES.findall(tail):
+            if (value != inn if label.startswith("инн") else value not in registrations):
+                return True
+    return False
+
+
+def _pko_registrations(text: str, name: str) -> set[str]:
+    """Bind the printed OGRN to this exact corporate letterhead, not another party."""
+    header = re.split(r"(?im)^\s*заявление\b", text[:10000].replace("**", ""), maxsplit=1)[0]
+    pattern = (
+        rf"^(?:(?:заявитель-кредитор|кредитор|заявитель):\s*)?{re.escape(name)}\s+"
+        r"(?:\(в порядке правопреемства по договору уступки права требования\)\s+)?"
+        r"(?:(?:юридический адрес:\s*)?(\d{6},[^\n;]{1,180})[;\n]\s*)?"
+        r"ОГРН\s*:?\s*(\d{13})\b"
+    )
+    records = [
+        f"адрес {_key(match[1] or '')} огрн {match[2]}"
+        for match in re.finditer(pattern, header, re.IGNORECASE | re.MULTILINE)
+        if not OTHER.search(match[0]) and not ROLE.search(match[1] or "")
+    ]
+    return _numbers(records, personal=False)[1]
+
+
 async def verify_creditor(text: str, fields: dict, *, verification: dict | None = None) -> None:
     creditor = fields.setdefault("creditor", {})
     name = creditor.get("value")
@@ -322,16 +418,33 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
     inn_field = fields.setdefault("creditor_inn", {})
     # Send only a single name. Reject extra parties, identifiers and contact
     # details even when the model includes them verbatim from the document.
-    if (not records or OTHER.search(key) or ROLE.search(key) or DETAILS.search(key)
-            or re.search(r"[@+:;/]", name) or sum(c.isdigit() for c in name) > 5
-            or (personal and not PERSON.fullmatch(key))
-            or (not personal and _mixed_name(name))):
-        _review(creditor, "Кредитор не подтверждён в шапке заявления. Требуется сверка.")
-        _review(inn_field, "Нельзя подтвердить ИНН без установленного кредитора.")
-        return
-    if name != creditor.get("value"):
+    safe_name = _safe_subject(" ".join(name.split()) if records else name, key, personal)
+    normalized = False
+    if not records or not safe_name:
+        reason = "Кредитор не подтверждён в шапке заявления. Требуется сверка."
+        review = field_review.current.get()
+        if not review or "creditor" not in review.proposals:
+            _review(creditor, reason)
+            _review(inn_field, "Нельзя подтвердить ИНН без установленного кредитора.")
+            return
+        review.text = text
+        review.reject("creditor", *review.proposals["creditor"], reason)
+        if await review.unconfirmed("creditor"):
+            _review(inn_field, "Нельзя подтвердить ИНН без установленного кредитора.")
+            return
+        # Confirmation of the applicant does not authorize forwarding a mixed block.
+        if not safe_name:
+            subject = _confirmed_subject(name)
+            if not subject or not _safe_subject(subject, _key(subject), False):
+                _review(inn_field, "Нельзя отделить наименование кредитора от иных данных для поиска.")
+                return
+            name, key, personal = subject, _key(subject), False
+            normalized = True
+    if not normalized and name != creditor.get("value"):
         creditor.update(value=name, reasoning="В шапке указан доверитель. Реквизиты представителя исключены.")
     inns, ogrns = _numbers(records, personal)
+    if normalized and COMPANY.match(key):
+        ogrns.update(_pko_registrations(text, creditor["value"]))
     resolved = False
     if len(inns) > 1 and not ogrns and verification:
         resolved = await _resolve_inn(name, records, inns, inn_field.get("value"), personal, verification)
@@ -351,36 +464,56 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
         one_line = any(re.search(r"(?<![\w-])" + literal_pattern(key) + r"(?![\w-])", _key(line))
                        for line in text[:10000].splitlines())
         quoted_in_document = quoted and contains_literal(text[:10000].casefold(), name.casefold())
-        if (not one_line and not quoted_in_document) or re.search(r"\b(?:г|д|кв)\.", key) or (not quoted and len(key.split()) > 3):
+        # A confirmed single name can differ from its OCR spelling.
+        if ((records and not one_line and not quoted_in_document) or re.search(r"\b(?:г|д|кв)\.", key)
+                or (not quoted and len(key.split()) > 3)):
             _review(inn_field, "Нельзя отделить наименование организации от иных данных для поиска.")
             return
     by_name = not printed
     fragments = set()
     if by_name and not personal:
         fragments = {value for record in records for value in re.findall(r"\bинн\W*([0-9]{9})\b", record)}
+    regional_tax = bool((by_name or normalized) and re.fullmatch(TAX_OFFICE, name.strip(), re.IGNORECASE)
+                        and re.search(r"\bпо\s+", name, re.IGNORECASE))
+    strict_lookup = normalized or regional_tax
     recovered = False
+    tax_verified = False
     with timeline.stage("directory_search", private={"by_name": by_name}):
         rows = await asyncio.to_thread(_registry, printed or " ".join(name.split()), bool(printed))
         short_query = short_company_query(name) if rows == [] and by_name and not personal else None
         if short_query:
             rows = await asyncio.to_thread(_registry, short_query, False)
-        found, matched = _candidates(rows or [], key, personal, ogrns)
+        # A regional office may share its exact name with a liquidated predecessor.
+        found, matched, registrations = _candidates(rows or [], key, personal, ogrns, active_only=regional_tax)
         candidate = printed
+        if printed and strict_lookup and (
+            matched != {printed} or found != matched or len(registrations) > 1
+            or _header_conflict(text, key, printed, registrations, tax=regional_tax)
+        ):
+            matched.clear()
         if not printed:
             # A shortened query can return unrelated namesakes. Never use a weak match here.
-            choices = matched if short_query else matched or found
+            choices = matched if short_query or strict_lookup else matched or found
             if len(choices) == 1:
                 candidate = next(iter(choices))
             if candidate:
                 # Check the proposed number even for a weak name match. The
                 # reverse lookup cannot by itself prove a person's identity.
                 rows = await asyncio.to_thread(_registry, candidate, True)
-                reverse_found, verified = _candidates(rows or [], key, personal, ogrns)
+                reverse_found, verified, reverse_ids = _candidates(
+                    rows or [], key, personal, ogrns, active_only=regional_tax,
+                )
                 # Require the same unique legal entity in both directions.
                 # Intersection alone would hide an ambiguous reverse lookup.
-                recovered = (len(fragments) == 1 and len(ogrns) == 1
-                             and matched == verified == reverse_found == {candidate})
+                unique = matched == verified == reverse_found == {candidate}
+                recovered = (len(fragments) == 1 or normalized) and len(ogrns) == 1 and unique
                 matched &= verified
+                if strict_lookup:
+                    ids = registrations | reverse_ids
+                    unique = unique and len(ids) <= 1 and not _header_conflict(text, key, candidate, ids, tax=regional_tax)
+                    tax_verified = regional_tax and unique
+                if strict_lookup and not unique:
+                    candidate = None
         timeline.event("directory_results", private={"count": len(found), "matching": len(matched)})
     if resolved and candidate not in matched:
         _review(inn_field, "Спорный ИНН не подтверждён реестром для указанного кредитора.")
@@ -397,11 +530,13 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
         _review(inn_field, "ИНН не подтверждён реестром для указанного кредитора. Сверьте вручную.", candidate)
     elif personal and not printed and not ogrns:
         _review(inn_field, "Кандидат найден только по ФИО. ОГРНИП или ИНН в заявлении не подтверждены.", candidate)
-    elif not printed and not ogrns:
+    elif not printed and not ogrns and not tax_verified:
         _review(inn_field, "Номер найден только по наименованию. Сверьте реквизиты организации вручную.", candidate)
     else:
         _reset(inn_field)
         reason = ("ИНН восстановлен по названию и ОГРН кредитора и подтверждён обратным запросом DaData."
                   if recovered else "Реквизиты кредитора сверены с записью DaData по ИНН.")
+        if tax_verified:
+            reason = "Единственный действующий налоговый орган подтверждён по названию и обратным запросом DaData по ИНН."
         inn_field.update(value=candidate, confidence=0.95, source="rtk_registry_verified",
                          reasoning=reason)

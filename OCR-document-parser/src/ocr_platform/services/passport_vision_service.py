@@ -381,6 +381,13 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
             subset = {**profile, "fields": {name: cfg for name, cfg in profile["fields"].items() if name in pending}}
             known = {name: info["value"] for name, info in results.items()
                      if isinstance(info, dict) and not empty_value(info.get("value"))}
+            if review := field_review.current.get():
+                known = await review.confirmed_context(
+                    known, document=source_text if from_text else results.get("_raw_text", ""),
+                )
+                # This adapter sends pages directly, outside the gateway's refusal guard.
+                if not review.allowed_retry(pending):
+                    break
             retry_source = "the supplied document text" if from_text else "the original images"
             prompt = (_prompt(subset, from_text=from_text) + "\nRetry only the missing fields in the JSON shape. "
                       f"Re-read {retry_source}; do not guess to avoid null. "

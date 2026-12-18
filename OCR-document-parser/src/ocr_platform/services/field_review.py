@@ -100,6 +100,8 @@ class Review:
         self.proposals: dict[str, tuple[Any, str]] = {}
         self.disputes: dict[str, Dispute] = {}
         self.presence: dict[str, dict] = {}
+        self.verdicts: dict[str, dict] = {}
+        self._decision_lock = asyncio.Lock()
 
     def remember(self, name: str, value: Any, quote: str = "") -> None:
         if not empty_value(value) and self.presence.get(name, {}).get("status") in {None, "present"}:
@@ -246,6 +248,9 @@ class Review:
                 timeline.event("field_presence", private={"field": key, **result})
                 if result["status"] == "present":
                     retry.add(key)
+        return self.allowed_retry(retry)
+
+    def allowed_retry(self, retry: set[str]) -> set[str]:
         # A refusal in any parallel check stops further requests for the document.
         if (signal := refusal_signal.get()) is not None and signal.is_set():
             for key in retry:
@@ -279,6 +284,37 @@ class Review:
             if status != "absent":
                 info["validation_issue"] = message
 
+    async def unconfirmed(self, *paths: str) -> set[str]:
+        """Wait for disputed prerequisites and return those that cannot be relied on."""
+        async with self._decision_lock:
+            await self._resolve([self.disputes[path] for path in dict.fromkeys(paths) if path in self.disputes])
+        return {path for path in paths if path in self.verdicts and not self.verdicts[path]["accepted"]}
+
+    async def confirmed_context(self, values: dict, *, document: str | None = None) -> dict:
+        """Only settled fields may be presented as fixed inputs to the next model."""
+        if document is not None:
+            self.text = document
+        paths = [path for path in self.disputes if path.partition("/")[0] in values]
+        blocked = {path.partition("/")[0] for path in await self.unconfirmed(*paths)}
+        return {key: value for key, value in values.items() if key not in blocked}
+
+    async def _resolve(self, items: list[Dispute]) -> None:
+        # Keep each decision for final persistence, including failures and exhausted retries.
+        pending = [item for item in items if item.path not in self.verdicts]
+        # Bound concurrency per run. Reserve time for validation and persistence
+        # and give both attempts the same timeout, even on large reports.
+        width = 4 if len(pending) > 4 else 1
+        limit = deadline.get()
+        for index in range(0, len(pending), width):
+            batch = pending[index:index + width]
+            budget = None
+            if limit is not None:
+                batches = (len(pending) - index + width - 1) // width
+                budget = max(0.001, (limit - asyncio.get_running_loop().time()) * 0.8 / (2 * batches))
+            verdicts = await asyncio.gather(*(self.decide(item, budget) for item in batch))
+            for item, verdict in zip(batch, verdicts):
+                self.verdicts[item.path] = verdict
+
     async def finish(self, fields: dict) -> dict:
         self.text = fields.get("_raw_text") or self.text
         self._apply_presence(fields)
@@ -299,42 +335,34 @@ class Review:
                 if path in self.disputes:
                     resolved.setdefault(path, []).append(issue.message)
         pending = [item for item in self.disputes.values() if item.path.split("/", 1)[0] in fields]
-        # Bound concurrency per run. Reserve time for validation and persistence
-        # and give both attempts the same timeout, even on large reports.
-        width = 4 if len(pending) > 4 else 1
-        limit = deadline.get()
-        for index in range(0, len(pending), width):
-            batch = pending[index:index + width]
-            budget = None
-            if limit is not None:
-                batches = (len(pending) - index + width - 1) // width
-                budget = max(0.001, (limit - asyncio.get_running_loop().time()) * 0.8 / (2 * batches))
-            verdicts = await asyncio.gather(*(self.decide(item, budget) for item in batch))
-            for item, verdict in zip(batch, verdicts):
-                path = item.path
-                name, _, child = path.partition("/")
-                info = fields[name]
-                if path in resolved:
-                    verdict["resolved_issues"] = resolved[path]
-                info.setdefault("field_verifications", {})[path] = {**verdict, "value": item.value, "quote": item.quote}
-                if not child:
-                    # RTK supplies an itemized list. Its public field is the calculated sum.
-                    if name in {"resolutive_part_text", "motivating_part", "resolutive_part"} and isinstance(item.value, dict):
-                        info["evidence"] = item.value
-                        info["value"] = _span_text(self.text, item.value)
-                        if info["value"] is None:
-                            info["validation_issue"] = "По границам цитаты невозможно однозначно восстановить текст."
-                    elif self.profile_id == "rtk3" and name == "case_number":
-                        from ocr_platform.services.rtk3_evidence import normalize_case
+        async with self._decision_lock:
+            await self._resolve(pending)
+        for item in pending:
+            verdict = self.verdicts[item.path]
+            path = item.path
+            name, _, child = path.partition("/")
+            info = fields[name]
+            if path in resolved:
+                verdict["resolved_issues"] = resolved[path]
+            info.setdefault("field_verifications", {})[path] = {**verdict, "value": item.value, "quote": item.quote}
+            if not child:
+                # RTK supplies an itemized list. Its public field is the calculated sum.
+                if name in {"resolutive_part_text", "motivating_part", "resolutive_part"} and isinstance(item.value, dict):
+                    info["evidence"] = item.value
+                    info["value"] = _span_text(self.text, item.value)
+                    if info["value"] is None:
+                        info["validation_issue"] = "По границам цитаты невозможно однозначно восстановить текст."
+                elif self.profile_id == "rtk3" and name == "case_number":
+                    from ocr_platform.services.rtk3_evidence import normalize_case
 
-                        # Keep the complete proposal in field_verifications, not in the base number.
-                        info["value"] = normalize_case(item.value)[1] or item.value
-                    elif not (name == "claims_amount" and isinstance(item.value, list)):
-                        info["value"] = item.value
-                    info["confidence"] = info.get("model_confidence", verdict.get("probability")) if verdict["accepted"] else None
-                    info["reasoning"] = verdict["message"] or "JEV подтвердил исходное значение модели."
-                    if info.get("validation_issue") == item.reason:
-                        info.pop("validation_issue")
+                    # Keep the complete proposal in field_verifications, not in the base number.
+                    info["value"] = normalize_case(item.value)[1] or item.value
+                elif not (name == "claims_amount" and isinstance(item.value, list)):
+                    info["value"] = item.value
+                info["confidence"] = info.get("model_confidence", verdict.get("probability")) if verdict["accepted"] else None
+                info["reasoning"] = verdict["message"] or "JEV подтвердил исходное значение модели."
+                if info.get("validation_issue") == item.reason:
+                    info.pop("validation_issue")
         return fields
 
 

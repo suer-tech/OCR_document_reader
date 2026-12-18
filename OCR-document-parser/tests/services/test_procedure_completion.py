@@ -338,10 +338,10 @@ async def test_worker_and_get_use_the_same_completion_result(monkeypatch, tmp_pa
         await worker._process_pipeline_run_impl("completion-run")
         assert gateway.call_count == len(responses)
         inputs = [call.kwargs["user_content"] for call in gateway.call_args_list]
+        assert all(item == source for item in inputs)
         if retry_missing_date in {"foreign", "no_case"}:
-            assert inputs[0] == source and inputs[1].strip() == f"{HEADER}\n{HISTORY}"
-        else:
-            assert all(item == source for item in inputs)
+            schema = json.loads(gateway.call_args.kwargs["system_prompt"].rsplit("JSON Schema ответа:\n", 1)[1])
+            assert set(schema["properties"]) == {"case_number_raw"}
         expected = ["google/gemini-4-argon"] * len(responses)
         if retry_missing_date in {"manual", "no_case", "foreign"}:
             expected[-1] = "deepseek/deepseek-v4.1-flash-1214"
@@ -412,6 +412,7 @@ async def test_missing_case_goes_to_llm(monkeypatch, kind):
     fields = await service.extract_fields(source, router.load_profile("procedure_completion"),
                                           document_id="doc", pipeline_run_id="run")
     assert gateway.call_count == (3 if kind == "fallback" else 2)
+    assert all(call.kwargs["user_content"] == source for call in gateway.call_args_list)
     schema = json.loads(gateway.call_args.kwargs["system_prompt"].split("JSON Schema ответа:\n")[-1])
     assert set(schema["properties"]) == {"case_number_raw"}
     assert gateway.call_args.kwargs["models"] == ["deepseek/deepseek-v4.1-flash-1214"]

@@ -565,7 +565,8 @@ async def test_rtk_vision_dispute(monkeypatch, decisions, final):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("presence_yes")
-async def test_passport_terminal_refusal(monkeypatch, decisions):
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_passport_terminal_refusal(monkeypatch, field_judge, accepted):
     import json
     from unittest.mock import AsyncMock
 
@@ -573,6 +574,7 @@ async def test_passport_terminal_refusal(monkeypatch, decisions):
     from test_passport_vision import answer as passport_answer
     from test_passport_vision import passport_values
 
+    field_judge.score = .95 if accepted else .1
     profile = load_profile("passport_main")
     values = {k: v for k, v in passport_values().items() if k in profile["fields"]}
     values.update(passport_number="12345", passport_series=None)
@@ -586,10 +588,17 @@ async def test_passport_terminal_refusal(monkeypatch, decisions):
     monkeypatch.setattr(httpx.AsyncClient, "post", provider)
     fields = await simple_extract_fields(payload["raw_text"], profile, "passport_main", "run", "doc",
                                          "test.docx", content_type="docx")
-    assert provider.await_count == 2 and not decisions
+    assert provider.await_count == 2
+    field_judge.assert_called_once()
+    prompt = provider.await_args_list[1].kwargs["json"]["messages"][0]["content"][0]["text"]
+    assert ('"passport_number": "12345"' in prompt) is accepted
     assert fields["passport_number"]["value"] == "12345"
-    assert fields["passport_number"]["field_verifications"]["passport_number"]["attempts"] == 0
-    assert any(i.field_name == "passport_number" for i in profile_field_issues(fields, "passport_main", profile))
+    verdict = fields["passport_number"]["field_verifications"]["passport_number"]
+    assert verdict["attempts"] == 1 and verdict["accepted"] is accepted
+    issues = profile_field_issues(fields, "passport_main", profile)
+    assert any(i.field_name == "passport_series" for i in issues)
+    assert any(i.code == "llm_extraction_failed" for i in issues)
+    assert any(i.field_name == "passport_number" and i.code == field_review.REVIEW_CODE for i in issues) is not accepted
 
 
 @pytest.mark.asyncio

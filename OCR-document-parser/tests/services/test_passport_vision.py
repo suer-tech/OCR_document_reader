@@ -243,7 +243,7 @@ async def test_passport_source_follows_input_on_initial_and_retry(picture, trans
     first = client.post.return_value
     respond({missing: values[missing], "raw_text": values[missing]})
     client.post.side_effect = [first, client.post.return_value]
-    source_text = "Текст исходного документа"
+    source_text = "Текст исходного документа.\n" * 500 + "Конец документа"
     fields = await document_intel_service.simple_extract_fields(
         source_text, profile, profile_id, "run", "doc", str(picture), content_type=content_type,
     )
@@ -253,6 +253,9 @@ async def test_passport_source_follows_input_on_initial_and_retry(picture, trans
     assert fields[missing]["value"] == expected_value
     if content_type != "image":
         assert fields["_raw_text"] == source_text
+        for request in client.post.await_args_list:
+            parts = request.kwargs["json"]["messages"][0]["content"]
+            assert any(source_text in part.get("text", "") for part in parts)
     expected_source = "из изображения паспорта" if content_type == "image" else "из текста документа"
     for name in set(profile["fields"]) - {"post_index"}:
         assert fields[name]["value"] is not None
@@ -575,3 +578,29 @@ async def test_presence_refusal_blocks_sibling_retry(picture, transport, monkeyp
     for name in ("birth_place", "issued_by"):
         assert result[name]["value"] is None and result[name]["validation_issue"]
         assert not result[name].get("empty_field_retries")
+
+
+@pytest.mark.asyncio
+async def test_context_refusal_stops_retry(picture, transport, monkeypatch, presence_yes):
+    from ocr_platform.services import field_review
+
+    profile = router.load_profile("passport_main")
+    client, respond = transport
+    values = {name: passport_values()[name] for name in profile["fields"]}
+    values.update(birth_place=None, passport_series="123")
+    respond(answer(profile, **values))
+
+    def refuse(**request):
+        assert list(request["decisions_questions"]) == ["passport_series"]
+        request["failure_details"]["code"] = "provider_refusal"
+
+    monkeypatch.setattr(field_review, "request_decision", refuse)
+    result = await document_intel_service.simple_extract_fields(
+        "", profile, "passport_main", "run", "doc", str(picture), content_type="image",
+    )
+    presence_yes.assert_called_once()
+    assert client.post.await_count == 1
+    assert result["passport_series"]["value"] == "123"
+    assert result["birth_place"]["validation_issue"]
+    assert result["birth_place"]["presence_check"]["status"] == "blocked"
+    assert not result["birth_place"].get("empty_field_retries")
