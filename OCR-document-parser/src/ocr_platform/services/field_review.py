@@ -19,6 +19,7 @@ from ocr_platform.services.split_terms import literal_pattern
 current: ContextVar[Review | None] = ContextVar("field_review", default=None)
 deadline: ContextVar[float | None] = ContextVar("pipeline_deadline", default=None)
 REVIEW_CODE = "jev_field_requires_review"
+ABSENT_REVIEW = "JEV подтвердил отсутствие данных для обязательного поля. Требуется ручная сверка."
 UNAVAILABLE = "JEV недоступен после двух попыток"
 
 
@@ -271,8 +272,7 @@ class Review:
                     continue
                 message = "JEV нашёл данные, но повторное извлечение не дало значения. Требуется ручная сверка."
             elif status == "absent":
-                message = "JEV подтвердил отсутствие данных в документе."
-                info.pop("validation_issue", None)
+                message = ABSENT_REVIEW
                 info.pop("external_data_required", None)
                 info.pop("empty_field_retries", None)
             else:
@@ -280,9 +280,7 @@ class Review:
                     "Нет текста для проверки JEV." if status == "no_text"
                     else "JEV не дал однозначного ответа о наличии данных."
                 )
-            info.update(value=None, confidence=None, reasoning=message)
-            if status != "absent":
-                info["validation_issue"] = message
+            info.update(value=None, confidence=None, reasoning=message, validation_issue=message)
 
     async def unconfirmed(self, *paths: str) -> set[str]:
         """Wait for disputed prerequisites and return those that cannot be relied on."""

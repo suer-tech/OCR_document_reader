@@ -1,5 +1,72 @@
 {
   "properties": {
+    "commitments_count": {
+      "anyOf": [
+        {
+          "exclusiveMinimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Количество обязательств или null",
+      "title": "Commitments Count"
+    },
+    "amounts": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Непересекающиеся составляющие без общего итога или null",
+      "title": "Amounts"
+    },
+    "components_complete": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Подтверждена вся разбивка требования",
+      "title": "Components Complete"
+    },
+    "document_total": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Прямо указанный общий итог заявления, иначе null",
+      "title": "Document Total"
+    },
+    "document_total_quote": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Цитата с общим итогом требования",
+      "title": "Document Total Quote"
+    },
     "creditor_header": {
       "anyOf": [
         {
@@ -37,56 +104,27 @@
     "creditor_inn_confidence": {
       "maximum": 1.0,
       "minimum": 0.0,
-      "type": "number",
-      "title": "Creditor Inn Confidence"
+      "title": "Creditor Inn Confidence",
+      "type": "number"
     },
     "creditor_inn_reasoning": {
-      "type": "string",
-      "description": "Краткое объяснение источника ИНН",
-      "title": "Creditor Inn Reasoning"
-    },
-    "commitments_count": {
-      "anyOf": [
-        {
-          "type": "integer"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Количество отдельных обязательств/договоров, или null",
-      "title": "Commitments Count"
-    },
-    "amounts": {
-      "anyOf": [
-        {
-          "items": {
-            "type": "number"
-          },
-          "type": "array"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Список сумм для каждого обязательства, или null",
-      "title": "Amounts"
+      "title": "Creditor Inn Reasoning",
+      "type": "string"
     },
     "claims_amount_confidence": {
       "maximum": 1.0,
       "minimum": 0.0,
-      "type": "number",
-      "title": "Claims Amount Confidence"
+      "title": "Claims Amount Confidence",
+      "type": "number"
     },
     "claims_amount_reasoning": {
-      "type": "string",
-      "description": "Краткое объяснение выбора сумм",
-      "title": "Claims Amount Reasoning"
+      "title": "Claims Amount Reasoning",
+      "type": "string"
     },
     "has_text_distortions": {
+      "description": "True, если текст документа содержит искажения/ошибки OCR, из-за которых суммы или другие цифры могут быть прочитаны неверно. False, если текст чёткий и все суммы читаются однозначно.",
       "title": "Has Text Distortions",
-      "type": "boolean",
-      "description": "Искажения текста препятствуют чтению реквизитов или сумм."
+      "type": "boolean"
     },
     "grounds": {
       "anyOf": [
@@ -103,24 +141,23 @@
     "grounds_confidence": {
       "maximum": 1.0,
       "minimum": 0.0,
-      "type": "number",
-      "title": "Grounds Confidence"
+      "title": "Grounds Confidence",
+      "type": "number"
     },
     "grounds_reasoning": {
-      "type": "string",
-      "description": "Краткое объяснение выбора основания",
-      "title": "Grounds Reasoning"
+      "title": "Grounds Reasoning",
+      "type": "string"
     }
   },
   "required": [
+    "commitments_count",
+    "amounts",
     "creditor_header",
     "creditor_header_confidence",
     "creditor_header_reasoning",
     "creditor_inn",
     "creditor_inn_confidence",
     "creditor_inn_reasoning",
-    "commitments_count",
-    "amounts",
     "claims_amount_confidence",
     "claims_amount_reasoning",
     "has_text_distortions",

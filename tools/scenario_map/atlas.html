@@ -28,7 +28,9 @@ if(tab==='profiles')showProfile(item||data.profiles[0]?.id);
 if(tab==='scenarios'){if(item){$('query').value=item;$('group').value='';$('status').value=''}list(item)} }
 window.addEventListener('hashchange',route);
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.tab)navigate(b.dataset.tab);if(b.dataset.stage)navigate('map',b.dataset.stage);if(b.dataset.profile)navigate('profiles',b.dataset.profile);if(b.dataset.scenario)navigate('scenarios',b.dataset.scenario)});
-$('revision').href=$('source').href=data.repo+'/tree/'+data.sha;$('revision').textContent='GitHub / '+data.sha.slice(0,7)+' ↗';
+$('revision').href=$('source').href=data.local?'branches.md':data.repo+'/tree/'+data.sha;
+$('revision').textContent=(data.local?'Локально / ':'GitHub / ')+data.sha.slice(0,7)+' ↗';
+if(data.local)$('source').textContent='Изменённые ветви ↗';
 $('metrics').innerHTML=[[data.diagrams.length,'диаграмм'],[data.profiles.length,'профилей'],[data.scenarios.length,'сценариев']].map(([n,s])=>'<span><b>'+n+'</b> '+s+'</span>').join('');
 if(data.changes.length){$('change').hidden=false;$('change').textContent='После сверки изменились файлы ('+data.changes.length+'). Конфигурация обновлена. Список для повторного ревью — в справочнике.'}
 const stageSlots=[1,2,3,6,5,4,7,8,9];

@@ -59,7 +59,9 @@ def offline(monkeypatch):
 async def extract(run, name, inn, body):
     profile = load_profile("rtk")
     run.return_value = response(name, inn)
-    return await agent.run_agent_extraction(body + "\nДело № А01-123/2026", profile["fields"], "rtk", profile)
+    # Match the amount returned by response() so these cases isolate the identity decision.
+    text = body + "\nДело № А01-123/2026\nПРОШУ включить долг 500 руб."
+    return await agent.run_agent_extraction(text, profile["fields"], "rtk", profile)
 
 
 @pytest.mark.asyncio
@@ -184,6 +186,7 @@ async def test_rtk_worker_get_and_webhook(offline, monkeypatch, tmp_path, cache)
         corrected = corrected.split("Дело")[0]
         lookup = MagicMock(return_value=None)
         monkeypatch.setattr(case_lookup, "call_llm_json_with_fallback", lookup)
+    corrected += "\nПРОШУ включить долг 500 руб."
     ocr = MagicMock(return_value=(corrected, "ocr"))
     monkeypatch.setattr(ocr_service, "run_ocr_with_engine", ocr)
     missing = cache == "missing"

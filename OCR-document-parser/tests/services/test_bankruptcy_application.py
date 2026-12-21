@@ -328,11 +328,12 @@ def test_word_load_worker_storage_and_result(local_api, route, case, file_format
         content = docx_bytes(text)
     if route == "upload":
         response = client.post("/documents/upload", data={"source_type": "external", "document_type": app.PROFILE_ID,
-                               "idempotency_key": "test-docx"},
+                               "idempotency_key": "test-docx", "webhook_url": "https://callback.invalid"},
                                files={"file": ("Заявление в АС (2)." + file_format, content, "application/octet-stream")})
     else:
         response = client.post("/documents/ingest", json={"source_type": "external", "document_type": app.PROFILE_ID,
-            "content_type": file_format, "content_base64": base64.b64encode(content).decode()})
+            "content_type": file_format, "content_base64": base64.b64encode(content).decode(),
+            "webhook_url": "https://callback.invalid"})
     assert response.status_code == 202, response.text
     ids = response.json()
     asyncio.run(worker._process_pipeline_run_impl(ids["pipeline_run_id"]))
@@ -348,8 +349,19 @@ def test_word_load_worker_storage_and_result(local_api, route, case, file_format
             assert data["fields"][name]["value"] is None
         else:
             assert data["fields"][name]["confidence"] == 0.92
-    assert data["validation_status"] == "ok"
-    assert not data["human_review_required"]
+    sent = worker._trigger_webhook_safely.await_args.args[1]
+    for key in ("validation_status", "validation_issues", "human_review_required", "human_review_reason"):
+        assert data[key] == sent[key]
+    if case == "missing_date":
+        assert data["validation_status"] == "errors"
+        assert data["human_review_required"] is True
+        assert data["human_review_reason"] == field_review.REVIEW_CODE
+        assert [(i["field_name"], i["code"]) for i in data["validation_issues"]] == [
+            ("issue_date", field_review.REVIEW_CODE)
+        ]
+    else:
+        assert data["validation_status"] == "ok"
+        assert not data["human_review_required"]
     with sessions() as session:
         stored = session.query(models.DocumentFile).one()
         assert stored.file_type == file_format and Path(stored.storage_path).suffix == "." + file_format

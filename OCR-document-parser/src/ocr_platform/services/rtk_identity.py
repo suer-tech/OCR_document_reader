@@ -14,8 +14,10 @@ from ocr_platform.services.rtk3_requisites import (
     FEDERAL_TAX_NAME,
     LEGAL_FORMS,
     TAX_OFFICE,
+    directory_company_name,
     normalize_creditor,
     private_or_mixed_subject,
+    quoted_subject_in_source,
     short_company_query,
     tax_identity,
 )
@@ -39,7 +41,7 @@ EXCLUDED = re.compile(
     r"|\b" + NON_APPLICANT + r"\W*$"
 )
 DETAILS = re.compile(
-    r"\b(?:инн|огрн(?:ип)?|кпп|снилс|паспорт\w*|адрес\w*|тел|телефон\w*|факс|почта(?!\s+банк)|e-?mail|"
+    r"\b(?:инн|огрн(?:ип)?|кпп|снилс|паспорт\w*|адрес\w*|тел|телефон\w*|моб(?:ильн\w*)?|сот(?:ов\w*)?|бульвар\w*|б-р|набережн\w*|наб|проезд|просп|пр-т|площадь|пл|факс|почта(?!\s+банк)|e-?mail|"
     r"ул|улица|дом(?=\s*№?\s*\d)|квартира|проспект|переулок|пер|шоссе|связной|юрист\w*|сотрудник\w*|исполнител\w*|куратор\w*|контакт\w*|директор\w*|место|прожива\w*|рождени\w*|счет|бик|доверенност\w*)\b"
 )
 BASIC_DETAILS = re.compile(r"\b(?:кпп|окпо|дата регистрации|дата рождения|год[а]? рождения|г\.\s*р\.|телефон|тел\.|снилс|паспорт)(?!\w)")
@@ -111,8 +113,9 @@ def _header_key(source: str, name: str, text: str) -> str:
     return _key(_WRAPPED_BRAND.sub(restore, source))
 
 
-def _records(text: str, name: str) -> list[str]:
+def _records(text: str, name: str, *, suffix: bool = False) -> list[str]:
     """Only keep occurrences in the applicant header, never another party's details."""
+    company = suffix or COMPANY.match(name)
     source = repair_terms(text[:10000])
     # "От" is a role only at the start of a header line. Never treat
     # references such as "договор от 01.01.2020" as a new applicant.
@@ -153,7 +156,7 @@ def _records(text: str, name: str) -> list[str]:
                 offset += 1
             if not offset:
                 # A company letterhead can precede a later mention of the role.
-                if explicit or before.strip() or matches[0].start() < 200 or not COMPANY.match(name):
+                if explicit or before.strip() or matches[0].start() < 200 or not company:
                     continue
             else:
                 role = matches[offset - 1]
@@ -166,9 +169,9 @@ def _records(text: str, name: str) -> list[str]:
             continue
         tail = header[match.end():]
         tail = OTHER.split(ROLE.split(tail, maxsplit=1)[0], maxsplit=1)[0]
-        if COMPANY.match(name) and re.match(r"[./–—-]\w", tail):
+        if company and re.match(r"[./–—-]\w", tail):
             continue
-        if COMPANY.match(name) and re.match(r"[\s./–—-]+[\w№]", tail):
+        if company and re.match(r"[\s./–—-]+[\w№]", tail):
             if not ADDRESS.match(tail) and not re.match(r"\s+(?:инн|кпп|огрн|окпо|дата регистрации|место|тел(?:ефон)?|факс|e-?mail|электронная почта|дело)\b", tail):
                 continue
         # A second subject may follow the first applicant's requisites
@@ -255,7 +258,7 @@ def _candidates(rows: list[dict], key: str, personal: bool, ogrns: set[str], *,
         names = data.get("name")
         names = names if isinstance(names, dict) else {}
         aliases = (row.get("value"), names.get("full_with_opf"), names.get("short_with_opf"))
-        if not any(_same_name(key, _key(n), personal) for n in aliases if isinstance(n, str)):
+        if not any(_same_name(key, _key(directory_company_name(n)), personal) for n in aliases if isinstance(n, str)):
             continue
         if ogrns and (not isinstance(data.get("ogrn"), str) or data["ogrn"] not in ogrns):
             continue
@@ -345,8 +348,8 @@ def safe_directory_name(name: str) -> bool:
         return False
     return bool(3 <= len(key) <= 200 and not (
         OTHER.search(key) or ROLE.search(key) or DETAILS.search(key)
-        or re.search(r"\b(?:менеджер|специалист|секретарь|подписант|контакты|доверенное лицо)\b", key)
-        or re.search(r"[@+:;/]", name) or sum(c.isdigit() for c in name) > 5
+        or re.search(r"\b(?:менеджер|специалист|секретарь|подписант|горячая линия|микрорайон|мкр|корпус|строение|доверенное лицо|для связи|связаться|мессенджер|telegram|телеграмм?|whatsapp|ватсап|viber|вайбер|тг|tg|логин|никнейм|сайт|www)\b", key)
+        or re.search(r"[@+:;/_\\]|\d{2}[- ]\d{2,3}\b", name) or sum(c.isdigit() for c in name) > 3
     ))
 
 
@@ -413,12 +416,15 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
     if isinstance(name, str) and len(name) <= 200:
         name = _principal(text, name)
     key = _key(name) if isinstance(name, str) else ""
-    personal = not (COMPANY.match(key) or tax_identity(key))
-    records = _records(text, key) if 3 <= len(key) <= 200 else []
+    # Keep the printed order for header boundaries and conflicting requisites.
+    query = directory_company_name(name) if isinstance(name, str) else name
+    suffix = query != name
+    personal = not (suffix or COMPANY.match(key) or tax_identity(key))
+    records = _records(text, key, suffix=suffix) if 3 <= len(key) <= 200 else []
     inn_field = fields.setdefault("creditor_inn", {})
     # Send only a single name. Reject extra parties, identifiers and contact
     # details even when the model includes them verbatim from the document.
-    safe_name = _safe_subject(" ".join(name.split()) if records else name, key, personal)
+    safe_name = _safe_subject(" ".join(query.split()) if records else query, key, personal)
     normalized = False
     if not records or not safe_name:
         reason = "Кредитор не подтверждён в шапке заявления. Требуется сверка."
@@ -439,6 +445,7 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
                 _review(inn_field, "Нельзя отделить наименование кредитора от иных данных для поиска.")
                 return
             name, key, personal = subject, _key(subject), False
+            query = subject
             normalized = True
     if not normalized and name != creditor.get("value"):
         creditor.update(value=name, reasoning="В шапке указан доверитель. Реквизиты представителя исключены.")
@@ -454,18 +461,20 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
     printed = inn_field["value"] if resolved else next(iter(inns), None)
     # Search by the document name if no labelled INN was found. Results are
     # candidates only. A matching personal name cannot prove identity.
-    if not printed and not personal and not COMPANY.match(key) and not re.fullmatch(TAX_OFFICE, name, re.I):
+    directory_key = _key(query)
+    if not printed and not personal and not COMPANY.match(directory_key) and not re.fullmatch(TAX_OFFICE, name, re.I):
         _review(inn_field, "Не удалось выделить полное название налогового органа для поиска.")
         return
-    if not printed and COMPANY.match(key):
+    if not printed and COMPANY.match(directory_key):
         # Without a number, only transmit short corporate names or an explicitly
         # quoted business name. A free-form header may include another person.
-        quoted = re.fullmatch(r'[^«»"“”„]{1,25}[«"“„][^«»"“”„]+[»"”]', name.strip())
+        quoted = re.fullmatch(r'[^«»"“”„]{1,25}[«"“„][^«»"“”„]+[»"”]', query.strip())
         one_line = any(re.search(r"(?<![\w-])" + literal_pattern(key) + r"(?![\w-])", _key(line))
                        for line in text[:10000].splitlines())
         quoted_in_document = quoted and contains_literal(text[:10000].casefold(), name.casefold())
         # A confirmed single name can differ from its OCR spelling.
-        if ((records and not one_line and not quoted_in_document) or re.search(r"\b(?:г|д|кв)\.", key)
+        if ((suffix and not quoted_subject_in_source(name, text[:10000]))
+                or (records and not one_line and not quoted_in_document) or re.search(r"\b(?:г|д|кв)\.", key)
                 or (not quoted and len(key.split()) > 3)):
             _review(inn_field, "Нельзя отделить наименование организации от иных данных для поиска.")
             return
@@ -475,16 +484,16 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
         fragments = {value for record in records for value in re.findall(r"\bинн\W*([0-9]{9})\b", record)}
     regional_tax = bool((by_name or normalized) and re.fullmatch(TAX_OFFICE, name.strip(), re.IGNORECASE)
                         and re.search(r"\bпо\s+", name, re.IGNORECASE))
-    strict_lookup = normalized or regional_tax
+    strict_lookup = normalized or regional_tax or suffix
     recovered = False
     tax_verified = False
     with timeline.stage("directory_search", private={"by_name": by_name}):
-        rows = await asyncio.to_thread(_registry, printed or " ".join(name.split()), bool(printed))
-        short_query = short_company_query(name) if rows == [] and by_name and not personal else None
+        rows = await asyncio.to_thread(_registry, printed or " ".join(query.split()), bool(printed))
+        short_query = short_company_query(query) if rows == [] and by_name and not personal else None
         if short_query:
             rows = await asyncio.to_thread(_registry, short_query, False)
         # A regional office may share its exact name with a liquidated predecessor.
-        found, matched, registrations = _candidates(rows or [], key, personal, ogrns, active_only=regional_tax)
+        found, matched, registrations = _candidates(rows or [], directory_key, personal, ogrns, active_only=regional_tax)
         candidate = printed
         if printed and strict_lookup and (
             matched != {printed} or found != matched or len(registrations) > 1
@@ -501,7 +510,7 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
                 # reverse lookup cannot by itself prove a person's identity.
                 rows = await asyncio.to_thread(_registry, candidate, True)
                 reverse_found, verified, reverse_ids = _candidates(
-                    rows or [], key, personal, ogrns, active_only=regional_tax,
+                    rows or [], directory_key, personal, ogrns, active_only=regional_tax,
                 )
                 # Require the same unique legal entity in both directions.
                 # Intersection alone would hide an ambiguous reverse lookup.

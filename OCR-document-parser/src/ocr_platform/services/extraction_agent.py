@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Dict, Literal
 
 from pydantic_ai.exceptions import UsageLimitExceeded
 from ocr_platform.services import field_review
+from ocr_platform.services.rtk_amounts import AmountEvidence, claims_amount
 from ocr_platform.observability import timeline, trace_http
 from ocr_platform.services.agent_limits import BoundedAgent as Agent
 from ocr_platform.services.model_json import (
@@ -87,13 +88,7 @@ class CreditorInnResult(BaseModel):
     reasoning: str
 
 
-class ClaimsAmountResult(BaseModel):
-    commitments_count: int | None = Field(
-        description="Количество отдельных обязательств/договоров, или null"
-    )
-    amounts: list[float] | None = Field(
-        description="Список сумм для каждого обязательства, или null"
-    )
+class ClaimsAmountResult(AmountEvidence):
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str
 
@@ -114,7 +109,7 @@ class TaxCreditorHeaderResult(BaseModel):
     reasoning: str
 
 
-class RtkCombinedResult(BaseModel):
+class RtkCombinedResult(AmountEvidence):
     creditor_header: str | None = Field(description="Кредитор дословно из шапки документа или null")
     creditor_header_confidence: float = Field(ge=0.0, le=1.0)
     creditor_header_reasoning: str
@@ -124,12 +119,6 @@ class RtkCombinedResult(BaseModel):
     creditor_inn_confidence: float = Field(ge=0.0, le=1.0)
     creditor_inn_reasoning: str
 
-    commitments_count: int | None = Field(
-        description="Количество отдельных обязательств/договоров, или null"
-    )
-    amounts: list[float] | None = Field(
-        description="Список сумм для каждого обязательства, или null"
-    )
     claims_amount_confidence: float = Field(ge=0.0, le=1.0)
     claims_amount_reasoning: str
 
@@ -1539,21 +1528,6 @@ async def run_agent_extraction(
         _active_temperature.reset(temp_token)
 
 
-def _check_claim_components(info, data):
-    # Only two explicit nulls mean that the model found no amount information.
-    if info["value"] is None and (data.amounts is not None or data.commitments_count is not None):
-        info["incomplete_components"] = True
-
-
-def _claims_total(amounts):
-    total = sum(amounts)
-    if total > 0:
-        return f"{total:.2f}"
-    if field_review.reject("claims_amount", amounts, "", "Неположительная сумма требований."):
-        return f"{total:.2f}"
-    return None
-
-
 def _rtk_parties(results, data, source):
     for field, attr in (("creditor", "creditor_header"), ("creditor_inn", "creditor_inn")):
         results[field] = {
@@ -1625,7 +1599,7 @@ async def _run_agent_extraction_impl(
             combined_prompt_parts = []
             for f in combined_fields:
                 f_instruction = fields_config[f].get("prompt_instruction", "")
-                if f not in {"creditor", "creditor_inn"}:
+                if f not in {"creditor", "creditor_inn", "claims_amount"}:
                     f_instruction = get_field_instruction(profile_id, f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
@@ -1662,21 +1636,7 @@ async def _run_agent_extraction_impl(
             if combined_data:
                 _rtk_parties(results, combined_data, "rtk_combined")
 
-                # 2. Store claims_amount
-                amt_val = None
-                if (
-                    combined_data.commitments_count is not None
-                    and isinstance(combined_data.amounts, list)
-                    and len(combined_data.amounts) > 0
-                ):
-                    amt_val = _claims_total(combined_data.amounts)
-                results["claims_amount"] = {
-                    "value": amt_val,
-                    "confidence": combined_data.claims_amount_confidence,
-                    "reasoning": combined_data.claims_amount_reasoning,
-                    "source": "rtk_combined",
-                }
-                _check_claim_components(results["claims_amount"], combined_data)
+                results["claims_amount"] = claims_amount(combined_data, text, "rtk_combined", combined=True)
 
                 grounds_val = None
                 grounds_conf = combined_data.grounds_confidence
@@ -1828,7 +1788,7 @@ async def _run_agent_extraction_impl(
             combined_prompt_parts = []
             for f in tax_combined_fields:
                 f_instruction = fields_config[f].get("prompt_instruction", "")
-                if f not in {"creditor", "creditor_inn"}:
+                if f not in {"creditor", "creditor_inn", "claims_amount"}:
                     f_instruction = get_field_instruction(profile_id, f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
@@ -1866,20 +1826,7 @@ async def _run_agent_extraction_impl(
 
             if combined_data:
                 _rtk_parties(results, combined_data, "rtk_tax_combined")
-                amt_val = None
-                if (
-                    combined_data.commitments_count is not None
-                    and isinstance(combined_data.amounts, list)
-                    and len(combined_data.amounts) > 0
-                ):
-                    amt_val = _claims_total(combined_data.amounts)
-                results["claims_amount"] = {
-                    "value": amt_val,
-                    "confidence": combined_data.claims_amount_confidence,
-                    "reasoning": combined_data.claims_amount_reasoning,
-                    "source": "rtk_tax_combined",
-                }
-                _check_claim_components(results["claims_amount"], combined_data)
+                results["claims_amount"] = claims_amount(combined_data, text, "rtk_tax_combined", combined=True)
                 results["grounds"] = {
                     "value": combined_data.grounds,
                     "confidence": combined_data.grounds_confidence,
@@ -2629,11 +2576,10 @@ async def _run_agent_extraction_impl(
                 }
 
         elif extraction_method in ["llm", "llm_with_tools", "llm_claims_amount"]:
-            prompt_instruction = get_field_instruction(
-                profile_id or "",
-                field_name,
-                default=field_def.get("prompt_instruction", ""),
-            )
+            prompt_instruction = field_def.get("prompt_instruction", "")
+            # The RTK amount instruction and its model schema must change together.
+            if (profile_id, field_name) != ("rtk", "claims_amount"):
+                prompt_instruction = get_field_instruction(profile_id or "", field_name, default=prompt_instruction)
             if profile_id == "rtk3" and field_name == "claims":
                 prompt_instruction += "\n\n" + field_def.get("claimed_amount_instruction", "")
             # Select fields for a retry, never a prefix of the document.
@@ -2895,23 +2841,14 @@ async def _run_agent_extraction_impl(
                             logger.warning(
                                 f"LLM call attempt {attempt} failed for field claims_amount: {e}"
                             )
-                            if attempt == max_attempts:
-                                raise e
+                            last_error = e
                             if attempt == 2:
                                 await asyncio.sleep(15)
-
-                    data = result.data
-                    confidence = data.confidence
-                    reasoning = data.reasoning
-
-                    if (
-                        data.commitments_count is not None
-                        and isinstance(data.amounts, list)
-                        and len(data.amounts) > 0
-                    ):
-                        val = _claims_total(data.amounts)
                     else:
-                        val = None
+                        raise last_error
+
+                    results[field_name] = claims_amount(result.data, text, extraction_method)
+                    continue
 
                 elif field_name == "grounds":
                     # Парсим допустимые значения из промпта
@@ -3103,9 +3040,6 @@ async def _run_agent_extraction_impl(
                         else extraction_method
                     ),
                 }
-
-                if field_name == "claims_amount" and profile_id == "rtk":
-                    _check_claim_components(results[field_name], data)
 
             except (UsageLimitExceeded, ExtractionStopped):
                 raise
