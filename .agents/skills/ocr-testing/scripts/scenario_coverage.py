@@ -37,7 +37,19 @@ def load_scenarios(path):
     return scenarios
 
 
+def executed_arcs(data, filename, parsers):
+    """Translate multiline conditions to the same coordinates as coverage.json."""
+    from coverage.parser import PythonParser
+
+    if filename not in parsers:
+        parser = PythonParser(filename=filename)
+        parser.parse_source()
+        parsers[filename] = parser
+    return parsers[filename].translate_arcs(data.arcs(filename) or ())
+
+
 def evaluate_scenarios(scenarios, data, project, passed):
+    parsers = {}
     measured = {Path(file).resolve(): file for file in data.measured_files()}
     results = []
     try:
@@ -51,7 +63,8 @@ def evaluate_scenarios(scenarios, data, project, passed):
                     measured_file = measured.get((project / file).resolve())
                     if measured_file is None:
                         break
-                    if file in branches and not set(map(tuple, branches[file])).issubset(data.arcs(measured_file) or ()):
+                    if file in branches and not set(map(tuple, branches[file])).issubset(
+                            executed_arcs(data, measured_file, parsers)):
                         break
                     if file in lines and not set(lines[file]).issubset(data.lines(measured_file) or ()):
                         break

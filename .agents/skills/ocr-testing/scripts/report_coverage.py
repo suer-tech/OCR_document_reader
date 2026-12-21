@@ -48,6 +48,8 @@ def indicators(files):
 
 
 def test_result(stats, exit_code):
+    if exit_code == 6:
+        return "Проверка ветвей не пройдена", "failed"
     if exit_code == 0:
         return "Прогон успешен", "ok"
     if exit_code == 1 and (stats.get("failed") or stats.get("error")):
@@ -249,7 +251,7 @@ def make_infographic(path, scope, stats, result, files, scenario_counts, scenari
     image.save(path)
 
 
-def write_reports(directory, project, stats, result, selectors, prefix, has_coverage, scenarios=()):
+def write_reports(directory, project, stats, result, selectors, prefix, has_coverage, scenarios=(), branch_report=None):
     files = measured_files(directory, project) if has_coverage else []
     scoped = [file for file in files if file["name"].startswith(prefix)]
     scope = f"Файлы с префиксом {prefix}" if prefix else "Все измеренные файлы"
@@ -269,6 +271,19 @@ def write_reports(directory, project, stats, result, selectors, prefix, has_cove
     )
     selector_html = "".join(f"<li><code>{escape(selector)}</code></li>" for selector in selectors)
     reports = '<a href="html/index.html">Полный отчёт coverage.py</a>' if has_coverage else ""
+    if branch_report:
+        total = len(branch_report["evidence"])
+        missing = branch_report["missing"]
+        title = f"Подтверждено переходов {total - len(missing)} из {total}" if total else "Нет новых или изменённых переходов"
+        reports += f'<a href="branch-report.json">{title}</a>'
+        if missing:
+            items = "".join(
+                f'<li><code>{escape(row["file"])} · {row["arc"][0]} → {row["arc"][1]}</code></li>'
+                for row in missing
+            )
+            reports += f'<details class="help" open><summary>Без подтверждения</summary><ul>{items}</ul></details>'
+        if branch_report.get("error"):
+            reports += f'<span>{escape(branch_report["error"])}</span>'
     (directory / "dashboard.html").write_text(template.substitute(
         scope=escape(scope), prefix=escape(prefix), state=state, result=label, cards=cards_html,
         rows="".join(file_row(file, prefix) for file in files), selectors=selector_html,

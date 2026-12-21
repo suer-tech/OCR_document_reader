@@ -159,6 +159,33 @@ def _bound_legal_forms(name: str, source: str) -> set[str]:
     return found
 
 
+def directory_company_name(name: str) -> str:
+    """Move a trailing legal form only for a single, standalone quoted brand."""
+    if len(name) > 200 or len(name.splitlines()) != 1:
+        return name
+    match = re.fullmatch(
+        r'(?:(КБ|АКБ|Банк|ПКО|МФК|МКК)\s+)?'
+        r'(?:«([^«»"“”„]+)»|"([^«»"“”„]+)"|[„“]([^«»"“”„]+)[”“])'
+        r'(?:\s*\(\s*(ООО|АО|ПАО|НАО)\s*\)|\s+(ООО|АО|ПАО|НАО))',
+        name.strip(), re.I,
+    )
+    if not match:
+        return name
+    prefix, *brands, parenthesized, plain = match.groups()
+    brand = next(b for b in brands if b).strip()
+    if not brand or re.search(r"\b(?:ООО|АО|ПАО|НАО|ИП)\b", brand, re.I):
+        return name
+    return " ".join(filter(None, ((parenthesized or plain).upper(), prefix, f"«{brand}»")))
+
+
+def quoted_subject_in_source(name: str, text: str) -> bool:
+    """Keep quote boundaries when comparing the signed brand with OCR text."""
+    def key(value):
+        return re.sub(r'\s*([«»"“”„()])\s*', lambda m: m[1] if m[1] in "()" else '"', compact(value))
+
+    return key(name) in key(text)
+
+
 def short_company_query(name: str) -> str | None:
     """Shorten only an already checked organization name for a second registry search."""
     original = normalize_creditor(name)

@@ -121,6 +121,9 @@ async def test_rtk_creditor_and_zero(monkeypatch, decisions):
     assert fields["creditor"]["value"] == PERSON
     assert fields["creditor_inn"]["value"] == IND
     assert fields["claims_amount"]["value"] == "0.00"
+    issues = profile_field_issues(fields, "rtk")
+    assert any(i.field_name == "claims_amount" and i.code == "rtk_amount_requires_review" for i in issues)
+    assert review_requirement(1, issues)[0] is True
     assert fields["grounds"]["value"] == payload.data.grounds
     assert {key for key, _ in decisions} == {"grounds", "claims_amount", "creditor_inn"}
     assert provider.await_count == 1

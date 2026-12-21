@@ -8,7 +8,8 @@ from test_rtk2_contract import DUTY, FILING, TEXT, fields, worker_result
 from ocr_platform.orchestration.router import load_profile
 from ocr_platform.services import extraction_agent, field_review
 from ocr_platform.services.document_intel_service import simple_extract_fields
-from ocr_platform.services.validation_service import validate_fields
+from ocr_platform.services.quality_service import compute_quality_scores
+from ocr_platform.services.validation_service import profile_field_issues, review_requirement, validate_fields
 
 DATE = "creditor_application_date"
 PROC = "procedure_type"
@@ -67,8 +68,33 @@ async def test_presence_worker(monkeypatch, tmp_path):
         assert result["fields"][DATE]["value"] is None
         assert result["fields"][PROC]["value"] == "реализация имущества"
         assert result["fields"]["debtor_full_name"]["value"] == "Иванов Иван Иванович"
-        assert not result["validation_issues"]
-        assert not result["human_review_required"]
+        assert result["validation_status"] == "errors"
+        assert result["human_review_required"] is True
+        assert result["human_review_reason"] == field_review.REVIEW_CODE
+        issue, = result["validation_issues"]
+        assert issue["field_name"] == DATE and issue["code"] == field_review.REVIEW_CODE
+        assert "отсутствие" in issue["message"] and "сверка" in issue["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probability", [.51, .55, .61, .48, .47, .29])
+async def test_receipt_only_requires_review(monkeypatch, tmp_path, probability):
+    receipt = "28.08.2026 в суд поступило заявление кредитора Акционерное общество «Банк Русский Стандарт»."
+    text = TEXT.replace(FILING, receipt) + " Введена реализация имущества."
+    missing = reply(creditor_application_date=None, creditor_application_date_quote="", creditor_name_quote=receipt)
+    agent = setup_agent(monkeypatch, missing, missing)
+    judge = Mock(return_value=score(DATE, probability))
+    monkeypatch.setattr(field_review, "request_presence", judge)
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    expected = "present" if probability == .61 else "absent" if probability == .29 else "uncertain"
+    assert stored[DATE]["presence_check"]["status"] == expected
+    assert judge.call_count == 1 and agent.await_count == 1 + int(expected == "present")
+    for result in (returned, sent):
+        assert result["fields"][DATE]["value"] is None
+        assert result["human_review_required"] is True
+        assert result["human_review_reason"] == field_review.REVIEW_CODE
+        assert result["validation_status"] == "errors"
+        assert [(i["field_name"], i["code"]) for i in result["validation_issues"]] == [(DATE, field_review.REVIEW_CODE)]
 
 
 @pytest.mark.asyncio
@@ -90,7 +116,8 @@ async def test_unresolved(monkeypatch, mode):
     assert verify.call_count == int(mode == "invalid")
     assert result[DATE]["value"] == ("23.08.2026" if mode == "invalid" else None)
     issues = validate_fields(result, "rtk2", profile)[1]
-    assert [i.field_name for i in issues] == ([] if mode == "second" else [DATE])
+    assert [i.field_name for i in issues] == [DATE]
+    assert review_requirement(.99, issues)[0] is True
     if mode == "unavailable":
         assert issues[0].message == field_review.UNAVAILABLE
 
@@ -103,8 +130,9 @@ PROFILES = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile_id", PROFILES)
-@pytest.mark.parametrize("present", [False, True], ids=["absent", "present"])
-async def test_profile_fields(monkeypatch, profile_id, present):
+@pytest.mark.parametrize("status", ["absent", "uncertain", "present"])
+async def test_profile_fields(monkeypatch, profile_id, status):
+    present = status == "present"
     profile = load_profile(profile_id)
     required = {key for key, spec in profile["fields"].items() if spec["required"]}
     review = field_review.Review(TEXT, profile, profile_id, "run", "doc")
@@ -112,7 +140,7 @@ async def test_profile_fields(monkeypatch, profile_id, present):
     def decide(**kw):
         key, = kw["decisions_questions"]
         assert kw["decisions_state"] == {"document": TEXT, "fields": {key: {"value": None}}}
-        return score(key, float(present))
+        return score(key, {"absent": .0, "uncertain": .5, "present": 1.0}[status])
 
     judge = Mock(side_effect=decide)
     monkeypatch.setattr(field_review, "request_presence", judge)
@@ -123,9 +151,43 @@ async def test_profile_fields(monkeypatch, profile_id, present):
     assert set(review.presence) == required
     result = await review.finish({name: {"value": None} for name in required})
     issues = validate_fields(result, profile_id, profile)[1]
-    affected = {i.field_name for i in issues} & required
-    assert affected == (required if present else set())
-    assert all(field_review.confirmed_absent(result[k]) is not present for k in required)
+    for checks in (issues, profile_field_issues(result, profile_id)):
+        affected = [i.field_name for i in checks if i.code == field_review.REVIEW_CODE and i.severity == "error"]
+        assert sorted(affected) == sorted(required)
+        assert review_requirement(1.0, checks)[0] is True
+    for key in required:
+        assert result[key]["presence_check"]["status"] == status
+        assert result[key]["value"] is None and result[key]["validation_issue"]
+        assert field_review.confirmed_absent(result[key]) is (status == "absent")
+
+
+@pytest.mark.parametrize("option", ["required_fields", "required_value_fields", None])
+def test_stored_absence_is_not_a_filled_value(option):
+    stored = fields()
+    stored["case_number"]["value"] = "А71-8761/2026"
+    stored[DATE] = {"value": None, "presence_check": {"status": "absent"}}
+    checks = profile_field_issues(stored, "rtk2")
+    assert [(i.field_name, i.code) for i in checks] == [(DATE, field_review.REVIEW_CODE)]
+    assert review_requirement(1.0, checks) == (True, field_review.REVIEW_CODE)
+    options = {option: {DATE}} if option else {}
+    assert compute_quality_scores(TEXT, {DATE: stored[DATE]}, **options)[1] == 0
+
+
+@pytest.mark.asyncio
+async def test_optional_null_and_confirmed_filing(monkeypatch):
+    agent = setup_agent(monkeypatch, reply(financial_manager_full_name=None))
+    judge = Mock()
+    monkeypatch.setattr(field_review, "request_presence", judge)
+    profile = load_profile("rtk2")
+    result = await simple_extract_fields(TEXT, profile, "rtk2", "run", "doc")
+    assert result[DATE]["value"] == "28.08.2026"
+    assert result["financial_manager_full_name"]["value"] is None
+    assert not result[DATE].get("presence_check")
+    judge.assert_not_called()
+    agent.assert_awaited_once()
+    status, issues = validate_fields(result, "rtk2", profile)
+    assert status == "ok" and not issues
+    assert review_requirement(.99, issues) == (False, None)
 
 
 @pytest.mark.asyncio
@@ -360,7 +422,8 @@ async def test_main_number_retry_budget(monkeypatch, presence_yes, field_judge, 
         field_review.deadline.reset(limit)
         field_review.current.reset(token)
     assert list(presence_yes.call_args.kwargs["decisions_questions"]) == ["case_number"]
-    assert 0 < presence_yes.call_args.kwargs["timeout_seconds"] <= 3
+    # Subtracting two monotonic clock readings can round the 30% budget up.
+    assert 0 < presence_yes.call_args.kwargs["timeout_seconds"] <= 3 + 1e-9
     assert result["case_number"]["value"] == base
     assert result["document_case_number"] == {"value": full}
     assert presence_yes.call_count == 1 and gateway.call_count == 2

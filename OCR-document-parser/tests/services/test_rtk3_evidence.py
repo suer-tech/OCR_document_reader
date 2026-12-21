@@ -476,12 +476,13 @@ def test_advisory_uncertainty_keeps_proven_amounts_but_requires_review():
     assert review_requirement(0.99, profile_field_issues(fields, "rtk3"))[0]
 
 
-def test_no_explicit_gross_total_keeps_supported_components_with_review():
+def test_model_omitted_printed_total_keeps_supported_components_with_review():
     payload, text = fixture()
     payload["claims"][0]["included_total"] = fact(None, "")
     result = build(payload, text)
     assert result["claims"]["value"][0]["principal_debt"] == "213845.18"
     assert result["total_claimed_amount"]["value"] == "227065.76"
+    assert "не сверенные" in result["claims"]["validation_issue"]
     assert review_requirement(0.99, profile_field_issues(result, "rtk3"))[0]
 
 

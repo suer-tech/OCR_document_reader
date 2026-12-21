@@ -1,6 +1,7 @@
 """Run OCR pytest against isolated settings, with optional branch coverage."""
 
 import argparse
+import json
 import os
 import sys
 from importlib.machinery import PathFinder
@@ -29,8 +30,11 @@ def main():
     parser.add_argument("--coverage-dir", type=Path, help="Write coverage data, an interactive report and a PNG infographic")
     parser.add_argument("--report-prefix", default="", help="Initial file-name prefix filter for the visual reports")
     parser.add_argument("--scenarios", type=Path, help="JSON behavior scenarios and their pytest/branch evidence")
+    parser.add_argument("--branch-map", type=Path, help="Require a fresh local branches.json and passing branch witnesses")
     parser.add_argument("selectors", nargs="*", help="Pytest paths or node IDs relative to OCR-document-parser")
     args = parser.parse_args()
+    if args.branch_map and not (args.coverage_dir and args.scenarios):
+        parser.error("--branch-map requires --coverage-dir and --scenarios")
 
     report_dir = args.coverage_dir.resolve() if args.coverage_dir else None
     if (args.report_prefix or args.scenarios) and report_dir is None:
@@ -42,6 +46,14 @@ def main():
     except (OSError, TypeError, ValueError) as exc:
         parser.error(f"--scenarios: {exc}")
     project = args.project_dir.resolve()
+    manifest = None
+    if args.branch_map:
+        import branch_map
+
+        try:
+            manifest = branch_map.load(args.branch_map, project)
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(f"--branch-map: {exc}")
     test_dir = project / "tests"
     if not test_dir.is_dir():
         parser.error(f"Test directory not found: {test_dir}")
@@ -61,6 +73,7 @@ def main():
         OCR_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:1/%2F",
         OCR_ROUTER_AI_API_KEY="offline-test-placeholder",
         OCR_LOG_FILE_PATH="",
+        MLFLOW_TRACKING_URI="sqlite:///:memory:",
         LANGFUSE_TRACING_ENABLED="false",
     )
 
@@ -128,8 +141,26 @@ def main():
                 coverage.json_report(outfile=str(report_dir / "coverage.json"))
                 coverage.html_report(directory=str(report_dir / "html"))
             behavior = evaluate_scenarios(scenarios, coverage.get_data(), project, passed - unsuccessful) if scenarios else []
+            check = None
+            if manifest:
+                check = branch_map.evaluate(manifest, project, coverage.get_data(), behavior, passed - unsuccessful)
+                check["pytest_exit"] = int(result)
+                check["scenarios"] = behavior
+                check["ok"] = check["ok"] and not result
+                try:
+                    branch_map.verify(manifest, project)
+                except ValueError as exc:
+                    check.update(ok=False, error=str(exc))
+                (report_dir / "branch-report.json").write_text(
+                    json.dumps(check, ensure_ascii=False, indent=2), encoding="utf-8")
+                if not check["ok"]:
+                    result = result or 6
+                    print("Проверка ветвей не пройдена. Подробности в branch-report.json")
+                    for row in check["missing"]:
+                        print(row["file"], *row["arc"])
             write_reports(report_dir, project, test_stats, result,
-                          args.selectors or ["tests"], args.report_prefix, has_coverage, behavior)
+                          args.selectors or ["tests"], args.report_prefix, has_coverage, behavior,
+                          branch_report=check)
             print(f"Interactive report: {report_dir / 'dashboard.html'}")
             print(f"Infographic: {report_dir / 'infographic.png'}")
             return result

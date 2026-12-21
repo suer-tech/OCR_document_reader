@@ -3,13 +3,14 @@
     "commitments_count": {
       "anyOf": [
         {
+          "exclusiveMinimum": 0,
           "type": "integer"
         },
         {
           "type": "null"
         }
       ],
-      "description": "Количество отдельных обязательств/договоров, или null",
+      "description": "Количество обязательств или null",
       "title": "Commitments Count"
     },
     "amounts": {
@@ -24,8 +25,47 @@
           "type": "null"
         }
       ],
-      "description": "Список сумм для каждого обязательства, или null",
+      "description": "Непересекающиеся составляющие без общего итога или null",
       "title": "Amounts"
+    },
+    "components_complete": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Подтверждена вся разбивка требования",
+      "title": "Components Complete"
+    },
+    "document_total": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Прямо указанный общий итог заявления, иначе null",
+      "title": "Document Total"
+    },
+    "document_total_quote": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Цитата с общим итогом требования",
+      "title": "Document Total Quote"
     },
     "confidence": {
       "maximum": 1.0,
