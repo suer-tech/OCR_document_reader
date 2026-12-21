@@ -109,6 +109,9 @@ def rtk3_issues(fields: dict) -> list[ValidationIssue]:
         raw_total = value("total_claimed_amount")
         if not isinstance(raw_total, str) or not re.fullmatch(r"[0-9]+\.[0-9]{2}", raw_total):
             add("total_claimed_amount", "Не установлена общая сумма требований без пошлины.")
+        elif (not nets and len(rows) > 1
+              and fields["total_claimed_amount"].get("extraction_route") == "document_included_total"):
+            add("claims", "Суд указал общий итог без распределения суммы по договорам. Требуется ручная сверка.")
         elif len(nets) != len(rows) or sum(nets, Decimal(0)) != money(raw_total):
             add("total_claimed_amount", "Общий итог не совпадает с включёнными требованиями без пошлины.")
     return issues

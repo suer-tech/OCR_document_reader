@@ -67,6 +67,7 @@ function pickSite(){
   $('codeFunc').value=String(match.i);showFunction(match.j);
 }
 function codeLink(line,file=currentModule){
+  if(data.local)return '<span>Локальный снимок · L'+line+'</span>';
   const url=data.repo+'/blob/'+data.sha+'/'+file.path.split('/').map(encodeURIComponent).join('/')+'#L'+line;
   return '<a target="_blank" rel="noopener" href="'+esc(url)+'">Исходник · L'+line+' ↗</a>';
 }

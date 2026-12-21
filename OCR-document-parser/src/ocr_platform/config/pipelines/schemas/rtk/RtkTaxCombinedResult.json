@@ -1,0 +1,171 @@
+{
+  "description": "ФНС указывается с номером и регионом подразделения.",
+  "properties": {
+    "commitments_count": {
+      "anyOf": [
+        {
+          "exclusiveMinimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Количество обязательств или null",
+      "title": "Commitments Count"
+    },
+    "amounts": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "number"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Непересекающиеся составляющие без общего итога или null",
+      "title": "Amounts"
+    },
+    "components_complete": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Подтверждена вся разбивка требования",
+      "title": "Components Complete"
+    },
+    "document_total": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Прямо указанный общий итог заявления, иначе null",
+      "title": "Document Total"
+    },
+    "document_total_quote": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Цитата с общим итогом требования",
+      "title": "Document Total Quote"
+    },
+    "creditor_header": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Кредитор дословно из шапки документа или null",
+      "title": "Creditor Header"
+    },
+    "creditor_header_confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Creditor Header Confidence",
+      "type": "number"
+    },
+    "creditor_header_reasoning": {
+      "title": "Creditor Header Reasoning",
+      "type": "string"
+    },
+    "creditor_inn": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "ИНН кредитора (10 или 12 цифр), либо null",
+      "title": "Creditor Inn"
+    },
+    "creditor_inn_confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Creditor Inn Confidence",
+      "type": "number"
+    },
+    "creditor_inn_reasoning": {
+      "title": "Creditor Inn Reasoning",
+      "type": "string"
+    },
+    "claims_amount_confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Claims Amount Confidence",
+      "type": "number"
+    },
+    "claims_amount_reasoning": {
+      "title": "Claims Amount Reasoning",
+      "type": "string"
+    },
+    "has_text_distortions": {
+      "description": "True, если текст документа содержит искажения/ошибки OCR, из-за которых суммы или другие цифры могут быть прочитаны неверно. False, если текст чёткий и все суммы читаются однозначно.",
+      "title": "Has Text Distortions",
+      "type": "boolean"
+    },
+    "grounds": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Точное значение из списка допустимых оснований, либо null",
+      "title": "Grounds"
+    },
+    "grounds_confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Grounds Confidence",
+      "type": "number"
+    },
+    "grounds_reasoning": {
+      "title": "Grounds Reasoning",
+      "type": "string"
+    }
+  },
+  "required": [
+    "commitments_count",
+    "amounts",
+    "creditor_header",
+    "creditor_header_confidence",
+    "creditor_header_reasoning",
+    "creditor_inn",
+    "creditor_inn_confidence",
+    "creditor_inn_reasoning",
+    "claims_amount_confidence",
+    "claims_amount_reasoning",
+    "has_text_distortions",
+    "grounds",
+    "grounds_confidence",
+    "grounds_reasoning"
+  ],
+  "title": "RtkTaxCombinedResult",
+  "type": "object"
+}

@@ -48,6 +48,7 @@ function selectNode(id) {
   const links=n.files.filter(f=>!n.missing.includes(f)).map(f=>{
     const inspect=routeIndex.has('code:'+f)&&shownGraph.id!=='code:'+f?' <a href="#map/'+encodeURIComponent('code:'+f)+'" aria-label="Импорты '+esc(f)+'">связи →</a>':'';
     const control=f.endsWith('.py')?' <button data-control="'+esc(f)+'">Развилки</button>':'';
+    if(data.local)return '<span>'+esc(f.split('/').pop())+inspect+control+'</span>';
     return '<span><a href="'+esc(data.sourceBase+f)+'" target="_blank" rel="noopener">'+esc(f.split('/').pop())+' ↗</a>'+inspect+control+'</span>';
   });
   const open=n.target?'<button type="button" class="drill">Открыть маршрут →</button>':'';

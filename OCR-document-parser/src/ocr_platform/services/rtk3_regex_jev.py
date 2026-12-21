@@ -23,9 +23,9 @@ from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, val
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
 from ocr_platform.services.field_retries import preserves_values
 from ocr_platform.services.rtk3_evidence import (
-    QUEUES, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
+    EXCESSIVE_GROUPS, QUEUES, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
     build_fields, commission_item, compact, excluded_component, fee_in_prior_order, included_contract_cost, is_duty_only,
-    normalize_case,
+    joint_contract_numbers, normalize_case, table_total_conflict, TABLE_MONEY,
     notarial_collection_cost, ordinary_admission_without_pledge, previous_cost, principal_from_award,
     separately_accounted_sanction, single_contract_salary_evidence,
     public_payment_principal, publication_date_field, quoted, remove_currency_page_marker, row_pledges, source_case,
@@ -479,6 +479,7 @@ def registered_tax_inn(subject: str, act_date: str | None = None) -> str | None:
 
 
 def _registry_company_name(name: str) -> str:
+    name = req.directory_company_name(name)
     name = re.sub(r"^(.+?)\s*\((ООО|ПАО|НАО|АО|ИП)\)$", r"\2 \1", name.strip(), flags=re.I)
     name = re.sub(r"^индивидуальн\w*\s+предпринимател\w*\b", "ИП", name, flags=re.I)
     name = req.normalize_creditor(_NAME_DASH.sub("-", name))
@@ -489,6 +490,7 @@ def _registry_company_name(name: str) -> str:
 def registered_company_inn(subject: str, act_date: str | None) -> str | None:
     from ocr_platform.services.rtk_identity import safe_directory_name
 
+    subject = req.directory_company_name(subject)
     if not safe_directory_name(subject):
         return None
     identity = _registry_company_name(subject)
@@ -545,9 +547,11 @@ async def _enrich_creditor_inn(fields: dict, text: str, tax_subject: str | None,
     if confirmed and not req.tax_identity(creditor) and not req.entrepreneur_person(creditor):
         # JEV may approve the field even when the quote cannot delimit the
         # applicant. Forward only a standalone brand, never a free-form block.
-        clean = req.compact(creditor)
+        clean = req.compact(req.directory_company_name(creditor))
         quoted_brand = re.fullmatch(r'[^«»"“”„]{1,25}[«"“„][^«»"“”„]+[»"”]', clean)
         allow_registry = bool(quoted_brand or len(clean.split()) <= 3)
+    if req.directory_company_name(creditor) != creditor and not req.quoted_subject_in_source(creditor, text):
+        allow_registry = False
     subject, lookup = creditor, registered_company_inn
     if req.tax_identity(creditor):
         parts = tax_claimant_parts(creditor)
@@ -846,6 +850,40 @@ def _fixed_claims(layout: list[Claim], verified: dict, response: dict, text: str
     return _flag_parent_total_conflict(_claim_outputs(rows, issues), any(c.parent_total_conflict for c in layout))
 
 
+def _joint_award(printed: CourtTotal, evidence: list[ClaimEvidence], rows: list[dict],
+                 act: AwardSource) -> Decimal | None:
+    """Only one admitted aggregate, with no row amounts to reconcile or overwrite."""
+    numbers = joint_contract_numbers(evidence, act)
+    if (not numbers or numbers != [row.get("contract_number") for row in rows]
+            or len({row["priority_queue"] for row in rows}) != 1
+            or any(row[k] is not None for row in rows for k in (*CATEGORY_FIELDS, "claimed_amount", "total_amount"))):
+        return None
+    _, decision = act.order(evidence[0].decision_quote)
+    total = money(printed.amount)
+    if not total or not quoted(printed.quote, decision) or EXCESSIVE_GROUPS.search(act.admitted, act.operative):
+        return None
+    # Check the whole operative part. A clipped model quote must not hide another
+    # award, a conflicting breakdown or a separately awarded current filing fee.
+    operative = act.admitted[act.operative:]
+    amounts = list(AMOUNTS.finditer(TABLE_MONEY.sub(lambda m: " " * len(m[0]), decision)))
+    if (not amounts or money(amounts[0][0]) != total
+            or not re.search(r"\b(?:в|на)\s+(?:общ\w+\s+)?(?:сумм[еу]|размере)\s*:?\s*$", decision[:amounts[0].start()])
+            or [m[0] for m in amounts] != AMOUNTS.findall(TABLE_MONEY.sub(" ", operative))):
+        return None
+    parts = [money(m[0]) for m in amounts[1:]]
+    if parts and (None in parts or sum(parts) != total or not re.search(
+        r"\(|в том числе|из (?:них|которых|которой)|включая|состоит из",
+        decision[amounts[0].end():amounts[1].start()],
+    )):
+        return None
+    if "пошлин" in operative and (
+        not parts or CURRENT_DUTY.search(operative)
+        or re.search(r"за\s+(?:подачу|рассмотрение|включение)|текущ\w*\s+спор|отдельно|взыскать", operative)
+    ):
+        return None
+    return total
+
+
 def _flag_parent_total_conflict(fields: dict, conflict_detected: bool) -> dict:
     if not conflict_detected:
         return fields
@@ -917,7 +955,11 @@ def _model_claims(text: str, profile: dict, response: dict, scalar: dict, *, con
         claims=claims, claims_complete=response.get("claims_complete") is True,
         uncertainty=response.get("uncertainty") or "",
     )
-    fields = build_fields(evidence, text, profile, recover_from_source=False, confirmed_absence=confirmed_absence)
+    printed = response.get("document_included_total")
+    fields = build_fields(
+        evidence, text, profile, recover_from_source=False, confirmed_absence=confirmed_absence,
+        document_total=Fact(value=printed.amount, quote=printed.quote) if printed else None, document_scope=printed.scope if printed else "unknown",
+    )
     result = {}
     for name in ("claims", "pledge_resolution", "secured_by_pledge", "total_claimed_amount"):
         if name not in fields:
@@ -1278,11 +1320,13 @@ async def extract_fields(
     if not field_review.current.get():
         claims = await _clarify_evidence(text, profile, context, response, fields, claims)
     rows = claims["claims"]["value"]
-    # Keep the original row indices. A full-schema answer can contain discarded or merged rows.
+    printed = response.get("document_included_total")
     evidence = response.get("claims") or []
+    # A shared award supplies no row amounts. Never ask a retry to distribute it.
+    shared = printed and _joint_award(printed, evidence, rows, AwardSource(text)) is not None
     anchors = [Claim(c.breakdown_quote or c.decision_quote, {}, None) for c in evidence]
     confirmed_absence: set[tuple[int, str]] = set()
-    missing = [i for i, row in enumerate(rows) if row["principal_debt"] is None and not (
+    missing = [] if shared else [i for i, row in enumerate(rows) if row["principal_debt"] is None and not (
         field_review.current.get() and i < len(evidence) and any(
             c.kind in CATEGORY_FIELDS["principal_debt"] for c in evidence[i].components
         )
@@ -1318,17 +1362,18 @@ async def extract_fields(
                     and _fits_award(candidate["claims"]["value"][i], total, anchors[i].quote)):
                 response, claims, confirmed_absence = updated, candidate, absent
     timeline.snapshot("before_money_check", claims)
-    claims = await _clarify_money(text, profile, context, response, fields, claims, confirmed_absence)
+    if not shared:
+        claims = await _clarify_money(text, profile, context, response, fields, claims, confirmed_absence)
     if missing and len(anchors) == len(rows):
         for i in missing:
             _retain_amount_patch(claims, i, "principal_debt", patches.get(_claim_key(i, "principal_debt")))
     timeline.snapshot("after_money_check", claims)
-    printed = response.get("document_included_total")
     final_rows = claims["claims"]["value"]
-    if printed and len(final_rows) > 1 and response.get("claims_complete") is True:
+    if printed and final_rows and response.get("claims_complete") is True:
         reason = None
-        if (printed.scope == "unknown" or not quoted(printed.quote, text)
-                or not amount_supported(printed.amount, printed.quote, text, act=AwardSource(text))):
+        act = AwardSource(text)
+        if (printed.scope == "unknown" or not quoted(printed.quote, act.admitted[act.operative:])
+                or not amount_supported(printed.amount, printed.quote, act=act)):
             reason = "Общий итог не подтверждён цитатой акта."
         else:
             column = "total_amount" if printed.scope == "with_duty" else "claimed_amount"
@@ -1339,7 +1384,20 @@ async def extract_fields(
                     reason = "Общий итог в акте расходится с суммой по договорам."
                 else:
                     _flag_parent_total_conflict(claims, conflict)
-        if reason and field_review.reject("claims/document_included_total", printed.amount, printed.quote, reason):
+            elif table_total_conflict(act, money(printed.amount)):
+                reason = "Общий итог расходится с табличной суммой в акте."
+            elif (claims["total_claimed_amount"]["value"] is None
+                  and (total := _joint_award(printed, evidence, final_rows, act)) is not None):
+                claims["total_claimed_amount"] = _field(
+                    _decimal(total), quote=printed.quote, route="document_included_total",
+                )
+        if reason:
+            # Keep arithmetic and source checks independent of JEV's verdict on the quote.
+            summary = claims["claims"]
+            summary["validation_issue"] = " ".join(filter(None, (summary.get("validation_issue"), reason)))
+        if claims.get("total_claimed_amount", {}).get("extraction_route") == "document_included_total" or (
+            reason and field_review.reject("claims/document_included_total", printed.amount, printed.quote, reason)
+        ):
             # Keep the reported amount separate from the computed row totals.
             claims["claims"]["evidence"] = {
                 "document_included_total": printed.model_dump(include={"amount", "scope", "quote"})

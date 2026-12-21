@@ -98,8 +98,10 @@ def worker_branches(source):
     return routes
 
 
-def build(ref):
-    revision = git("rev-parse", "--verify", ref + "^{commit}")
+def build(ref, local_dir=None):
+    if local_dir and local_dir.resolve() == DOC.parent.resolve():
+        raise ValueError("Local atlas must be separate from the shared wiki")
+    revision = git("rev-parse", "--verify", ref + ("^{tree}" if local_dir else "^{commit}"))
     scope = ["OCR-document-parser/src", TESTS, "OCR-document-parser/admin_ops"]
     sha = revision
     repo = "https://github.com/suer-tech/OCR_document_reader"
@@ -108,7 +110,7 @@ def build(ref):
     def read(path):
         return git("show", f"{sha}:{SRC}/{path}")
 
-    original = DOC.read_text(encoding="utf-8")
+    original = (git("show", f"{sha}:docs/wiki/{DOC.name}") if local_dir else DOC.read_text(encoding="utf-8"))
     doc = original
     if START in doc or END in doc:
         if doc.count(START) != 1 or doc.count(END) != 1 or doc.index(END) < doc.index(START):
@@ -192,6 +194,8 @@ def build(ref):
             diagram["limits"] = {"worker":worker_limit, "ack":ack_func.args.defaults[-1].value, "field":field_limit}
     live += markdown_routes(diagrams)
     packed, inventory, parse_errors = packed_catalogue(sha)
+    if local_dir and any(path.startswith(SRC + "/") for path, _ in parse_errors):
+        raise ValueError("Ошибка разбора исходников OCR в локальной карте")
     sample_file = Path(git("rev-parse","--path-format=absolute","--git-common-dir"))/"ocr-atlas"/f"examples-{sha}.json.gz"
     samples = ""
     if sample_file.exists():
@@ -211,6 +215,14 @@ def build(ref):
     live += [f"| [{path}]({repo}/blob/{sha}/{quote(path)}) | {sites} | {funcs} | [Развилки](DOCUMENT_PROCESSING_SCENARIOS.html#map/{quote('source:'+path,safe='')}) |" for path,sites,funcs in inventory]
     live += [f"| {path} | Ошибка анализа | {cell(message)} |" for path,message in parse_errors]
     live += ["", "</details>", ""]
+    if local_dir:
+        live[2] = (f"Локальное дерево `{sha}`. [Изменённые ветви](branches.md). "
+                   f"Последняя содержательная сверка сценариев — {reviewed[:7]}.")
+        for profile in profiles:
+            profile["link"] = "#guide"
+        live = [re.sub(re.escape(f"{repo}/blob/{sha}/") + r"([^)]+)",
+                       lambda m: "#map/" + quote("source:" + m[1], safe="") if m[1].endswith(".py")
+                       else "#guide", line) for line in live]
     section = START+"\n"+"\n".join(live)+"\n"+END+"\n\n"
     doc = doc.replace("## Путь одного документа",section+"## Путь одного документа",1)
     scenarios = []
@@ -228,21 +240,30 @@ def build(ref):
         raise ValueError("Duplicate scenario ID")
     if not scenarios or any(s["stage"] not in {c["id"] for c in stages} for s in scenarios):
         raise ValueError("Check scenario-to-component mapping")
-    data = dict(profiles=profiles,scenarios=scenarios,stages=stages,sha=sha,reviewed=reviewed,
+    if local_dir:
+        for stage in stages:
+            for file in stage["files"]:
+                file["url"] = "#map/" + quote("source:" + SRC + "/" + file["name"], safe="")
+    data = dict(profiles=profiles,scenarios=scenarios,stages=stages,sha=sha,reviewed=reviewed,local=bool(local_dir),
                 repo=repo,changes=changes,endpoints=endpoints,branches=branches,diagrams=diagrams,modules=modules,sourceBase=url,
                 controlFlow=packed,recordings=samples)
     payload=json.dumps(data,ensure_ascii=False).replace("<",r"\u003c").replace("&",r"\u0026")
     page=TEMPLATE.read_text(encoding="utf-8").replace("<!--FULL_MAP-->",render(doc)).replace("/*DATA*/",payload)
+    if local_dir:
+        page = page.replace("Конфигурация на GitHub ↗", "Конфигурация в справочнике")
     for name in ("route-view.html", "route-view.css", "route-view.js","player.html","player.css","player.js","code-view.js","examples.js"):
         page = page.replace(f"<!--{name}-->", TEMPLATE.with_name(name).read_text(encoding="utf-8"))
-    if DOC.read_text(encoding="utf-8") != original:
+    if not local_dir and DOC.read_text(encoding="utf-8") != original:
         raise ValueError("Markdown changed during build; retry with the new contents")
-    save(DOC, doc)
-    save(DOC.with_suffix(".html"), page)
+    target = local_dir / DOC.name if local_dir else DOC
+    save(target, doc)
+    save(target.with_suffix(".html"), page)
     return sha
 
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--ref",default="HEAD")
-    build(parser.parse_args().ref)
+    parser.add_argument("--local-dir", type=Path)
+    args = parser.parse_args()
+    build(args.ref, args.local_dir)

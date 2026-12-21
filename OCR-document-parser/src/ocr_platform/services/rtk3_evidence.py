@@ -42,6 +42,7 @@ CATEGORY_FIELDS = {
 }
 
 
+EXCESSIVE_GROUPS = re.compile(r"\b\d{1,3}(?:[ .]\d{3}){7}")
 DUPLICATED_RUBLE_UNIT = r"(?:[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)\s+руб\.\s+[0-9]{2}\s+руб\."
 AMOUNT = (
     r"(?<!\w)(?<!\d[,.])(?:"
@@ -51,11 +52,18 @@ AMOUNT = (
     r"(?<=в размере )\d+(?: \d{3})*[.,]\d{2}(?=,\s*из\s+(?:которых|них)\s*:)|"
     r"(?:[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)"
     r"(?:(?:[.,] ?[0-9]{2}\s*,(?=\s*(?:руб(?:лей|ля|ль)?\b|р\.))|[.,] ?[0-9]{1,2})?"
-    r"(?:\s*\([а-яё -]{3,200}\))?\s*(?:руб(?:лей|ля|ль)?\.?\b\.?|р\.)"
+    r"(?:\s*\([а-яё -]{3,200}\))?\s*(?:руб(?:лей|ля|ль)?\.?\b\.?|р\.|₽)"
     r"(?:\s*[0-9]{1,2}\s*(?:коп(?:еек|ейки|ейка)?\.?\b\.?|к\.))?"
     r"|[.,] ?[0-9]{1,2}(?=\.?\s+(?:[-–—]\s*)?(?:основн\w*\s+долг|процент\w*|неустойк\w*|пени)\b)))"
 )
 AMOUNTS = re.compile(AMOUNT, re.I)
+_TOTAL_LABEL = re.compile(
+    r"(?:итог(?:о|оваясумма)?|всего|общ(?:аясумма|ийразмер)|сумматребований)"
+    r"(?:сумма|задолженности|долга|требований|составляет|вразмере|всумме|[:=–—-]){0,6}$"
+)
+_TOTAL_DETAILS = re.compile(
+    r"(?:руб(?:лей|ля|ль)?|р|₽)?[.;:–—-]*(?:втомчисле|вт\.?ч\.|изних|изкотор|включая|аименно|состоитиз|[:(]\d{1,20}(?:\.\d{1,3}){0,6}(?:руб|р\.|₽|[-–—]?(?:основн|процент|неустойк|пени)))"
+)
 
 
 def is_duty_only(row: dict) -> bool:
@@ -102,7 +110,7 @@ class ClaimEvidence(BaseModel):
     ))
     breakdown_quote: str = Field(description=(
         "For several contracts under one admission command, required exact quote of this single contract's item "
-        "with its number, subtotal and all components, even if decision_quote already includes the item. "
+        "with its number, subtotal and all components. For an undivided award quote only this contract's № and date. "
         "For a separate admission command, an exact earlier breakdown of the same admitted total or empty."
     ))
     components: list[Component]
@@ -267,7 +275,7 @@ def money(value: object) -> Decimal | None:
     """Parse exact rubles; never round, infer missing digits, or accept bool/NaN."""
     if isinstance(value, bool) or value is None:
         return None
-    s = re.sub(r"\s+", "", str(value)).casefold()
+    s = re.sub(r"\s+", "", str(value)).casefold().replace("₽", "руб.")
     grouped = re.fullmatch(r"([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?)(?:руб(?:лей|ля|ль)?\.?|р\.)", s)
     if grouped:
         s = grouped[1].replace(".", "")
@@ -403,6 +411,21 @@ class AwardSource:
         position = start + (command.start() if command else 0)
         return self.linked_verbs.get(position, position), decision
 
+    def has_unaccounted_money(self, seen: set[int], document_total: Fact | None) -> bool:
+        """Check the whole disposition, even if the model clipped its last item."""
+        if EXCESSIVE_GROUPS.search(self.admitted, self.operative):
+            return True
+        table_starts = {m.start("amount") for m in TABLE_MONEY.finditer(self.admitted, self.operative)}
+        parent = (_amount_position(document_total.value, document_total.quote, act=self)
+                  if document_total else None)
+        cursor = offset = 0
+        for match in AMOUNTS.finditer(self.admitted, self.operative):
+            offset += len(_money_text(self.admitted[cursor:match.start()]))
+            cursor = match.start()
+            if offset != parent and offset not in seen and match.start() not in table_starts:
+                return True
+        return False
+
     def queue_ranges(self, quote: str, queue: str | None) -> list[tuple[int, int]] | None:
         """Bind each amount to its own queue when one order covers several."""
         _, decision = self.order(quote)
@@ -445,7 +468,7 @@ def _amount_position(value: str | None, quote: str, context: str | None = None, 
         base = source.find(passage)
     if base < 0:
         return None
-    currency_ended = re.search(r"[а-яё]\.?$", token) is not None
+    currency_ended = re.search(r"[а-яё₽]\.?$", token) is not None
     offset = passage.find(citation)
     while offset >= 0:
         for match in re.finditer(re.escape(token), citation):
@@ -765,9 +788,42 @@ def included_contract_cost(item: Component, breakdown: str) -> bool:
 
 
 
+def joint_contract_numbers(claims: list[ClaimEvidence], act: AwardSource) -> list[str]:
+    """Bind bare № references to a single list, never to another order or a case number."""
+    from ocr_platform.services.rtk3_regex_candidates import BASIS_DATE, BASIS_LIST_SEPARATOR
+
+    if len(claims) < 2:
+        return []
+    _, decision = act.order(claims[0].decision_quote)
+    if not admitted_order(decision) or any(
+        c.components or c.included_total.value or compact(c.decision_quote) != decision for c in claims
+    ):
+        return []
+    number = r"№\s*([\w/-]+(?:\.[\w/-]+)*)"
+    reference = rf"(?:{BASIS_DATE})?\s*{number}(?:{BASIS_DATE})?"
+    heading = r"\bдоговор\w*(?:\s*:)?"
+    separator = rf"{BASIS_LIST_SEPARATOR.pattern}(?:(?:по\s+)?(?:кредитн\w*\s+)?{heading})?"
+    # Read through the end of the actual list, even when the quote stops at the second contract.
+    start = act.admitted.index(decision, act.operative)
+    group = re.search(rf"{heading}{reference}(?:{separator}{reference})+", act.admitted[start:], re.I)
+    if not group or group.end() > len(decision):
+        return []
+    listed = re.findall(number, group[0])
+    if len(listed) != len(claims) or len(set(listed)) != len(listed) or decision.count("№") != len(listed):
+        return []
+    numbers = []
+    for claim in claims:
+        refs = re.findall(number, claim.breakdown_quote)
+        if len(refs) != 1 or not quoted(claim.breakdown_quote, decision):
+            return []
+        numbers.append(refs[0])
+    return numbers if {n.casefold() for n in numbers} == set(listed) else []
+
+
 def build_fields(
     evidence: DocumentEvidence, text: str, profile: dict, *, recover_from_source: bool = True,
     confirmed_absence: set[tuple[int, str]] | None = None,
+    document_total: Fact | None = None, document_scope: str = "unknown",
 ) -> dict:
     fields = {name: {"value": None, "confidence": None, "reasoning": "Не установлено по документу.",
                      "source": VERSION} for name in profile["fields"]}
@@ -882,12 +938,14 @@ def build_fields(
     if not evidence.claims_complete or evidence.uncertainty:
         problems.append(evidence.uncertainty or "Не подтверждена полнота требований.")
     seen_amounts: set[int] = set()
+    row_totals: set[int] = set()
     seen_orders: dict[int, list[tuple[str | None, str | None]]] = {}
     act = AwardSource(text)
+    joint = joint_contract_numbers(evidence.claims, act) if not recover_from_source else []
     for claim_index, claim in enumerate(evidence.claims):
         layout_issue = ""
         contracts = requisites.contract_numbers(claim.decision_quote)
-        scoped_breakdown = len(contracts) > 1
+        scoped_breakdown = not joint and len(contracts) > 1
         if scoped_breakdown:
             scoped = requisites.contract_numbers(claim.breakdown_quote)
             if (len(scoped) != 1 or not scoped.keys() <= contracts.keys()
@@ -901,6 +959,8 @@ def build_fields(
                 scoped = {}
             contracts = scoped
         number = next(iter(contracts.values())) if len(contracts) == 1 else None
+        if joint:
+            number = joint[claim_index]
         ledger_reasons.append(
             f"{claim.priority_queue.value}: " + "; ".join(
                 f"{c.kind} {c.amount}: {c.quote}" for c in claim.components))
@@ -951,7 +1011,7 @@ def build_fields(
         complete = claim.components_complete and (bool(claim.components) or claim.principal_by_remainder)
         if not complete:
             problems.append("Не подтверждена полнота денежных компонентов.")
-        breakdown = claim.breakdown_quote
+        breakdown = "" if joint else claim.breakdown_quote
         if (breakdown and not scoped_breakdown and claim.components
                 and all(quoted(item.quote, claim.decision_quote) for item in claim.components)
                 and (not claim.included_total.value or not amount_supported(claim.included_total.value, breakdown, act=act))):
@@ -991,12 +1051,19 @@ def build_fields(
             if breakdown and (scoped_breakdown or not quoted(component.quote, context)):
                 context = breakdown
             origin = _amount_position(component.amount, component.quote, context, act=act, ranges=ranges)
+            # Inspect both sides in the original order, even if the quote omitted the total label.
+            if origin is not None and len(claim.components) > 1 and (
+                (_TOTAL_LABEL.search(act.admitted_money[max(0, origin - 100):origin]) and not component_subtotal(act.admitted_money[max(0, origin - 100):origin]))
+                or _TOTAL_DETAILS.match(act.admitted_money, origin + len(_money_text(component.amount)))
+            ):
+                problems.append("Итог нельзя повторно учитывать как составляющую.")
+                continue
             component_errors = list(errors) if reviewing else []
             if amount is None or not quoted(component.quote, context) or origin is None or origin in seen_amounts:
                 reason = "Неподтверждённый, повторный или некорректный денежный компонент."
+                problems.append(reason)
                 if not reviewing:
                     invalid_categories.add(category)
-                    problems.append(reason)
                     continue
                 component_errors.append(reason)
             patterns = {"principal": r"долг|задолжен|требован", "interest": r"процент",
@@ -1042,6 +1109,9 @@ def build_fields(
                 problems.extend(component_errors)
                 invalid_categories.add(category)
                 continue
+            # A verdict can confirm a quotation, not a second occurrence of it.
+            if origin in seen_amounts:
+                continue
             if origin is not None:
                 seen_amounts.add(origin)
             amounts[component.kind] += amount
@@ -1054,16 +1124,16 @@ def build_fields(
         # component and total, but a second row must have independent evidence.
         if total_position is not None and not invalid_total:
             seen_amounts.add(total_position)
+            row_totals.add(total_position)
         if reviewing and errors and stated.value:
             dispute("included_total", stated.value, stated.quote, " ".join(errors))
         if reviewing and (claim.components or stated.value):
             errors.clear()
         if invalid_total:
             reason = "Явный итог требования не подтверждён окончательным решением."
+            problems.append(reason)
             if dispute("included_total", stated.value, stated.quote, reason):
                 invalid_total = explicit is None
-            else:
-                problems.append(reason)
         if claim.principal_by_remainder and complete:
             balance = principal_from_award(explicit, claim.total_scope, amounts["sanction"], amounts["duty"])
             if invalid_total or invalid_categories:
@@ -1076,7 +1146,7 @@ def build_fields(
                 principal = balance
         net = principal + amounts["sanction"]
         total = net + amounts["duty"]
-        inconsistent_total = missing_principal = False
+        missing_principal = False
         if stated.value and not invalid_total:
             allowed = {"with_duty": {total}, "without_duty": {net}, "unknown": {net, total}}
             lower_bound = total if claim.total_scope == "with_duty" else net
@@ -1087,11 +1157,11 @@ def build_fields(
                         and explicit is not None and explicit > total and not claim.principal_by_remainder):
                     missing_principal = True
                 else:
-                    inconsistent_total = dispute("included_total", stated.value, stated.quote, reason)
-                    if not inconsistent_total:
+                    # A verifier may confirm the quotation, never waive a decimal mismatch.
+                    if dispute("included_total", stated.value, stated.quote, reason):
+                        problems.append(reason)
+                    else:
                         errors.append(reason)
-        elif not stated.value:
-            problems.append("Нет независимого явно указанного итога требования; нужна проверка полноты сумм.")
         duty_only = amounts["duty"] > 0 and net == 0
         pledge = claim.pledge_resolution
         pledge_problems = []
@@ -1183,6 +1253,9 @@ def build_fields(
         problems.extend(errors)
     if not rows:
         problems.append("Не установлены включённые требования.")
+    elif (evidence.claims_complete and all(c.components_complete for c in evidence.claims)
+          and (act.has_unaccounted_money(seen_amounts, document_total) or table_total_conflict(act, _table_amount(rows, evidence.claims, document_scope), row_totals, seen_amounts))):
+        problems.append("В решении есть суммы, не сверенные с составом требований или итогом.")
     # A standalone, verified duty row can be attached without guessing when
     # there is exactly one non-duty claim. Never distribute it across queues.
     payers = [r for r in rows if money(r["claimed_amount"]) is not None and money(r["claimed_amount"]) > 0]
@@ -1363,3 +1436,39 @@ async def extract_rtk3(text: str, profile: dict) -> dict:
         except (ValidationError, ValueError, TypeError, httpx.HTTPError) as exc:
             logger.warning("rtk3_missing_fields_retry_failed", attempt=attempt, error=type(exc).__name__)
     return fields
+
+
+TABLE_MONEY = re.compile(
+    r"(?:(?P<label>\b(?:итого|всего|общая сумма требований))\s*[,:(]?|[,(](?=\s*(?:руб|₽)))\s*(?P<unit>руб(?:лей)?\.?|₽)?\s*\)?\s*[:=–—-]?\s*"
+    rf"(?P<amount>{AMOUNT}|\d+(?: \d{{3}}){{0,6}}(?(unit)(?:[.,]\d{{1,2}})?|[.,]\d{{2}}))(?!\d|[.,]\d| \d{{3}}|\s*%)"
+)
+
+
+def _table_amount(rows, claims, scope):
+    """Prefer the document scope. A single award can specify its own duty treatment."""
+    if scope == "unknown" and len(claims) == 1:
+        scope = claims[0].total_scope
+    column = "claimed_amount" if scope == "without_duty" else "total_amount"
+    return sum((money(row.get(column)) or Decimal(0) for row in rows), Decimal(0))
+
+
+def table_total_conflict(act: AwardSource, expected: Decimal, row_totals=(), seen_amounts=()) -> bool:
+    """Skip only the exact offsets of subtotals already checked against their own rows."""
+    cursor = offset = 0
+    for match in TABLE_MONEY.finditer(act.admitted, act.operative):
+        offset += len(_money_text(act.admitted[cursor:match.start("amount")]))
+        cursor = match.start("amount")
+        local = not match["label"] or component_subtotal(act.admitted[max(0, cursor - 100):cursor])
+        conflict = offset not in seen_amounts if local else money(match["amount"]) != expected
+        if offset not in row_totals and conflict:
+            return True
+    return False
+
+
+def component_subtotal(prefix: str) -> bool:
+    """A heading attached to a component describes its amount, not the award."""
+    return bool(re.search(
+        r"(?:основн\w{2,3}долг[ау]?|процент(?:ы|ов)?|неустойк[иа]|пен[ия]|санкци[ий]|госпошлин[аы])"
+        r"[(–—:=-]+(?:всего|итого|итог|общаясумма)[(–—:=-]*(?:руб\.?|₽)?[):=-]*$",
+        _money_text(prefix),
+    ))

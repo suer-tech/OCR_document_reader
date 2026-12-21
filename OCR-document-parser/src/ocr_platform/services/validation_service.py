@@ -145,9 +145,17 @@ def profile_field_issues(
         if not isinstance(info, dict) or not info.get("presence_check") or info.get("value") is not None:
             continue
         issues = [i for i in issues if i.field_name != name or i.code == "llm_extraction_failed"]
-        if not field_review.confirmed_absent(info):
-            issues.append(ValidationIssue(code=field_review.REVIEW_CODE, field_name=name, severity="error",
-                                          message=info.get("validation_issue") or "Требуется ручная сверка."))
+        # Review.select_retry checks only applicable required fields. Older stored
+        # results with status=absent have no validation_issue to restore on GET.
+        message = field_review.ABSENT_REVIEW if field_review.confirmed_absent(info) else (
+            info.get("validation_issue") or "Требуется ручная сверка."
+        )
+        issues.append(ValidationIssue(code=field_review.REVIEW_CODE, field_name=name, severity="error",
+                                      message=message))
+    # A model verdict on a quotation cannot override an arithmetic check.
+    if profile_id == "rtk" and isinstance(amount, dict) and amount.get("amount_issue"):
+        issues.append(ValidationIssue(code="rtk_amount_requires_review", field_name="claims_amount",
+                                      severity="error", message=amount["amount_issue"]))
     return issues
 
 
@@ -158,7 +166,7 @@ def review_requirement(overall: float | None, issues: list[ValidationIssue]) -> 
     if any(issue.code == COURT_ISSUE_CODE for issue in issues):
         return True, "court_field_requires_review"
     for issue in issues:
-        if issue.code in {field_review.REVIEW_CODE, "rtk_identity_requires_review"}:
+        if issue.code in {field_review.REVIEW_CODE, "rtk_identity_requires_review", "rtk_amount_requires_review"}:
             return True, issue.code
         if issue.code == "required_field_retry_exhausted":
             return True, issue.code
@@ -227,8 +235,6 @@ def validate_fields(
             "inclusion_date", "creditor", "secured_by_pledge"}]
 
     for name in required_fields:
-        if field_review.confirmed_absent(fields.get(name)):
-            continue
         if any(issue.field_name == name and issue.code in {
             "rtk_identity_requires_review", "required_field_retry_exhausted", "missing_required_field", COURT_ISSUE_CODE, field_review.REVIEW_CODE,
         } for issue in issues):
