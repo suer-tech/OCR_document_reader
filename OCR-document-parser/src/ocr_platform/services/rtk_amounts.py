@@ -30,7 +30,12 @@ _TOTAL = re.compile(
     r"(?:\s+(?:сумм\w*|размер\w*|задолженност\w*|долга|заявленн\w*|требовани\w*|кредитора|составля\w*|равн\w*|по|всех|всем|договорам|обязательствам|к|включению|в|реестр)){0,7}\s*[:=–—-]?\s*$"
 )
 _BREAKDOWN = re.compile(r"^[\s,;:(.–—-]*(?:в том числе|в\s*т\.?\s*ч|из (?:них|которых|которой|расч[её]та)|включая|состоит из|а именно|в составе)\b")
-_PAST_PAYMENT = re.compile(r"\b(?:ранее\s+)?(?:уплачен[оаы]?|оплачен[оаы]?|погашен[оаы]?|перечислено)\s*:?\s*$")
+_EXCLUDED = re.compile(
+    r"\b(?:(?:уплачен[оаы]?|оплачен[оаы]?|погашен[оаы]?|перечислено|ранее внесено)"
+    r"(?:\s+ранее)?(?:\s+в (?:сумме|размере))?|например|для примера|пример расч[её]та)"
+    r"\s*[:—–,-]?\s*$"
+)
+_RESTATEMENT = re.compile(r"\b(?:то есть|т\.?\s*е\.|та же сумма|что составляет)\s*[:—–-]?\s*$")
 
 
 def _normalize(text):
@@ -42,7 +47,7 @@ def _has_breakdown(after):
             or (re.match(r"^\s*\.?\s*[(:]", after) and _TOKEN.search(after.partition(")")[0])))
 
 
-_CONTRACT = re.compile(r"\b(?:по\s+)?(?:кредитному\s+)?(?:договору|кредиту)\s*№\s*[\w/-]+")
+_CONTRACT = re.compile(r"\b(?:по\s+)?(?:кредитному\s+)?(?:договору|кредиту|соглашению)\s*№\s*[\w/-]+")
 
 
 def _contract_amounts(request):
@@ -96,12 +101,17 @@ def _source(text):
         return request, Counter({None: 1}), totals, subtotals
     roles = _contract_amounts(request)
     if roles is None:
-        return request, Counter({None: 1}), totals, subtotals
+        return request, None, totals, subtotals
+    previous = None
     for match in _TOKEN.finditer(_mask_numbers(request)):
         amount = money(match[0])
         before = request[max(0, match.start() - 100):match.start()]
-        if roles.get(match.start()) == "detail" or _PAST_PAYMENT.search(before):
+        if roles.get(match.start()) == "detail" or _EXCLUDED.search(before):
             continue
+        # Equal instalments are distinct unless the text explicitly repeats the last value.
+        if amount is not None and amount == previous and _RESTATEMENT.search(before):
+            continue
+        previous = amount
         values[amount] += 1
         if match.start() in roles:
             subtotals[amount] += 1
@@ -132,6 +142,8 @@ def _reconcile(info, data, text, parts):
     complete = getattr(data, "components_complete", None)
     quote = getattr(data, "document_total_quote", None)
     printed = money(declared)
+    if values is None:
+        return "Общий итог не подтверждён. Сверьте подытоги по договорам или соглашениям с их составляющими."
     if None in values:
         return "Не удалось однозначно прочесть денежную сумму заявления. Состав требования не подтверждён."
     if ((declared is not None and (printed is None or printed <= 0 or values[printed] <= subtotals[printed]))
@@ -168,7 +180,10 @@ def _reconcile(info, data, text, parts):
         return "Состав требования содержит недопустимые суммы."
     if printed is not None and sum(parts) != printed:
         return f"Расчёт по составляющим {info['value']} руб. не совпадает с итогом заявления {printed:.2f} руб."
-    if Counter(parts) != +values:
+    # A printed zero expense can be omitted from the model's list without
+    # changing the debt. Every non-zero component still has to match.
+    values.pop(Decimal(0), None)
+    if Counter(n for n in parts if n) != +values:
         return "Составляющие не совпадают с суммами заявления. Проверьте пропуски и повторы."
     return None
 
@@ -206,15 +221,16 @@ def claims_amount(data, text, source, *, combined=False):
 # A single amount explicitly attributed to a list belongs to the whole list.
 _REF = r"№\s*[\w/-]+(?:\s+от\s+\d{1,2}[./-]\d{1,2}[./-]\d{2,4})?"
 _JOINT = re.compile(
-    rf"\b(?:договору|договорам|кредиту|кредитам)\s*{_REF}"
-    rf"(?:\s*(?:,|и)\s*(?:(?:по\s+)?(?:кредитному\s+)?(?:договору|кредиту)\s*)?{_REF})+"
+    rf"\b(?:договору|договорам|кредиту|кредитам|соглашению|соглашениям)\s*{_REF}"
+    rf"(?:\s*(?:,|и)\s*(?:(?:по\s+)?(?:кредитному\s+)?(?:договору|кредиту|соглашению)\s*)?{_REF})+"
     r"\s+(?:в|на)\s+(?:общ\w+\s+)?(?:сумм[еу]|размере)\s*:?\s*(?=\d)"
 )
 
 
 def _mask_numbers(text):
-    """Keep offsets, but never read the contract in '№ 1, 50 руб.' as rubles."""
-    return re.sub(r"№\s*[\w/-]+(?:\.[\w/-]+)*", lambda match: "_" * len(match[0]), text)
+    """Keep offsets while excluding contract numbers and legal citations."""
+    return re.sub(r"№\s*[\w/-]+(?:\.[\w/-]+)*|\bст\.\s*\d+\.\d+\b",
+                  lambda match: "_" * len(match[0]), text, flags=re.IGNORECASE)
 
 
 def _table_cell(match):
@@ -234,9 +250,9 @@ def _unconfirmed_joint_total(request, count, parts, totals):
     return len(set(refs)) != count or len(refs) != count or set(refs) != set(re.findall(r"№\s*([\w/-]+)", without_case))
 
 
-_CONTRACT_WORD = re.compile(r"\b(?:договор\w*|кредит\w*)\s*№")
+_CONTRACT_WORD = re.compile(r"\b(?:договор\w*|кредит\w*|соглашени\w*)\s*№")
 _AFTER_TOTAL = re.compile(
-    rf"\b(?:руб(?:лей|ля|ль)?\.?|р\.)\s+по\s+(?:кредитным\s+)?(?:договорам|кредитам)\s*{_REF}"
+    rf"\b(?:руб(?:лей|ля|ль)?\.?|р\.)\s+по\s+(?:кредитным\s+)?(?:договорам|кредитам|соглашениям)\s*{_REF}"
     rf"(?:\s*(?:,|и)\s*{_REF})+"
 )
 

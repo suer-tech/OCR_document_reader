@@ -15,7 +15,7 @@ from ocr_platform.services.court_decision_sections import RESOLUTIVE_ONLY_TITLE
 _LABEL = re.compile(
     r"(?:^|(?<=[;.]))[^\S\r\n]*(?:"
     r"резолютивная\s+часть(?:\s+(?:решения|определения)(?:\s+суда)?)?\s+"
-    r"(?:объявлена|оглашена|вынесена|принята|составлена)|"
+    r"(?:была\s+)?(?:объявлена|оглашена|вынесена|принята|составлена)|"
     r"дата\s+(?:объявления|оглашения)\s+резолютивной\s+части"
     r"(?:\s+(?:решения|определения)(?:\s+суда)?)?)",
     re.I | re.M,
@@ -24,6 +24,10 @@ _SHORT = re.compile(
     r"(?:^|(?<=[;.]))[^\S\r\n]*резолютивная[^\S\r\n]+часть"
     r"(?:[^\S\r\n]+(?:решения|определения)(?:[^\S\r\n]+суда)?)?",
     re.I | re.M,
+)
+_ANNOUNCEMENT = re.compile(
+    r"[ \t]*(?:года|г\.?)?\s+(?:была\s+)?(?:оглашена|объявлена)\s+резолютивная\s+часть"
+    r"(?:\s+(?:решения|определения)(?:\s+суда)?)?[ \t]*(?=[.;\r\n]|$)", re.IGNORECASE,
 )
 _HISTORY = re.compile(
     r"\b(?:ранее|согласно\s+(?:решению|определению)|"
@@ -108,6 +112,37 @@ def _standalone_title_date(text: str, header: str) -> ResolutivePartDateResult:
     return ResolutivePartDateResult(candidate, (candidate,))
 
 
+def announcement_in_quote(text: str, value: str, spans: list[re.Match]) -> bool:
+    """Verify a focused announcement independently of the heading label grammar."""
+    header = dates._mask_technical(text[:4000])
+    header = dates._BODY.split(header, 1)[0]
+    header = _HISTORY.split(header, 1)[0]
+    act = dates.extract_decision_date_candidates(text)
+    if act.problem in {"invalid_full_text_date", "conflicting_full_text_dates"}:
+        return False
+    full = [c for c in act.candidates if c.role == "full_text"]
+    if any(datetime.strptime(c.value, "%d.%m.%Y") < datetime.strptime(value, "%d.%m.%Y") for c in full):
+        return False
+    # No other unclassified dates may compete for this role.
+    found = [m for m in dates._DATE.finditer(header)
+             if not any(c.start <= m.start() and m.end() <= c.end for c in full)]
+    if len(found) != 1 or dates._value(found[0]) != value:
+        return False
+    date = found[0]
+    for span in spans:
+        if not (span.start() <= date.start() and date.end() <= span.end() <= len(header)):
+            continue
+        prefix = header[span.start():date.start()]
+        if (not _QUOTED_TITLE.search(header[:date.start()])
+                and not header[:span.start()].rpartition("\n")[2].strip()
+                and re.fullmatch(
+                    r"\s*(?:в\s+судебном\s+заседании\s+)?(?:судом\s+)?(?:была\s+)?"
+                    r"(?:объявлена|оглашена)\s+резолютивная\s+часть"
+                    r"(?:\s+(?:решения|определения)(?:\s+суда)?)?[\s:–—-]*", prefix, re.IGNORECASE)):
+            return True
+    return False
+
+
 def extract_resolutive_part_date_candidates(text: str) -> ResolutivePartDateResult:
     """Use an explicit date or a standalone resolutive act's own header date.
 
@@ -123,6 +158,17 @@ def extract_resolutive_part_date_candidates(text: str) -> ResolutivePartDateResu
     if stops:
         header = header[:min(stops)]
     labelled, spans, invalid = dates._labelled(text, header, _LABEL, "resolutive")
+    # A date can precede the action. Keep it in the same conflict and
+    # chronology checks as a date after the label.
+    for match in dates._DATE.finditer(header):
+        prefix = header[:match.start()].rpartition("\n")[2]
+        action = _ANNOUNCEMENT.match(header, match.end())
+        if prefix.strip() or not action or _QUOTED_TITLE.search(header[:match.start()]):
+            continue
+        if value := dates._value(match):
+            labelled.append(dates._candidate(text, match.start(), action.end(), value, "resolutive"))
+        else:
+            invalid = True
     short, short_spans, invalid_short = dates._labelled(
         text, header, _SHORT, "resolutive", same_line=True,
     )

@@ -58,6 +58,10 @@ def public_evidence(profile_id: str, name: str, info: Any) -> dict | None:
         result = {}
         if isinstance(evidence, dict) and "document_included_total" in evidence:
             result["document_included_total"] = evidence["document_included_total"]
+        if isinstance(evidence, dict) and isinstance(evidence.get("document_components"), dict):
+            quote = evidence["document_components"].get("quote")
+            if isinstance(quote, str) and quote.strip():
+                result["document_components"] = {"quote": quote}
         parts = {path: decision["value"] for path, decision in info.get("field_verifications", {}).items()
                  if "/components/" in path or "/patch/" in path}
         if parts:

@@ -6,13 +6,37 @@ from decimal import Decimal
 
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.services.rtk3_evidence import (
-    GROUNDS, PLEDGE_STATUSES, QUEUES, VERSION, date_value, is_duty_only, money, normalize_case, row_pledges,
+    GROUNDS, PLEDGE_STATUSES, QUEUES, VERSION, amount_supported, date_value, is_duty_only,
+    joint_component_sum, money, normalize_case, quoted, row_pledges, rtk3_money,
 )
 
 
 def is_v2(fields: dict) -> bool:
     return any(name != "kad_publication_date" and isinstance(info, dict) and info.get("source") == VERSION
                for name, info in fields.items())
+
+
+def _joint_total(fields: dict, rows: list) -> bool:
+    """Only the verified document route permits empty per-contract amounts."""
+    total = fields.get("total_claimed_amount")
+    if not isinstance(total, dict) or total.get("extraction_route") not in ("document_included_total", "document_components"):
+        return False
+    route = total["extraction_route"]
+    evidence = fields["claims"].get("evidence")
+    proof = evidence.get(route) if isinstance(evidence, dict) else None
+    amounts = ("principal_debt", "financial_sanctions", "pau_only_amount", "claimed_amount", "total_amount")
+    return bool(isinstance(proof, dict) and isinstance(proof.get("quote"), str)
+                and isinstance(total.get("reasoning"), str) and quoted(proof["quote"], total["reasoning"])
+                and money(total.get("value"))
+                and (money(total["value"]) == joint_component_sum(proof["quote"]) if route == "document_components"
+                     else proof.get("scope") in ("with_duty", "without_duty")
+                     and money(total["value"]) == rtk3_money(proof.get("amount"))
+                     and isinstance(proof.get("amount"), str) and amount_supported(proof["amount"], proof["quote"]))
+                and len(rows) > 1 and all(isinstance(row, dict) and isinstance(row.get("contract_number"), str)
+                                          and row["contract_number"].strip() and row.get("priority_queue") in QUEUES
+                                          and all(k in row and row[k] is None for k in amounts) for row in rows)
+                and len({row["contract_number"].casefold() for row in rows}) == len(rows)
+                and len({row["priority_queue"] for row in rows}) == 1)
 
 
 def rtk3_issues(fields: dict) -> list[ValidationIssue]:
@@ -62,6 +86,7 @@ def rtk3_issues(fields: dict) -> list[ValidationIssue]:
     if not isinstance(rows, list):
         return issues
     individual_pledges = modern and any(isinstance(row, dict) and "pledge_resolution" in row for row in rows)
+    joint = modern and _joint_total(fields, rows)
     nets = []
     for i, row in enumerate(rows):
         field = f"claims/{i}"
@@ -74,7 +99,7 @@ def rtk3_issues(fields: dict) -> list[ValidationIssue]:
         parsed = {name: money(row.get(name)) for name in names}
         for name, amount in parsed.items():
             raw = row.get(name)
-            if (raw not in (None, "") and amount is None) or (modern and (
+            if (raw not in (None, "") and amount is None) or (modern and not joint and (
                     not isinstance(raw, str) or re.fullmatch(r"[0-9]+\.[0-9]{2}", raw) is None)):
                 add(field, f"Некорректная или неизвестная сумма: {name}.")
         if parsed["principal_debt"] is not None and parsed["financial_sanctions"] is not None:
@@ -109,9 +134,6 @@ def rtk3_issues(fields: dict) -> list[ValidationIssue]:
         raw_total = value("total_claimed_amount")
         if not isinstance(raw_total, str) or not re.fullmatch(r"[0-9]+\.[0-9]{2}", raw_total):
             add("total_claimed_amount", "Не установлена общая сумма требований без пошлины.")
-        elif (not nets and len(rows) > 1
-              and fields["total_claimed_amount"].get("extraction_route") == "document_included_total"):
-            add("claims", "Суд указал общий итог без распределения суммы по договорам. Требуется ручная сверка.")
-        elif len(nets) != len(rows) or sum(nets, Decimal(0)) != money(raw_total):
+        elif not joint and (len(nets) != len(rows) or sum(nets, Decimal(0)) != money(raw_total)):
             add("total_claimed_amount", "Общий итог не совпадает с включёнными требованиями без пошлины.")
     return issues

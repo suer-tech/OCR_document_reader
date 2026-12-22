@@ -539,6 +539,8 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     quality_options[key] = required_names(profile_config["fields"])
                 scored_fields = ({name: info for name, info in fields.items() if name != "kad_publication_date"}
                                  if profile_id == "rtk3" else fields)
+                if profile_id == "passport_registration":
+                    scored_fields = {name: fields.get(name, {}) for name in profile_config["fields"]}
                 technical, semantic, overall = quality_service.compute_quality_scores(text, scored_fields, **quality_options)
             timeline.event("quality_result", private={"technical": technical, "semantic": semantic, "overall": overall})
             if quality_span is not None:

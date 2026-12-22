@@ -11,7 +11,7 @@ from typing import Literal
 
 import httpx
 from requests.exceptions import ConnectionError, RequestException, Timeout
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
 from ocr_platform.services import field_review
 from ocr_platform.services.split_terms import align_value, literal_pattern, repair_terms
@@ -23,9 +23,9 @@ from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, val
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
 from ocr_platform.services.field_retries import preserves_values
 from ocr_platform.services.rtk3_evidence import (
-    EXCESSIVE_GROUPS, QUEUES, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
+    EXCESSIVE_GROUPS, QUEUES, SEPARATE_RECOVERY, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
     build_fields, commission_item, compact, excluded_component, fee_in_prior_order, included_contract_cost, is_duty_only,
-    joint_contract_numbers, normalize_case, table_total_conflict, TABLE_MONEY,
+    joint_component_sum, joint_contract_numbers, joint_debt_order, normalize_case, queue_supported, table_total_conflict, TABLE_MONEY,
     notarial_collection_cost, ordinary_admission_without_pledge, previous_cost, principal_from_award,
     separately_accounted_sanction, single_contract_salary_evidence,
     public_payment_principal, publication_date_field, quoted, remove_currency_page_marker, row_pledges, source_case,
@@ -33,10 +33,10 @@ from ocr_platform.services.rtk3_evidence import (
 from ocr_platform.services.rtk3_evidence import rtk3_money as money
 from ocr_platform.services.rtk3_regex_candidates import (
     AMOUNTS, BREAKDOWN, CATEGORY_FIELDS, CREDITOR, CURRENT_APPLICATION_DUTY, CURRENT_DUTY, EXPIRED_REGISTRY_ACCOUNTING,
-    EXPIRED_REGISTRY_ORDER, GROSS,
+    BASIS_DATE, BASIS_DATE_LITERAL, BASIS_NUMBER, EXPIRED_REGISTRY_ORDER, GROSS,
     SALARY_WORDS, SECTION_ACCOUNTED_DUTY, SEPARATE_SANCTIONS, STANDALONE_FEE_ACCOUNTING,
     Claim, Components, CourtTotal, Salary, extract_candidates, interest_with_repeated_unit, penalty_from_itemized_total,
-    inline_duty_passages, operative_part, tax_claimant_parts,
+    inline_duty_passages, operative_part, queue_candidates, tax_claimant_parts,
 )
 
 from ocr_platform.services.rtk3_gemini_prompts import build_gemini_prompt
@@ -105,8 +105,13 @@ async def _verify(text: str, candidates, config: dict, context: dict) -> dict:
     return accepted
 
 
+class GroundsFact(Fact):
+    fragments: list[str] = Field(default_factory=list)
+
+
 def _fallback_schema(layout: list[Claim], accepted: dict, scalar_names: set[str]) -> dict:
-    schema: dict = {name: (Fact, ...) for name in SCALAR_FIELDS if name in scalar_names and name not in accepted}
+    schema: dict = {name: (GroundsFact if name == "grounds_ocr" else Fact, ...)
+                    for name in SCALAR_FIELDS if name in scalar_names and name not in accepted}
     if "pledge_resolution" in scalar_names:
         schema["document_pledge"] = (PledgeFact, ...)
     if not layout:
@@ -236,12 +241,33 @@ def _case_in_quote(value: str, quote: str, *, main_case: bool = False) -> bool:
     normalized = re.sub("[–—−]", "-", normalized)
     normalized = re.sub('[«»"]', '', normalized)
     pattern = (r"А[0-9]{1,3}-[0-9]+(?:-[0-9]+)?/[0-9]{2,4}"
-               r"(?:(?:[-/][0-9]+)|(?:[-/]?(?:ТР\.?[0-9]+|УТ|Б|Ф)))*")
+               r"(?:(?:[-/][0-9]+)|(?:[-/]?(?:ТР\.?[0-9]+|УТ|Б|Ф)))*(?:\([0-9]+(?:-[0-9]+)*\))?")
     for match in re.finditer(pattern, normalized):
         document, main = normalize_case(match[0])
         if value == (main if main_case else document):
             return True
     return False
+
+
+def _joined_grounds(fact: GroundsFact, text: str, creditor: str | None) -> str | None:
+    """Only join complete literal references in one creditor's admitted order."""
+    _, order = AwardSource(text).order(fact.quote)
+    if (len(fact.fragments) < 2 or not creditor or not req.creditor_value(creditor, fact.quote, text).value
+            or len(re.findall(r"\bвключить\b", order)) != 1
+            or len(re.findall(r"\b(?:ооо|ао|пао|нао|ип)\b", order)) > 1
+            or re.search(r"не включ|отказ|прекрат|отлож|план\w* реструктуризации|в пользу|_{2,}", order)):
+        return None
+    expected = req.contract_numbers(order)
+    seen = set()
+    remaining = order
+    for part in fact.fragments:
+        refs = req.contract_numbers(part)
+        if len(refs) != 1 or seen.intersection(refs) or not quoted(part, remaining):
+            return None
+        seen.update(refs)
+        remaining = remaining.partition(compact(part))[2]
+    value = ", ".join(fact.fragments)
+    return value if seen == expected.keys() and compact(value) == compact(fact.value) else None
 
 
 def _model_fact(
@@ -304,8 +330,15 @@ def _model_fact(
     elif name == "grounds" and (req.explicit_ground_category(fact.quote, creditor) == fact.value
                                 or confirmed and fact.value in req.ground_categories(fact.quote, creditor)):
         return fact.value
-    elif name == "grounds_ocr" and quoted(fact.value, fact.quote):
-        return fact.value
+    elif name == "grounds_ocr":
+        if isinstance(fact, GroundsFact) and fact.fragments:
+            return _joined_grounds(fact, text, creditor)
+        if quoted(fact.value, fact.quote):
+            return fact.value
+        # Older replies joined literal references without a separate fragments key.
+        fragments = re.split(r",\s+(?=по\s+(?:кредитн\w*\s+)?договор\w*\b)", fact.value, flags=re.IGNORECASE)
+        if len(fragments) > 1:
+            return _joined_grounds(GroundsFact(value=fact.value, quote=fact.quote, fragments=fragments), text, creditor)
     return None
 
 
@@ -738,9 +771,10 @@ def _fixed_claims(layout: list[Claim], verified: dict, response: dict, text: str
         pledge_value = None
         if pledge and pledge.value == "no" and ordinary_admission_without_pledge(pledge.quote, claim.quote, text):
             pledge_value = "no"
-        elif pledge and quoted(pledge.quote, text) and re.search(r"залог", pledge.quote, re.I):
-            if pledge.value == "yes" and quoted(pledge.quote, claim.quote) and not re.search(
-                    r"отказ|не\s+обеспеч|прекрат|выдел|отлож", pledge.quote, re.I):
+        elif pledge and quoted(pledge.quote, text) and re.search(r"залог|ипотек", pledge.quote, re.IGNORECASE):
+            if (pledge.value == "yes" and quoted(pledge.quote, claim.quote)
+                    and re.search(r"залог|обеспеченн\w*\s+ипотек", pledge.quote, re.IGNORECASE)
+                    and not re.search(r"отказ|не\s+обеспеч|прекрат|выдел|отлож", pledge.quote, re.IGNORECASE)):
                 pledge_value = "yes"
             elif pledge.value == "no" and re.search(r"отказ|не\s+обеспеч|не являет", pledge.quote, re.I):
                 pledge_value = "no"
@@ -840,7 +874,7 @@ def _fixed_claims(layout: list[Claim], verified: dict, response: dict, text: str
                "is_salary_or_severance": salary_value}
         if is_duty_only(row):
             if not (pledge_value and quoted(pledge.quote, claim.quote) and re.search(
-                    r"\bуч(?:есть|итывать)\s+как\s+обеспеченн\w*\s+залог", compact(pledge.quote), re.I)):
+                    r"\bуч(?:есть|итывать)\s+как\s+обеспеченн\w*\s+(?:залог|ипотек)", compact(pledge.quote), re.IGNORECASE)):
                 pledge_value = None
         elif not queue_valid or net is None or gross is None or salary_value is None:
             issues.append("Часть полей строки требования не подтверждена.")
@@ -850,7 +884,18 @@ def _fixed_claims(layout: list[Claim], verified: dict, response: dict, text: str
     return _flag_parent_total_conflict(_claim_outputs(rows, issues), any(c.parent_total_conflict for c in layout))
 
 
-def _joint_award(printed: CourtTotal, evidence: list[ClaimEvidence], rows: list[dict],
+# Only references from the verified list are neutral. Keep dates and bare
+# numbers elsewhere, as they can identify which contract a sum belongs to.
+_LIST_REFERENCE = re.compile(rf"(?:{BASIS_DATE})?{BASIS_NUMBER}(?:{BASIS_DATE})?")
+_COMPONENT_PAIR = re.compile(r"\bосновн\w* долг\w* и процент\w*(?: составляют)? соответственно\b")
+_PER_CONTRACT = re.compile(
+    r"\b(?:соответственно|договор(?:у|ом|е)?\b(?!\s*:?\s*№)|(?:кредит\w*|займ\w*) от\b|"
+    r"по (?:первому|второму|третьему|четв[её]ртому|пятому|каждому|одному|другому|\d+-?му)|на (?:первый|второй|третий)|"
+    r"(?:перв|втор|трет|четв[её]рт|пят|кажд|одн|друг)\w* (?:из )?(?:кредитн\w* )?(?:договор|кредит|за[её]м|займ)\w*)\b"
+)
+
+
+def _joint_award(printed: CourtTotal | None, evidence: list[ClaimEvidence], rows: list[dict],
                  act: AwardSource) -> Decimal | None:
     """Only one admitted aggregate, with no row amounts to reconcile or overwrite."""
     numbers = joint_contract_numbers(evidence, act)
@@ -859,16 +904,55 @@ def _joint_award(printed: CourtTotal, evidence: list[ClaimEvidence], rows: list[
             or any(row[k] is not None for row in rows for k in (*CATEGORY_FIELDS, "claimed_amount", "total_amount"))):
         return None
     _, decision = act.order(evidence[0].decision_quote)
-    total = money(printed.amount)
-    if not total or not quoted(printed.quote, decision) or EXCESSIVE_GROUPS.search(act.admitted, act.operative):
+    total = money(printed.amount) if printed else joint_component_sum(decision)
+    if (not total or printed and not quoted(printed.quote, decision)
+            or EXCESSIVE_GROUPS.search(act.admitted, act.operative)):
         return None
-    # Check the whole operative part. A clipped model quote must not hide another
-    # award, a conflicting breakdown or a separately awarded current filing fee.
+    # One separate court cost may be at the end of the quote or immediately after it.
+    # Remove it by position, never by value (a penalty can equal the fee).
     operative = act.admitted[act.operative:]
+    full_order = decision
+    if not printed:
+        decision = joint_debt_order(full_order)
+        if decision != full_order:
+            operative = operative.replace(full_order, decision, 1)
+        else:
+            # Only a separate order following the quoted debt can be excluded.
+            end = operative.index(full_order) + len(full_order)
+            operative = joint_debt_order(operative, after=end)
+    recovery = (SEPARATE_RECOVERY.match(operative, operative.index(decision) + len(decision))
+                if decision == full_order else None)
+    order_labels = _LIST_REFERENCE.sub(" №", decision)
+    if ((not printed or printed.scope == "without_duty") and recovery and operative.count("пошлин") == 1
+            and not re.search(r"\bрасход\w*\b", decision)
+            and not re.search(r"(?:\d+[.)]|в т\. ?ч\.|в том числе|включая|включены|входят)\s*$", order_labels)
+            and rows[0]["priority_queue"] in QUEUES
+            and all(queue_supported(c, act.text, full_order, allow_shared=False) for c in evidence)
+            and not re.search(r"\b(?:включить|взыскать|учесть|расход\w*|вход\w* в состав)\b", operative[recovery.end():])):
+        operative = operative[:recovery.start()] + " " + operative[recovery.end():]
     amounts = list(AMOUNTS.finditer(TABLE_MONEY.sub(lambda m: " " * len(m[0]), decision)))
-    if (not amounts or money(amounts[0][0]) != total
-            or not re.search(r"\b(?:в|на)\s+(?:общ\w+\s+)?(?:сумм[еу]|размере)\s*:?\s*$", decision[:amounts[0].start()])
+    # joint_contract_numbers verified the contract references in this quote. The list
+    # itself may come before or after the total. Check beyond the quote too.
+    labels = operative.replace(decision, order_labels, 1)
+    parts_text = labels.partition(amounts[0][0])[2] if amounts else ""
+    tokens = re.findall(r"[\w/-]+(?:\.[\w/-]+)*", AMOUNTS.sub(" ", parts_text))
+    dates = {d for ref in _LIST_REFERENCE.findall(decision) for d in re.findall(BASIS_DATE_LITERAL, ref)}
+    if (not amounts
+            or _PER_CONTRACT.search(_COMPONENT_PAIR.sub(" ", labels)) or len(queue_candidates(operative)) > 1
+            or set(tokens).intersection(n.casefold() for n in numbers)
+            or dates.intersection(re.findall(BASIS_DATE_LITERAL, parts_text))
             or [m[0] for m in amounts] != AMOUNTS.findall(TABLE_MONEY.sub(" ", operative))):
+        return None
+    if not printed:
+        if (re.search(r"пошлин|расход|взыскать|итого|всего|в том числе|из них|из котор|включая", operative)
+                or TABLE_MONEY.search(operative) or any(c.components_complete or c.principal_by_remainder for c in evidence)
+                or rows[0]["priority_queue"] not in QUEUES
+                or not all(queue_supported(c, act.text, full_order, allow_shared=False) for c in evidence)):
+            return None
+        return total
+    if (money(amounts[0][0]) != total
+            or not re.search(r"\b(?:в|на)\s+(?:общ\w+\s+)?(?:сумм[еу]|размере)\s*:?\s*$",
+                             decision[:amounts[0].start()])):
         return None
     parts = [money(m[0]) for m in amounts[1:]]
     if parts and (None in parts or sum(parts) != total or not re.search(
@@ -878,7 +962,7 @@ def _joint_award(printed: CourtTotal, evidence: list[ClaimEvidence], rows: list[
         return None
     if "пошлин" in operative and (
         not parts or CURRENT_DUTY.search(operative)
-        or re.search(r"за\s+(?:подачу|рассмотрение|включение)|текущ\w*\s+спор|отдельно|взыскать", operative)
+        or re.search(r"за\s+(?:подачу|рассмотрение|включение)|по заявлени\w* о включении|текущ\w*\s+спор|отдельно|взыскать", operative)
     ):
         return None
     return total
@@ -915,7 +999,7 @@ def _document_pledge(fact: PledgeFact | None, text: str, rows: list[dict]) -> st
     if not fact or not fact.value:
         return None
     decision = operative_part(text)
-    if not decision or not quoted(fact.quote, decision):
+    if not decision:
         return None
     statuses = row_pledges(rows)
     known = statuses - {None}
@@ -923,6 +1007,8 @@ def _document_pledge(fact: PledgeFact | None, text: str, rows: list[dict]) -> st
         return None
     if fact.value == "no" and ordinary_admission_without_pledge(fact.quote, decision, text):
         return "no"
+    if not quoted(fact.quote, decision):
+        return None
     quote = compact(fact.quote)
     if not re.search(r"залог|ипотек", quote):
         return None
@@ -1009,6 +1095,24 @@ def _confirmed_no_principal(patch: Components, claim: ClaimEvidence, row: dict, 
     sanctions, fee = money(row["financial_sanctions"]), money(row["pau_only_amount"])
     return bool(printed and sanctions is not None
                 and principal_from_award(printed, claim.total_scope, sanctions, fee or Decimal(0)) == 0)
+
+
+def _principal_exhausts_award(claim: ClaimEvidence, row: dict, quote: str, anchor: str, act: AwardSource) -> bool:
+    """A complete empty sanctions answer needs a balanced, independently priced row."""
+    principal = money(row["principal_debt"])
+    stated = claim.included_total
+    ranges = act.queue_ranges(claim.decision_quote, row["priority_queue"])
+    scope = anchor if ranges is None else quote
+    if (not principal or not claim.components or claim.total_scope == "unknown"
+            or not row["priority_queue"] or not quoted(stated.quote, anchor)
+            or re.search(r"\b(?:пен[ияеь]|неустойк|санкци|комисси|штраф)", scope, re.IGNORECASE)
+            or any(item.kind == "sanction" or commission_item(item) or not quoted(item.quote, quote)
+                   for item in claim.components)):
+        return False
+    fee = money(row["pau_only_amount"]) if claim.total_scope == "with_duty" else Decimal(0)
+    return bool(fee is not None and principal + fee == money(stated.value)
+                and amount_supported(stated.value, stated.quote, anchor, act=act, ranges=ranges)
+                and amount_supported(stated.value, quote, anchor, act=act, ranges=ranges))
 
 
 def _fits_award(row: dict, total: CourtTotal | None, text: str) -> bool:
@@ -1137,8 +1241,9 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
             absent.add((index, field))
         elif patch.relation == "absent" and not patch.items:
             subject = r"(?:пен[ияеь]|неустойк|санкци|комисси|штраф)" if field == "financial_sanctions" else r"(?:гос)?пошлин"
-            if not re.search(subject + r"\w*\s+(?:не начисл|отсутству|не взыскива|не подлеж\w* взысканию)",
-                             patch.quote, re.I):
+            if not (re.search(subject + r"\w*\s+(?:не начисл|отсутству|не взыскива|не подлеж\w* взысканию)",
+                              patch.quote, re.IGNORECASE) or field == "financial_sanctions"
+                    and _principal_exhausts_award(current, rows[index], patch.quote, anchor, act)):
                 continue
             absent.add((index, field))
         else:
@@ -1323,7 +1428,7 @@ async def extract_fields(
     printed = response.get("document_included_total")
     evidence = response.get("claims") or []
     # A shared award supplies no row amounts. Never ask a retry to distribute it.
-    shared = printed and _joint_award(printed, evidence, rows, AwardSource(text)) is not None
+    shared = _joint_award(printed, evidence, rows, AwardSource(text)) if response.get("claims_complete") is True else None
     anchors = [Claim(c.breakdown_quote or c.decision_quote, {}, None) for c in evidence]
     confirmed_absence: set[tuple[int, str]] = set()
     missing = [] if shared else [i for i, row in enumerate(rows) if row["principal_debt"] is None and not (
@@ -1369,6 +1474,10 @@ async def extract_fields(
             _retain_amount_patch(claims, i, "principal_debt", patches.get(_claim_key(i, "principal_debt")))
     timeline.snapshot("after_money_check", claims)
     final_rows = claims["claims"]["value"]
+    if not printed and shared:
+        quote = evidence[0].decision_quote
+        claims["total_claimed_amount"] = _field(_decimal(shared), quote=quote, route="document_components")
+        claims["claims"]["evidence"] = {"document_components": {"quote": quote}}
     if printed and final_rows and response.get("claims_complete") is True:
         reason = None
         act = AwardSource(text)

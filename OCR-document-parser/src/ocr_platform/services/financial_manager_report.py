@@ -197,9 +197,15 @@ def _source(source: Source | None, page_count: int) -> dict | None:
     return result
 
 
+_RUBLES = r"(?:руб(?:лей|ля|ль)?\.?|₽)"
+_KOPECKS = r"коп(?:еек|ейки|ейка)?\.?"
+
+
 def _quoted_money(quote: str, value: str) -> bool:
     number = re.sub(r"\s+", "", quote).replace("−", "-")
-    number = re.sub(r"(?:руб(?:лей|ля|ль)?\.?|₽)$", "", number, flags=re.IGNORECASE)
+    if parts := re.fullmatch(rf"(-?\d+(?:\.\d{{3}})*){_RUBLES}(\d{{1,2}}){_KOPECKS}", number, re.IGNORECASE):
+        number = parts[1] + "," + parts[2].zfill(2)
+    number = re.sub(rf"{_RUBLES}$", "", number, flags=re.IGNORECASE)
     if re.fullmatch(r"-?[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?", number):
         number = number.replace(".", "")
     # A single decimal separator in the cell may be either a comma or a dot.
@@ -231,6 +237,7 @@ def _normalize(text: str, *, page: bool = False) -> str:
 
 def _case_text(text: str) -> str:
     text = re.sub(r"\b[aа]\s*(?=\d)", "а", text)
+    text = re.sub(r"(?<=\d)[ \t]+(?=\(\d+(?:-\d+)*\))", "", text)
     return re.sub(r"(?<=\d)\s*([/-])\s*(?=\d)", r"\1", text)
 
 
@@ -252,19 +259,41 @@ def _matches_header(name: str, value: str, quote: str, page: str | None) -> bool
         if page is not None:
             page = _case_text(page)
         # A partial year or a fragment of a dispute number is not a match.
-        if not re.fullmatch(r"а\d{1,3}-\d+(?:-\d+)?/(?:\d{2}|\d{4})(?:[-/][\w.]+)*", value):
+        if not re.fullmatch(r"а\d{1,3}-\d+(?:-\d+)?/(?:\d{2}|\d{4})(?:ут|[бф]|тр\.?\d+)?"
+                            r"(?:[-/][\w.]+)*(?:\(\d+(?:-\d+)*\))?", value):
             return False
-        match = re.search(rf"(?<![\w/-]){literal_pattern(value)}(?![\w/-])", quote)
+        end = r"(?![\w/-]|\(\d)"
+        match = re.search(rf"(?<![\w/-]){literal_pattern(value)}{end}", quote)
         if not match or page is None:
             return bool(match)
         # Bind the boundary check to the cited occurrence, even if the same number recurs.
         left = r"(?<![\w/-])" if match.start() == 0 else ""
-        right = r"(?![\w/-])" if match.end() == len(quote) else ""
+        right = end if match.end() == len(quote) else ""
         return bool(re.search(left + literal_pattern(quote) + right, page))
     if page is not None and not _contains_quote(page, quote):
         return False
     if name == "debtor_inn":
-        return value == re.sub(r"\D", "", quote)
+        if re.fullmatch(r"[\d\s-]+", quote):
+            return value == re.sub(r"\D", "", quote)
+        # A date or OGRN may share the line. Never concatenate their digits with an INN.
+        markers = list(re.finditer(r"\b(?:инн|идентификационный номер налогоплательщика)(?=\b|\d)", quote))
+        if len(markers) != 1:
+            return False
+        prefix, suffix = quote[:markers[0].start()], quote[markers[0].end():]
+        # A focused quote can start right at the INN label. Recover the
+        # owner from that same line, not from another row on the page.
+        if page is not None:
+            occurrences = list(re.finditer(literal_pattern(quote), page))
+            if len(occurrences) == 1:
+                prefix = page[:occurrences[0].start()].rpartition("\n")[2] + prefix
+        if (re.search(r"\b(?:кредитор|управляющ|представител)\w*[^;\n]*$", prefix)
+                and not re.search(r"\bдолжник\w*[^;\n]*$", prefix)
+                and not re.match(r"\s+должника\b", suffix)):
+            return False
+        if len(re.findall(r"(?<!\d)\d{10}(?:\d\d)?(?!\d)", suffix)) > 1:
+            return False
+        digits = r"[ -]*".join(value)
+        return bool(re.match(rf"(?:\s+должника)?\s*[:№-]?\s*{digits}(?!\w)", suffix))
     if name == "procedure_type":
         return [key for key, pattern in _PROCEDURES.items() if re.search(pattern, quote)] == [value]
     if name in {"report_date", "inventory_date"}:
@@ -287,13 +316,14 @@ def _header_fact(name: str, node: Fact, page_count: int, texts: dict[int, str] |
 
 # A target_id identifies the request, not the column the model actually read.
 MONEY_COLUMNS = {
-    "manager_valuation": r"\bуправляющ\w*",
-    "appraiser_valuation": r"\bоценщик\w*",
-    "contract_price": r"\bдоговор\w*",
-    "paid_amount": r"\b(?:оплачен\w*|оплат\w*|погаш\w*|уплачен\w*)",
-    "included_amount": r"\b(?:включ\w*|признанн\w*|требовани\w* (?:кредиторов )?(?:по |в |согласно )?реестр\w*)",
-    "obligation_amount": r"\b(?:размер|сумма)\s+(?:текущ\w+\s+)?обязательств\w*",
-    "unpaid_balance": r"\b(?:непогаш\w*|остат\w*|неоплачен\w*)",
+    "manager_valuation": r"\b(?:управляющ(?!ему\b)\w*|(?:оценка|стоимость по оценке) фу\b)",
+    "appraiser_valuation": r"\b(?:оценщик(?!у\b)\w*|независимая оценка\b)",
+    "contract_price": r"\b(?:договор\w*|цена (?:реализации|продажи)\b)",
+    "paid_amount": r"\b(?:оплачен\w*|оплат\w*|погаш\w*|уплачен\w*|фактически поступило\b)",
+    "included_amount": (r"\b(?:включ\w*|признанн\w*|требовани\w* (?:кредиторов )?(?:по |в |согласно )?реестр\w*)"
+                        r"|^(?:размер|сумма) (?:требований(?: кредиторов)?|по реестру)(?:,? \(?руб\.?\)?)?$"),
+    "obligation_amount": r"\b(?:размер|сумма)\s+(?:(?:текущ\w+\s+)?обязательств\w*|текущ\w+ платеж\w*)",
+    "unpaid_balance": r"\b(?:непогаш\w*|остат\w*|неоплачен\w*|осталось (?:погасить|оплатить)\b)",
 }
 
 
@@ -368,7 +398,7 @@ def _money_retry_targets(report: FinancialManagerReport, page_count: int) -> lis
 # adjacent cells, and a substring search would drop a leading sign or thousands.
 _PRINTED_MONEY = re.compile(
     r"(?<![\d.,])(?P<number>[+-]? *(?:[0-9]{1,3}(?:[ .][0-9]{3})+|[0-9]+)(?:[.,][0-9]{1,2})?)"
-    r"(?!\d|[.,]\d)(?: *(?:руб(?:лей|ля|ль)?\.?|₽))?"
+    rf"(?!\d|[.,]\d)(?: *{_RUBLES}(?P<kopecks> *\d{{1,2}} *{_KOPECKS})?)?"
 )
 
 
@@ -378,7 +408,7 @@ def _printed_amounts(text: str) -> set[str]:
     return {
         token.replace(" ", "")
         for match in _PRINTED_MONEY.finditer(text)
-        for token in (match.group(), match["number"])
+        for token in ((match.group(),) if match["kopecks"] else (match.group(), match["number"]))
     }
 
 
@@ -685,16 +715,26 @@ _DECLARATION_SUBJECTS = {
 }
 
 
+_REPORT_PERIOD = (
+    r"(?:за отчетный период|в отчетном периоде|(?:по состоянию )?на "
+    r"(?:дату (?:составления )?отчета|\d{1,2}[./-]\d{1,2}[./-]\d{4}(?: года)?))"
+)
+_CLAUSE_BREAK = r"[!?;]|\.(?!\d)"
+
+
 def _declared_empty(name: str, quote: str, page: str | None) -> bool:
     # Only an explicit declaration counts. "Payments settled, no balance" reports payments.
     subject = _DECLARATION_SUBJECTS[name]
     separator = r"(?: +| *[:-] *)"
-    declaration = rf"(?:{subject}{separator}{_ABSENCE}|{_ABSENCE}{separator}{subject})"
-    for clause in re.split(r"[.!?;]", quote):
+    separator = rf"(?: {_REPORT_PERIOD})?{separator}"
+    core = rf"(?:{subject}{separator}{_ABSENCE}|{_ABSENCE}{separator}{subject})"
+    declaration = rf"(?:{_REPORT_PERIOD}[:,]? )?{core}(?: {_REPORT_PERIOD})?"
+    for clause in re.split(_CLAUSE_BREAK, quote):
         if re.fullmatch(declaration, clause.strip()):
             # Keep wrapped qualifiers with the sentence. A preceding numeric table row may end at a newline.
             return page is None or (_contains_quote(_normalize(page), quote) and any(
-                _normalize(part) == clause.strip() for part in re.split(r"[.!?;]|\r?\n[ \t]*\r?\n|(?<=\d[.,]\d\d)[ \t]*[\r\n]+", page)
+                _normalize(part) == clause.strip()
+                for part in re.split(_CLAUSE_BREAK + r"|\r?\n[ \t]*\r?\n|(?<=\d[.,]\d\d)[ \t]*[\r\n]+", page)
             ))
     return False
 

@@ -19,7 +19,10 @@ from ocr_platform.services.court_field_rules import FIELD_RULES
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
 from ocr_platform.services.court_field_format import normalize_court_value
 from ocr_platform.services.court_decision_sections import MOTIVATING_HEADING, alternative_motivation_span
-from ocr_platform.services.court_regex_resolutive_part_date import extract_resolutive_part_date_candidates
+from ocr_platform.services.court_regex_resolutive_part_date import (
+    announcement_in_quote,
+    extract_resolutive_part_date_candidates,
+)
 from ocr_platform.services.court_regex_next_session_date import extract_next_session_date_candidates
 from ocr_platform.services.model_json import recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
@@ -181,7 +184,11 @@ def _field_output(name: str, raw: Any, text: str, *, confirmed=False) -> dict:
     output["value"] = value
     if name == "resolutive_part_date" and value is not None and not confirmed:
         source = extract_resolutive_part_date_candidates(text)
-        if source.selected is None or source.selected.value != value:
+        supported = (source.selected is not None and source.selected.value == value) or (
+            source.problem == "no_explicit_resolutive_date"
+            and announcement_in_quote(text, value, _source_matches(item.evidence or "", text))
+        )
+        if not supported:
             raise ValueError("Отдельная дата резолютивной части не подтверждена; дату полного акта не подставлять")
     if name == "early_report_deadline" and value is not None and not confirmed:
         from ocr_platform.services.court_regex_report_deadline import extract_report_deadline_candidates

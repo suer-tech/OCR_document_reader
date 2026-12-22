@@ -125,7 +125,7 @@ def extract_early_report_required(text: str) -> EarlyReportCandidate:
         if right - left > 6000:
             continue
         clause = operative[left:right]
-        if re.search(r"\bк\s+назначенной\s+(?:выше\s+)?дате\b", clause, re.I) and _SUBMIT.search(clause):
+        if re.search(r"\b(?:к|до)\s+назначенной\s+(?:выше\s+)?дат[еы]\b", clause, re.IGNORECASE) and _SUBMIT.search(clause):
             from .court_regex_report_deadline import resolve_report_date_reference
 
             if resolve_report_date_reference(text, appointed=True) is None:
