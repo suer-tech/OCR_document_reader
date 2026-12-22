@@ -51,7 +51,9 @@ OTHER = re.compile(
     r"\b(?:" + NON_APPLICANT + r"|управляющ(?:ий|его|ему|им|ая(?!\s+компания))|в лице|по доверенности)\b", re.I
 )
 COMPANY = re.compile(r"^(?:ооо|ао|пао|нао|пко|банк|фгку|фгбу|мку|муп|гуп|фгуп|фку|публичное акционерное общество)\b")
-PERSON = re.compile(r"(?:ип )?[а-я-]+ [а-я-]+ [а-я-]+")
+PERSON = re.compile(r"[а-я-]+ [а-я-]+ [а-я-]+")
+_HEADER_PERSON = re.compile(r"[а-я]+(?:-[а-я]+)*(?: [а-я]+(?:-[а-я]+)*){1,3}")
+_NAME_END = re.compile(r"^\s*(?:$|[,;:]|\b(?:инн|огрнип|адрес|дело|дата|место|телефон)\b)")
 # The record ends at another subject. Only accept numbers next to a label.
 REQUISITES = re.compile(r"\b(инн(?:\s*/\s*кпп)?|огрнип|огрн)[\W_]*(?:n[\W_]*)?([0-9]{10,15})(?!\w)")
 
@@ -354,7 +356,7 @@ def safe_directory_name(name: str) -> bool:
 
 
 def _safe_subject(name: str, key: str, personal: bool) -> bool:
-    return safe_directory_name(name) and (bool(PERSON.fullmatch(key)) if personal else not _mixed_name(name))
+    return safe_directory_name(name) and (bool(PERSON.fullmatch(key.removeprefix("ип "))) if personal else not _mixed_name(name))
 
 
 def _confirmed_subject(name: str) -> str | None:
@@ -425,8 +427,13 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
     # Send only a single name. Reject extra parties, identifiers and contact
     # details even when the model includes them verbatim from the document.
     safe_name = _safe_subject(" ".join(query.split()) if records else query, key, personal)
+    # A complete two- or four-part name is evidence in its own right. Do not
+    # relax the separate constraints on transmitting names to the directory.
+    printed_name = (records and personal and not safe_name and _HEADER_PERSON.fullmatch(key.removeprefix("ип "))
+                    and safe_directory_name(name) and not re.search(r"\b(?:и|или|либо|совместно с)\b", key)
+                    and all(_NAME_END.match(record) for record in records))
     normalized = False
-    if not records or not safe_name:
+    if not records or not (safe_name or printed_name):
         reason = "Кредитор не подтверждён в шапке заявления. Требуется сверка."
         review = field_review.current.get()
         if not review or "creditor" not in review.proposals:
@@ -459,6 +466,9 @@ async def verify_creditor(text: str, fields: dict, *, verification: dict | None 
         _review(inn_field, "В заявлении противоречивые реквизиты кредитора.")
         return
     printed = inn_field["value"] if resolved else next(iter(inns), None)
+    if printed_name and not printed:
+        _review(inn_field, "Имя указано в шапке. Для сверки ИНН недостаточно реквизитов.")
+        return
     # Search by the document name if no labelled INN was found. Results are
     # candidates only. A matching personal name cannot prove identity.
     directory_key = _key(query)

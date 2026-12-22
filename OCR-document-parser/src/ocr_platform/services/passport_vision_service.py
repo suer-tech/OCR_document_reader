@@ -153,8 +153,12 @@ def _document_images(storage_path: str) -> list[dict]:
     return parts
 
 
+def _model_fields(profile: dict[str, Any]) -> dict:
+    return {name: cfg for name, cfg in profile["fields"].items() if name != "post_index"}
+
+
 def _prompt(profile: dict[str, Any], *, from_text: bool = False) -> str:
-    fields = profile["fields"]
+    fields = _model_fields(profile)
     page_kind = (
         "MAIN SPREAD: personal data and issuing authority"
         if profile["profile_id"] == "passport_main"
@@ -165,8 +169,6 @@ def _prompt(profile: dict[str, Any], *, from_text: bool = False) -> str:
     instructions = []
     for name, config in fields.items():
         instruction = config.get("prompt_instruction", "")
-        if name == "post_index":
-            instruction = "Return null. Postal index will be verified by application code, never guess it."
         instructions.append(f"{name}: {instruction}")
     shape = {name: None for name in fields}
     shape["raw_text"] = ""
@@ -204,7 +206,9 @@ def _prompt(profile: dict[str, Any], *, from_text: bool = False) -> str:
 
 def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = False, model: str = "") -> dict:
     data = parse_model_json(content, model)
-    expected = set(profile["fields"]) | {"raw_text"}
+    expected = set(_model_fields(profile)) | {"raw_text"}
+    if isinstance(data, dict) and "post_index" in profile["fields"]:
+        data.pop("post_index", None)  # Ignore legacy replies, even if they contain a guessed index.
     if not isinstance(data, dict) or set(data) != expected:
         raise ValueError("Passport vision returned unexpected or missing fields")
     raw_text = data.pop("raw_text")
@@ -221,10 +225,10 @@ def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = Fa
         original_value = value
         if value is not None:
             value = _normalize_passport_value(name, value)
-        if name in {"passport_series", "passport_number", "department_code", "post_index"} and value:
+        if name in {"passport_series", "passport_number", "department_code"} and value:
             value = re.sub(r"\s+", "", value)
             patterns = {"passport_series": r"[0-9]{4}", "passport_number": r"[0-9]{6}",
-                        "department_code": r"[0-9]{3}-?[0-9]{3}", "post_index": r"[0-9]{6}"}
+                        "department_code": r"[0-9]{3}-?[0-9]{3}"}
             if not re.fullmatch(patterns[name], value):
                 # Keep invalid readings out of the automatic result, without guessing digits.
                 value = None
@@ -248,7 +252,7 @@ def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = Fa
             lines = raw_text.splitlines()
             quote = next((line for line in lines if original.casefold() in line.casefold()),
                          raw_text if len(lines) == 1 else "")
-            if name != "post_index" and field_review.reject(
+            if field_review.reject(
                 name, original, quote, "Значение отклонено проверкой формата паспорта."
             ):
                 results[name]["value"] = original
@@ -342,8 +346,7 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
                 if not (field_review.current.get() and (from_text or transcription.strip())) and (
                     requested_profile is profile or reasons
                 ) and not any(
-                    not empty_value(fields[name]["value"]) for name in requested_profile["fields"]
-                    if name != "post_index"
+                    not empty_value(fields[name]["value"]) for name in _model_fields(requested_profile)
                 ):
                     raise LlmResponseFailure("empty_fields")
                 timeline.model_outcome("passport", failures, model)
@@ -371,8 +374,8 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
         for retry in range(1, MAX_EMPTY_FIELD_RETRIES + 1):
             # post_index is never extracted by this model: the address lookup
             # below owns it. Do not spend model requests on an intentional null.
-            pending = {name for name in required_names(profile["fields"]) if name != "post_index"
-                       and empty_value(results[name]["value"])}
+            pending = {name for name in required_names(_model_fields(profile))
+                       if empty_value(results[name]["value"])}
             pending = await field_review.retryable(
                 pending, document=source_text if from_text else results.get("_raw_text", ""),
             )
@@ -410,7 +413,8 @@ async def extract_passport_fields(storage_path: str, profile: dict[str, Any], *,
                 results["_raw_text"] = "\n\n".join(filter(None, [results["_raw_text"], extra_text]))
     if from_text:
         results["_raw_text"] = source_text
-    if profile["profile_id"] == "passport_registration":
+    if profile["profile_id"] == "passport_registration" and "post_index" in profile["fields"]:
+        results["post_index"] = {"value": None}
         await asyncio.to_thread(_verify_postal_index, results)
         timeline.snapshot("postal_directory", results)
     return recovery.finish(results)

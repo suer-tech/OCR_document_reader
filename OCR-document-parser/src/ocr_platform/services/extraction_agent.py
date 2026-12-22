@@ -8,7 +8,7 @@ import os
 import json
 from pathlib import Path
 from copy import deepcopy
-from typing import Any, ClassVar, Dict, Literal
+from typing import Any, Dict, Literal
 
 from pydantic_ai.exceptions import UsageLimitExceeded
 from ocr_platform.services import field_review
@@ -143,13 +143,6 @@ class _Rtk2Output(BaseModel):
 
 class Rtk2Result(_Rtk2Output):
     """Результат извлечения данных из судебного Определения (профиль rtk2)."""
-
-    local_only_fields: ClassVar[frozenset[str]] = frozenset({"case_number"})
-    case_number: str | None = Field(
-        description="Номер дела (например, 'А29-3258/2026'), либо null"
-    )
-    case_number_confidence: float = Field(ge=0.0, le=1.0)
-    case_number_reasoning: str
 
     decision_date: str | None = Field(
         description="Дата вынесения определения в формате ДД.ММ.ГГГГ, либо null"
@@ -1599,8 +1592,6 @@ async def _run_agent_extraction_impl(
             combined_prompt_parts = []
             for f in combined_fields:
                 f_instruction = fields_config[f].get("prompt_instruction", "")
-                if f not in {"creditor", "creditor_inn", "claims_amount"}:
-                    f_instruction = get_field_instruction(profile_id, f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
             combined_prompt = (
@@ -1723,7 +1714,7 @@ async def _run_agent_extraction_impl(
                         f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text}\n\n"
                         f"CRITICAL WARNING: В предыдущей попытке было получено значение '{clean_val_str}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
                         f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
-                        f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
+                        "Если основание текущего требования не подтверждено, верни null."
                     )
                     # This is clarification of one field, where null is explicitly allowed.
                     if recovery:
@@ -1768,7 +1759,7 @@ async def _run_agent_extraction_impl(
                                     f"Instruction: {grounds_instruction}\n\nDocument Text:\n{text}\n\n"
                                     f"CRITICAL WARNING: В предыдущей попытке ты вернул значение '{g_clean}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
                                     f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
-                                    f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
+                                    "Если основание текущего требования не подтверждено, верни null."
                                 )
                         except (UsageLimitExceeded, ExtractionStopped):
                             raise
@@ -1788,8 +1779,6 @@ async def _run_agent_extraction_impl(
             combined_prompt_parts = []
             for f in tax_combined_fields:
                 f_instruction = fields_config[f].get("prompt_instruction", "")
-                if f not in {"creditor", "creditor_inn", "claims_amount"}:
-                    f_instruction = get_field_instruction(profile_id, f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
             combined_prompt = (
@@ -2577,8 +2566,8 @@ async def _run_agent_extraction_impl(
 
         elif extraction_method in ["llm", "llm_with_tools", "llm_claims_amount"]:
             prompt_instruction = field_def.get("prompt_instruction", "")
-            # The RTK amount instruction and its model schema must change together.
-            if (profile_id, field_name) != ("rtk", "claims_amount"):
+            # Keep RTK evidence rules and the grounds list aligned with local validation.
+            if (profile_id, field_name) not in {("rtk", "claims_amount"), ("rtk", "grounds")}:
                 prompt_instruction = get_field_instruction(profile_id or "", field_name, default=prompt_instruction)
             if profile_id == "rtk3" and field_name == "claims":
                 prompt_instruction += "\n\n" + field_def.get("claimed_amount_instruction", "")
@@ -2943,7 +2932,7 @@ async def _run_agent_extraction_impl(
                                         f"{base_prompt}\n\n"
                                         f"CRITICAL WARNING: В предыдущей попытке ты вернул значение '{clean_val_str}', которое НЕ ЯВЛЯЕТСЯ точным совпадением.\n"
                                         f"Твой ответ должен СТРОГО соответствовать одному из этих значений: {', '.join(VALID_GROUNDS)}.\n"
-                                        f"Если в тексте нет ничего похожего, верни null. Не придумывай свои варианты!"
+                                        "Если основание текущего требования не подтверждено, верни null."
                                     )
                                 else:
                                     # Принудительная проверка - если так и не совпало, возвращаем null

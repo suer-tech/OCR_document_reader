@@ -52,7 +52,15 @@ RD_COMPLETION_ORDER = re.compile(r"\b(?:завершить|заверш[её]н(
 PRIOR_RD_ORDER = re.compile(
     r"\b(?:введ[её]н[аоы]?|вводилась|вв[её]л|проводилась|действовала|продл[её]н[аоы]?)\b", re.IGNORECASE,
 )
-RD_NAME = re.compile(r"\bреструктуризаци\w*\s+долгов\b", re.IGNORECASE)
+RD_NAME = re.compile(
+    r"\b(?:реструктуризаци\w*\s+долгов|процедур\w*\s+реструктуризаци\w*"
+    r"(?=\s*(?:$|[.,;:()]|гражданин\w*|гражданк\w*|должник\w*|в\s+отношении\b|введен\w*|введён\w*)))\b",
+    re.IGNORECASE,
+)
+RD_DEFINITION = re.compile(
+    r"\bреструктуризаци\w*\s+долгов(?:\s+(?:гражданина|должника))?\s*"
+    r'\(\s*(?:далее\s*[-–—:]*\s*)?[«"]?рд[»"]?\s*\)', re.IGNORECASE,
+)
 OPERATIVE_LINE = re.compile(rf"^[ \t]*{_OPERATIVE_HEADING}[ \t]*:[ \t]*", re.IGNORECASE | re.MULTILINE)
 SIGNATURE_LINE = re.compile(r"^[ \t]*(?:судья\b|электронная подпись действительна\b)", re.IGNORECASE | re.MULTILINE)
 TRANSITION_FIELDS = (
@@ -298,14 +306,62 @@ def _invalidate(field: dict, reason: str) -> None:
 def _complete_paragraph(text: str, match: re.Match) -> bool:
     """Check visible paragraph boundaries in the text layer without rewriting the quote."""
     before, after = text[:match.start()], text[match.end():]
-    previous_line = before.rsplit("\n", 1)[-1].strip()
-    starts_paragraph = not before.strip() or bool(re.fullmatch(r"\d+[.)]", previous_line))
-    if not previous_line and before.rstrip().endswith((".", "!", "?", ";", ",", ":")):
-        starts_paragraph = True
-    ends_paragraph = not after.strip() or (
-        match[0].endswith((".", "!", "?", ";")) and bool(re.match(r"[^\S\r\n]*\r?\n+", after))
+    point = r"\d{1,2}[.)](?=\s)"
+    paragraph_break = r"\r?\n[ \t]*\r?\n"
+    starts_paragraph = not before.strip() or bool(
+        re.search(rf"(?:{paragraph_break}|[.!?;,:]\s*\n|(?<!\S){point})\s*$", before)
+        or re.match(point, match[0]) and before[-1].isspace()
+    )
+    ends_paragraph = not after.strip() or bool(
+        re.match(rf"[ \t]*{paragraph_break}|\s+{point}", after)
+        or match[0].endswith((".", "!", "?", ";")) and re.match(r"[^\S\r\n]*\r?\n+", after)
     )
     return starts_paragraph and ends_paragraph
+
+
+_TOTAL_LABEL = re.compile(
+    r"\b(?:общ(?:ая|ей|ую)\s+сумм[аеуы](?:\s+(?:долга|задолженности|требований))?"
+    r"|общ(?:ий|ем)\s+размер[ае]?\s+(?:долга|задолженности|требований)|всего)"
+    r"(?:\s+составля(?:ет|ла))?\s*[-:–—]?\s*$", re.IGNORECASE,
+)
+_EXCEPTION_LABEL = re.compile(
+    r"\b(?:за\s+исключением|сумма\s+исключения|не\s+освобождать|не\s+применять\s+"
+    r"(?:правил\w*\s+об\s+)?освобождени\w*|освобождение\s+не\s+(?:применяется|распространяется))\b",
+    re.IGNORECASE,
+)
+
+
+def _restriction_amount(quote: str, name: str | None, proposed: str | None) -> str | None:
+    amount = money(proposed)
+    if amount is None:
+        return None
+    # Ignore an explicitly labelled document total only when the remaining sum
+    # is attached to the exception. Other competing amounts still go to review.
+    remaining = []
+    start = 0
+    has_total = False
+    for match in RUBLE_AMOUNT.finditer(quote):
+        prefix = quote[start:match.start()]
+        if _TOTAL_LABEL.search(prefix):
+            has_total = True
+        else:
+            remaining.append((prefix, money(match[0])))
+        start = match.end()
+    if {value for _, value in remaining} != {amount}:
+        return None
+    if has_total:
+        prefix = remaining[0][0]
+        marker = _EXCEPTION_LABEL.search(prefix)
+        if len(remaining) != 1 or not marker:
+            return None
+        # A creditor may be named before the label ("ООО …, сумма исключения …").
+        boundary = max(prefix.rfind(";", 0, marker.start()), prefix.rfind(". ", 0, marker.start()))
+        clause = prefix[boundary + 1:]
+        if re.search(r"\b(?:погашено|уплачено|выплачено|вознаграждени\w*)\b", clause, re.IGNORECASE):
+            return None
+        if name and not creditor_value(name, repair_terms(clause), repair_terms(quote)).value:
+            return None
+    return format(amount, ".2f")
 
 
 def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: dict) -> None:
@@ -329,11 +385,9 @@ def _excluded_creditors(items: list[ExcludedCreditor], operative: str, output: d
         if inn and (not re.fullmatch(r"(?:[0-9]{10}|[0-9]{12})", inn) or
                     not re.search(rf"\bИНН\s*[:№]?\s*{inn}(?![0-9])", align_value(matching_quote, inn), re.IGNORECASE)):
             inn = None
-        amount = money(item.amount)
-        cited_amounts = {money(match[0].replace("₽", "руб.")) for match in RUBLE_AMOUNT.finditer(quote)}
         rows.append({
             "creditor_name": name, "creditor_inn": inn,
-            "amount": format(amount, ".2f") if amount is not None and cited_amounts == {amount} else None,
+            "amount": _restriction_amount(quote, item.creditor_name, item.amount),
             "restriction_text": quote, "basis_text": basis_text,
             "basis_act_date": item.basis_act_date if item.basis_act_date and _date_supported(item.basis_act_date, basis_text) else None,
         })
@@ -446,11 +500,14 @@ def _finalize_outcome(fields: dict, evidence: CompletionEvidence, text: str, ope
     completion = fields["completion_result"]
     procedure = fields["completed_procedure_type"]
     if completion["value"] == TRANSITION:
+        def names_restructuring(quote: str) -> bool:
+            return bool(RD_NAME.search(quote) or re.search(r"\bРД\b", quote) and RD_DEFINITION.search(text))
+
         explicit = repair_terms(evidence.explicit_completion_quote)
-        direct = bool(_literal(operative or "", explicit) and RD_NAME.search(explicit)
+        direct = bool(_literal(operative or "", explicit) and names_restructuring(explicit)
                       and RD_COMPLETION_ORDER.search(explicit))
         prior = repair_terms(evidence.prior_restructuring_quote)
-        indirect = bool(_literal(text, prior) and RD_NAME.search(prior) and PRIOR_RD_ORDER.search(prior))
+        indirect = bool(_literal(text, prior) and names_restructuring(prior) and PRIOR_RD_ORDER.search(prior))
         if not (direct or indirect) or procedure["value"] != "restructuring" or fields["next_procedure_type"]["value"] != "realization":
             reason = "Не удалось подтвердить завершение действовавшей реструктуризации при введении реализации имущества."
             _invalidate(fields["document_is_completion_act"], reason)
@@ -496,7 +553,8 @@ def build_fields(evidence: CompletionEvidence, text: str, model: str, *,
                 continue
             if info.get("validation_issue") and empty_value(info["value"]):
                 fact = getattr(evidence, name)
-                review.reject(name, raw, fact.quote, info.pop("validation_issue"))
+                quote = info["evidence"] if name in VERBATIM_FIELDS else fact.quote
+                review.reject(name, raw, quote, info.pop("validation_issue"))
                 info["value"] = raw
                 if fact.review_reason and fact.review_reason.strip():
                     info["validation_issue"] = fact.review_reason.strip()

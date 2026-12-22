@@ -286,8 +286,11 @@ async def test_registration_verifies_index_without_another_model_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("page_type,profile_id", [(None,"passport_main"),("registration","passport_registration")])
-@pytest.mark.parametrize("response_kind", ["success", "invalid", "empty", "http_error", "render_error", "text", "docx", "doc"])
+@pytest.mark.parametrize("page_type,profile_id,response_kind", [
+    *((page, profile, kind) for kind in ("success", "invalid", "empty", "http_error", "render_error", "text", "docx", "doc")
+      for page, profile in ((None, "passport_main"), ("registration", "passport_registration"))),
+    ("registration", "passport_registration", "filled"),
+])
 async def test_worker_routes_passport_input_and_saves_results(
     picture, transport, monkeypatch, page_type, profile_id, response_kind, presence_yes
 ):
@@ -349,6 +352,10 @@ async def test_worker_routes_passport_input_and_saves_results(
     model_text = "" if response_kind == "empty" else "ТЕСТОВ 03 06 001234"
     expected_text = source_text if from_text else model_text
     respond("broken JSON" if response_kind == "invalid" else answer(profile, raw_text=model_text))
+    if response_kind == "filled":
+        values = passport_values()
+        values["registration_address"] = "Тестовая область, г. Тестовый, ул. Синтетическая, д. 17А"
+        respond({"raw_text": model_text, **{k: values[k] for k in profile["fields"] if k != "post_index"}})
     typed_null = response_kind == "success" or from_text
     required = {key for key, spec in profile["fields"].items() if spec["required"]}
     if typed_null:
@@ -375,6 +382,17 @@ async def test_worker_routes_passport_input_and_saves_results(
         engine.dispose()
         return
     await run_processor._process_pipeline_run_impl("run")
+    if response_kind == "filled":
+        webhook.assert_awaited_once()
+        payload = webhook.await_args.args[1]
+        assert payload["status"] == "done"
+        with get_session() as session:
+            score = session.scalar(select(models.QualityScore))
+            assert score.semantic_score == pytest.approx(4 / 5)
+            assert score.overall_score == pytest.approx(0.8)
+        assert payload["human_review_required"] is False
+        engine.dispose()
+        return
     if from_text:
         ocr.assert_called_once()
         for call in client.post.await_args_list:

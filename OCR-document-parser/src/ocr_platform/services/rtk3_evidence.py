@@ -12,6 +12,7 @@ import json
 import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from itertools import pairwise
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
@@ -190,7 +191,7 @@ OPERATIVE = re.compile(r"\bо\s*п\s*р\s*е\s*д\s*[еи]\s*л\s*и\s*л[аи]?
 
 def ordinary_admission_without_pledge(quote: str, decision: str, text: str) -> bool:
     """Validate Argon's 'no' for an ordinary final admission in a complete ruling."""
-    if not quoted(quote, decision) or not quoted(decision, text):
+    if not quoted(decision, text) or not (quoted(quote, decision) or quoted(decision, quote)):
         return False
     source = compact(text)
     if re.search(r"залог|ипотек|закладн", source):
@@ -206,7 +207,10 @@ def ordinary_admission_without_pledge(quote: str, decision: str, text: str) -> b
         return False
     order = text[markers[-1].end():].casefold()
     found = re.search(literal_pattern(citation), order)
-    return bool(found and re.search(r"\bобжалован\w*\b|\bсудья\b|электронная подпись", order[found.end():]))
+    if not found:
+        return False
+    return bool(re.search(r"\b(?:включить|признать|установить)\b.*?(?:\bобжалован\w*\b|\bсудья\b|электронная подпись)",
+                          order[found.start():], re.DOTALL))
 
 
 SEPARATE_SANCTIONS = re.compile(
@@ -503,12 +507,19 @@ def single_contract_salary_evidence(quote: str, grounds: Fact | None, text: str)
     """Bind an Argon non-wage decision to the sole claim's documented contract."""
     if not grounds or grounds.value not in {"Кредитный договор", "Договор займа"}:
         return False
-    if not quoted(quote, grounds.quote) or not quoted(grounds.quote, text):
+    if not quoted(quote, text) or not quoted(grounds.quote, text):
         return False
     if requisites.explicit_ground_category(quote) != grounds.value or re.search(
             r"зарплат|заработн\w*\s+плат|выходн\w*\s+пособ|оплат\w*\s+труда", text, re.I):
         return False
     contracts = requisites.contract_numbers(quote)
+    if not quoted(quote, grounds.quote):
+        if (contracts.keys() != requisites.contract_numbers(grounds.quote).keys()
+                or requisites.explicit_ground_category(grounds.quote) != grounds.value):
+            return False
+        cited, basis = requisites.dates(quote), requisites.dates(grounds.quote)
+        if cited and basis and {d for d, _ in cited} != {d for d, _ in basis}:
+            return False
     return len(contracts) == 1 and contracts.keys() == requisites.contract_numbers(text).keys()
 
 
@@ -556,8 +567,14 @@ def queue_supported(claim: ClaimEvidence, text: str, decision: str, *, allow_sha
         queues = {value for marker, value in _queue_markers(decision)
                   if start <= marker.start() and marker.end() <= start + len(quote)}
         if claim.priority_queue.value == "Иное":
+            if re.search(r"\b(?:вне очереди|в (?:ином|особом|другом) порядке|внеочередн\w* порядке)\b", quote):
+                return bool(not queue_candidates(quote) and (
+                    not queue_candidates(decision) or AMOUNTS.search(quote)
+                    and all(quoted(item.quote, quote) for item in claim.components)
+                    and (not claim.included_total.value or amount_supported(claim.included_total.value, quote))
+                    and (claim.components or claim.included_total.value)))
             return bool(not queue_candidates(decision) and re.search(
-                r"\b(?:отдельно|вне\s+очереди|в\s+особом\s+порядке|(?:пункт\w*|п\.)\s*3\s*(?:стать\w*|ст\.)\s*137)\b",
+                r"\b(?:отдельно|(?:пункт\w*|п\.)\s*3\s*(?:стать\w*|ст\.)\s*137)\b",
                 quote, re.I,
             ))
         return queues == {claim.priority_queue.value}
@@ -654,7 +671,8 @@ def normalize_case(value: str | None) -> tuple[str | None, str | None]:
     value = re.sub("[–—−]", "-", value)
     value = value.replace('«', '').replace('»', '').replace('"', '')
     m = re.fullmatch(r"А([0-9]{1,3})-([0-9]+)(-[0-9]+)?/([0-9]{4}|[0-9]{2})"
-                     r"((?:(?:[-/][0-9]+)|(?:[-/]?(?:тр\.?[0-9]+|УТ|Б|Ф)))*)", value, re.IGNORECASE)
+                     r"((?:(?:[-/][0-9]+)|(?:[-/]?(?:тр\.?[0-9]+|УТ|Б|Ф)))*(?:\([0-9]+(?:-[0-9]+)*\))?)",
+                     value, re.IGNORECASE)
     if not m:
         return None, None
     year = m[4]
@@ -674,6 +692,7 @@ def source_case(text: str) -> tuple[str | None, str | None, str]:
     # Match only the number, so two labels on a single heading line remain ambiguous.
     token = (r"[АAаa]\s*[0-9]{1,3}\s*[-–—−]\s*[0-9]+(?:\s*-\s*[0-9]+)?\s*/\s*[0-9]{2,4}"
              r"(?:(?:[^\S\n]*[-/][^\S\n]*[0-9]+)|(?:[^\S\n]*[-/]?[^\S\n]*(?:тр\.?[0-9]+|УТ|Б|[«\"]?Ф[»\"]?)(?![а-яё])))*")
+    token += r"(?:[^\S\n]*\([0-9]+(?:-[0-9]+)*\))?"
     for match in re.finditer(case_label + f"({token})", heading, re.I):
         document, main = normalize_case(match[1])
         if document:
@@ -756,7 +775,7 @@ def included_contract_cost(item: Component, breakdown: str) -> bool:
         return False
     # A model may quote the whole list for one item. Bind the amount and
     # its cost label to the same clause, without splitting decimal commas.
-    clauses = [part for part in re.split(r"[,;:](?!\d)", quote)
+    clauses = [part for part in re.split(r"[,;](?!\d)|:(?!\s*\d)", quote)
                if re.search(r"пошлин|(?:доп\.|дополнительн\w*)\s*услуг", part)
                and amount_supported(item.amount, part)]
     if len(clauses) != 1:
@@ -765,7 +784,7 @@ def included_contract_cost(item: Component, breakdown: str) -> bool:
     before = source[:start]
     heading = list(re.finditer(
         r"(?:по\s+(?:кредитному\s+)?договору|по\s+задолженности|в\s+(?:сумме|размере))\b.{0,180}?"
-        r"(?:в\s+том\s+числе|из\s+котор(?:ой|ых))", before))
+        r"(?:в\s+том\s+числе|из\s+(?:них|котор(?:ой|ых)))", before))
     if not heading:
         return False
     fee_label = re.search(r"пошлин", clauses[0])
@@ -790,7 +809,7 @@ def included_contract_cost(item: Component, breakdown: str) -> bool:
 
 def joint_contract_numbers(claims: list[ClaimEvidence], act: AwardSource) -> list[str]:
     """Bind bare № references to a single list, never to another order or a case number."""
-    from ocr_platform.services.rtk3_regex_candidates import BASIS_DATE, BASIS_LIST_SEPARATOR
+    from ocr_platform.services.rtk3_regex_candidates import BASIS_DATE, BASIS_DATE_LITERAL, BASIS_LIST_SEPARATOR
 
     if len(claims) < 2:
         return []
@@ -800,8 +819,8 @@ def joint_contract_numbers(claims: list[ClaimEvidence], act: AwardSource) -> lis
     ):
         return []
     number = r"№\s*([\w/-]+(?:\.[\w/-]+)*)"
-    reference = rf"(?:{BASIS_DATE})?\s*{number}(?:{BASIS_DATE})?"
-    heading = r"\bдоговор\w*(?:\s*:)?"
+    reference = rf"(?:{BASIS_DATE})?\s*{number}(?:\s+(?:от\s+)?{BASIS_DATE_LITERAL})?"
+    heading = r"\bдоговор\w*(?:\s+о выпуске и обслуживании кредитн\w* карт\w*)?(?:\s*:)?"
     separator = rf"{BASIS_LIST_SEPARATOR.pattern}(?:(?:по\s+)?(?:кредитн\w*\s+)?{heading})?"
     # Read through the end of the actual list, even when the quote stops at the second contract.
     start = act.admitted.index(decision, act.operative)
@@ -809,7 +828,9 @@ def joint_contract_numbers(claims: list[ClaimEvidence], act: AwardSource) -> lis
     if not group or group.end() > len(decision):
         return []
     listed = re.findall(number, group[0])
-    if len(listed) != len(claims) or len(set(listed)) != len(listed) or decision.count("№") != len(listed):
+    # The same command may cite the bankruptcy statute after the contract list.
+    references = re.sub(r"\bзакона(?: от \d{2}\.\d{2}\.\d{4})? № ?127- ?фз\b", "", decision)
+    if len(listed) != len(claims) or len(set(listed)) != len(listed) or references.count("№") != len(listed):
         return []
     numbers = []
     for claim in claims:
@@ -818,6 +839,114 @@ def joint_contract_numbers(claims: list[ClaimEvidence], act: AwardSource) -> lis
             return []
         numbers.append(refs[0])
     return numbers if {n.casefold() for n in numbers} == set(listed) else []
+
+
+_JOINT_COMPONENT = re.compile(
+    rf"(?P<amount>{AMOUNT})\s*(?:[-–—]\s*)?(?:просроченн\w* )?"
+    r"(?:(?P<principal>основн\w* долг\w*)|процент\w*(?: на просроченн\w* основн\w* долг\w*)?|"
+    r"неустойк\w*(?: за (?:просроченн\w* )?(?:основн\w* долг\w*|процент\w*))?|пен[ияеь]|штраф\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def joint_component_sum(quote: str) -> Decimal | None:
+    """Require one contiguous list with each price labelled once and no unclassified amount."""
+    source = joint_debt_order(compact(quote))
+    parts = list(_JOINT_COMPONENT.finditer(source))
+    if (len(parts) < 2 or not any(item["principal"] for item in parts)
+            or re.search(r"остаток|за вычетом|не установле|не определ|не указан|комисси|расход|пошлин", source)
+            or [item["amount"] for item in parts] != AMOUNTS.findall(source)
+            or any(not re.fullmatch(r"\s*[,;]?\s*(?:и\s+)?", source[a.end():b.start()])
+                   for a, b in pairwise(parts))):
+        return None
+    amounts = [rtk3_money(item["amount"]) for item in parts]
+    return sum(amounts) if all(amounts) else None
+
+
+_DUTY_LABEL = r"(?:(?:судебные )?расходы по (?:уплате|оплате) )?(?:государственн\w* пошлин\w*|госпошлин\w*)"
+_DUTY_PAYER = r"с (?:должника|[а-яё-]+ [а-яё-]+ [а-яё-]+(?= в пользу ))"
+_DUTY_PAYEE = (
+    r'в (?:доход (?:федерального )?бюджета|пользу (?:кредитора|заявителя|'
+    r'(?:ооо|пао|ао|нао|банк) (?:[«"][^»";\d]{1,120}[»"]|[а-яё-]+)))'
+)
+# A currency abbreviation is not a sentence boundary by itself. Require a
+# complete recovery, including its parties, before ignoring that one amount.
+_BANKRUPTCY_LAW = (
+    r"(?: федерального закона(?: от \d{2}\.\d{2}\.\d{4})?(?: № ?127- ?фз)?"
+    r'(?: [«"]о несостоятельности \(банкротстве\)[»"])?)?'
+)
+_ASSIGNED_DUTY = re.compile(
+    rf"(?<=\.) судебные расходы по уплате государственной пошлины в размере {AMOUNT} "
+    rf"подлежат отнесению на должника и удовлетворению в порядке, предусмотренном пунктом 3 статьи 137{_BANKRUPTCY_LAW}"
+    r"\.?(?=$| заявление о составлении мотивированного определения\b)"
+)
+
+
+def joint_debt_order(order: str, *, after: int = 0) -> str:
+    """The model may include the separate article 137 cost order in the same quote."""
+    charge = _ASSIGNED_DUTY.search(order, after)
+    if charge and order.count("пошлин") == 1:
+        return order[:charge.start()] + order[charge.end():]
+    return order
+
+
+SEPARATE_RECOVERY = re.compile(
+    r"(?:[.;]|(?<=[.;]))"
+    rf"(?: в соответствии с пунктом 3 статьи 137{_BANKRUPTCY_LAW}"
+    r" требования (?:в части неустойки|об установлении штрафных санкций) учесть отдельно в реестре"
+    r"(?: требований кредиторов, как подлежащие удовлетворению)? после погашения основной суммы"
+    r" задолженности(?: и причитающихся процентов)?\.)?"
+    r"\s+(?:\d{1,2}[.)] )?"
+    rf"(?:(?P<active>взыскать) (?:{_DUTY_PAYER} )?(?P<payee>{_DUTY_PAYEE} )?)?"
+    rf"(?:{_DUTY_LABEL} (?:в (?:размере|сумме) )?{AMOUNTS.pattern}|{AMOUNTS.pattern} (?:[-–—] )?{_DUTY_LABEL})"
+    rf"(?(active)|,? подлежащ\w* взысканию(?: {_DUTY_PAYER})?)(?(payee)|(?: {_DUTY_PAYEE})?)"
+    r"(?:, учитываются в реестре(?: требований кредиторов)? (?:согласно|применительно к) пункту 3 статьи 137"
+    rf"{_BANKRUPTCY_LAW})?"
+    r"(?=\.?$|(?:\.|(?<=\.)) (?:определение (?:может быть обжаловано|подлежит немедленному исполнению)"
+    r"|заявление о составлении мотивированного определения)\b)"
+)
+
+
+# A joint award legitimately lacks a per-contract breakdown. Only a note
+# describing that fact alone is informational. Keep all other uncertainties.
+_ALLOCATION_NOTE = re.compile(
+    r"(?:суммы по договорам не (?:выделены|распределены)|"
+    r"(?:(?:включена )?единая сумма|суд включил общую сумму задолженности)"
+    rf"(?: (?P<net>{AMOUNT}))?(?: и государственную пошлину (?P<fee>{AMOUNT}))?"
+    r"(?: по (?:двум )?(?:кредитным )?договорам)? без (?:разбивки|распределения)"
+    r"(?: между ними| по (?:кредитным )?договорам)?)"
+    rf"(?:\. государственная пошлина (?P<separate>{AMOUNT}) учтена отдельно|"
+    rf", а также отдельно учтена государственная пошлина (?P<expense>{AMOUNT}) без разбивки по договорам)?\.?"
+)
+
+
+def _allocation_note(note: str, total: Fact | None, act: AwardSource, order: str = "") -> bool:
+    if total is None:
+        note = compact(note)
+        if note == "суммы по договорам не выделены.":
+            return True
+        # With a calculated total the model can describe both missing
+        # allocation and missing printed total. Retain any other concern.
+        if not joint_component_sum(order):
+            return False
+        amounts = [money(m[0]) for m in AMOUNTS.finditer(note)]
+        if amounts and amounts != [money(m[0]) for m in AMOUNTS.finditer(act.admitted, act.operative)]:
+            return False
+        summary = re.sub(rf" \({AMOUNT}(?: и {AMOUNT})*\)", "", note)
+        summary = re.sub(r" \(№[^()]+\)", lambda m: "" if m[0][2:-1] in order else m[0], summary)
+        return bool(re.fullmatch(
+            r"суд включил общие суммы (?:задолженности|основного долга, процентов, неустоек)"
+            r" и государственной пошлины по \w+ договорам без (?:разбивки|распределения сумм)"
+            r" между (?:ними|договорами)(?:; общий итог судом не напечатан| и без указания общего напечатанного итога)\.?",
+            summary,
+        ))
+    match = _ALLOCATION_NOTE.fullmatch(compact(note))
+    if not match or not total or (match["net"] and money(match["net"]) != rtk3_money(total.value)):
+        return False
+    fees = [match[key] for key in ("fee", "separate", "expense") if match[key]]
+    return not fees or (len(fees) == 1
+                        and (recovery := SEPARATE_RECOVERY.search(act.admitted, act.operative)) is not None
+                        and [money(m[0]) for m in AMOUNTS.finditer(recovery[0])] == [money(fees[0])])
 
 
 def build_fields(
@@ -846,7 +975,9 @@ def build_fields(
     document, main = normalize_case(header.value if header else None)
     # The normalized header value must correspond to a number in its quote.
     if header:
-        candidates = re.findall(r"[АAаa]\s*[0-9]{1,3}\s*[-–—−]\s*[0-9]+(?:\s*-\s*[0-9]+)?\s*/\s*[0-9]{2,4}(?:\s*/\s*тр\.?\s*[0-9]+)?", header.quote, re.IGNORECASE)
+        candidates = re.findall(r"[АAаa]\s*[0-9]{1,3}\s*[-–—−]\s*[0-9]+(?:\s*-\s*[0-9]+)?\s*/\s*[0-9]{2,4}"
+                                r"(?:\s*/\s*тр\.?\s*[0-9]+)?(?:[^\S\n]*\([0-9]+(?:-[0-9]+)*\))?",
+                                header.quote, re.IGNORECASE)
         if document not in [normalize_case(c)[0] for c in candidates]:
             document, main = None, None
     recovered_document, recovered_main, recovered_quote = source_case(text) if recover_from_source else (None, None, "")
@@ -935,13 +1066,15 @@ def build_fields(
         return True
 
     incomplete_layout = False
-    if not evidence.claims_complete or evidence.uncertainty:
+    act = AwardSource(text)
+    joint = joint_contract_numbers(evidence.claims, act) if not recover_from_source else []
+    joint_order = compact(evidence.claims[0].decision_quote) if joint else ""
+    if not evidence.claims_complete or (evidence.uncertainty and not (
+            joint and _allocation_note(evidence.uncertainty, document_total, act, joint_order))):
         problems.append(evidence.uncertainty or "Не подтверждена полнота требований.")
     seen_amounts: set[int] = set()
     row_totals: set[int] = set()
     seen_orders: dict[int, list[tuple[str | None, str | None]]] = {}
-    act = AwardSource(text)
-    joint = joint_contract_numbers(evidence.claims, act) if not recover_from_source else []
     for claim_index, claim in enumerate(evidence.claims):
         layout_issue = ""
         contracts = requisites.contract_numbers(claim.decision_quote)
@@ -1009,7 +1142,7 @@ def build_fields(
             dispute("is_salary_or_severance", claim.is_salary_or_severance, claim.salary_quote, layout_issue)
         prior_claims.append((contract, queue))
         complete = claim.components_complete and (bool(claim.components) or claim.principal_by_remainder)
-        if not complete:
+        if not complete and not joint:
             problems.append("Не подтверждена полнота денежных компонентов.")
         breakdown = "" if joint else claim.breakdown_quote
         if (breakdown and not scoped_breakdown and claim.components
@@ -1029,7 +1162,7 @@ def build_fields(
                     problems.append("Разбивка не связана с итоговой включённой суммой.")
                     breakdown = ""
             ledger_reasons.append("Разбивка включённого требования: " + breakdown)
-        if claim.uncertainty:
+        if claim.uncertainty and not (joint and _allocation_note(claim.uncertainty, document_total, act, joint_order)):
             # Preserve independently supported arithmetic while still requiring
             # review of the model's advisory/semantic uncertainty.
             problems.append(claim.uncertainty)
@@ -1167,19 +1300,21 @@ def build_fields(
         pledge_problems = []
         if scoped_breakdown and pledge != "unknown" and not (
                 quoted(claim.pledge_quote, claim.breakdown_quote)
-                or requisites.contract_numbers(claim.pledge_quote).keys() == contracts.keys()):
+                or requisites.contract_numbers(claim.pledge_quote).keys() == contracts.keys()
+                or pledge == "no" and evidence.claims_complete and ordinary_admission_without_pledge(
+                    claim.pledge_quote, claim.decision_quote, text)):
             pledge_problems.append("Не подтверждена связь залогового решения с конкретным договором.")
         if pledge in {"yes", "separated"} and not quoted(claim.pledge_quote, claim.decision_quote):
             pledge_problems.append("Залоговый статус не подтверждён окончательным решением.")
-        if pledge == "yes" and (not re.search(r"залог", claim.pledge_quote, re.IGNORECASE)
+        if pledge == "yes" and (not re.search(r"залог|обеспеченн\w*\s+ипотек", claim.pledge_quote, re.IGNORECASE)
                                 or re.search(r"не\s*обеспеч|отлож|отдельн|выдел|прекрат|отказ", claim.pledge_quote, re.IGNORECASE)):
             pledge_problems.append("Цитата не подтверждает включение именно залогового требования.")
         if pledge == "separated" and not re.search(r"отлож|отдельн|выдел", claim.pledge_quote, re.IGNORECASE):
             pledge_problems.append("Не подтверждено отдельное рассмотрение залога.")
-        if pledge == "no" and (not recover_from_source or re.search(r"залог", claim.decision_quote, re.IGNORECASE)):
+        if pledge == "no" and (not recover_from_source or re.search(r"залог|ипотек", claim.decision_quote, re.IGNORECASE)):
             if not (quoted(claim.pledge_quote, claim.decision_quote)
                     and re.search(r"не\s*обеспеч|не являет|отказ", claim.pledge_quote, re.IGNORECASE)
-                    and (recover_from_source or re.search(r"залог", claim.pledge_quote, re.IGNORECASE))
+                    and (recover_from_source or re.search(r"залог|ипотек", claim.pledge_quote, re.IGNORECASE))
                     or evidence.claims_complete and ordinary_admission_without_pledge(
                         claim.pledge_quote, claim.decision_quote, text)):
                 pledge_problems.append("Упоминание залога требует проверки связи с включённым требованием.")

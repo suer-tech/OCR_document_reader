@@ -407,15 +407,15 @@ MONTHS = {"января": 1, "февраля": 2, "марта": 3, "апреля
 MONTHS.update(dict(zip(
     ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"],
     range(1, 13))))
-DATE = re.compile(r"(?<![0-9])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.\s*([0-9]{4})(?![0-9])|"
+DATE = re.compile(r"(?<![0-9])([0-9]{1,2})\s*([./-])\s*([0-9]{1,2})\s*\2\s*([0-9]{4})(?![0-9])|"
                   r"(?<![0-9])(?:[«\"]\s*)?([0-9]{1,2})(?:\s*[»\"])?\s+(" + "|".join(MONTHS) + r")\s+([0-9]{4})(?![0-9])", re.I)
 
 
 def dates(text: str) -> list[tuple[str, str]]:
     found = []
     for match in DATE.finditer(text):
-        day, month, year = (int(match[1]), int(match[2]), int(match[3])) if match[1] else (
-            int(match[4]), MONTHS[match[5].casefold()], int(match[6]))
+        day, month, year = (int(match[1]), int(match[3]), int(match[4])) if match[1] else (
+            int(match[5]), MONTHS[match[6].casefold()], int(match[7]))
         try:
             value = datetime(year, month, day).strftime("%d.%m.%Y")
         except ValueError:
@@ -438,7 +438,7 @@ def ruling_date(text: str) -> Requisite:
     heading = text[:min(stop.start() if stop else len(text), 4000)]
     # An explicitly labelled publication/signature is never the act's heading date.
     heading = re.split(r"Дата\s+(?:публикации|размещения)|Электронная\s+подпись", heading, flags=re.I)[0]
-    heading = re.sub(r"[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{4}\s*(?:г\.?\s*)?№\s*[0-9]+[-–]?[А-Яа-я]*", "", heading)
+    heading = re.sub(r"[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{4}\s*(?:г\.?\s*)?№\s*[0-9]+[-–]?[А-Яа-я]*", "", heading)
     full = re.search(r"(?:изготовлен[оа]?|составлен[оа]?)\s+в\s+полном\s+объ[её]ме\s*[:—–-]?\s*([^\n]{0,80})", heading, re.I)
     if full and len(explicit := dict(dates(full[1]))) == 1:
         value = next(iter(explicit))
@@ -447,7 +447,7 @@ def ruling_date(text: str) -> Requisite:
     # "изготовлено в полном объеме" next to the current motivated ruling date.
     heading_without_pronouncement = re.sub(
         r"резолютивн\w*\s+часть\s+(?:определения\s+)?объявлен[ао]?\s+"
-        r"(?:[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{4}|[0-9]{1,2}\s+[а-яё]+\s+[0-9]{4})(?:\s+года)?",
+        r"(?:[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{4}|[0-9]{1,2}\s+[а-яё]+\s+[0-9]{4})(?:\s+года)?",
         "", heading, flags=re.I)
     candidates = dict(dates(heading_without_pronouncement))
     if len(candidates) == 1:
@@ -495,6 +495,7 @@ GROUND_PATTERNS = {
         r"(?:договор\w*\s+(?:(?:потребительск\w*|целев\w*|жилищн\w*)\s+){0,2}(?:микро)?займ\w*|"
         r"договор\w*\s+о\s+предоставлении\s+(?:потребительск\w+\s+)?"
         r"(?:кредит\w*\s*\(\s*займ\w*\s*\)|(?:микро)?займ\w*)|"
+        r"\bвозврат\w*\s+(?:сумм\w*\s+)?(?:микро)?(?:займа|за[её]ма|за[её]м)\b|"
         r"процент\w*\s+за\s+пользование\s+займом)"
     ),
     "Налоговая задолженность": (
@@ -555,6 +556,8 @@ def contract_numbers(quote: str) -> dict[str, str]:
     """Return named contract references with a case-insensitive lookup key."""
     pattern = (
         r"(?:\b(?:кредитн\w*\s+)?договор\w*(?:"
+        r"\s+о\s+выпуске\s+и\s+обслуживании\s+(?:банковск\w*\s+)?кредитн\w*\s+карт\w*\b"
+        r"(?!\s*№?\s*(?:\d{4}[ -]?){3}\d{4}\b)|"
         r"\s+(?:(?:потребительск\w*|целев\w*|жилищн\w*)\s+){0,2}(?:микро)?займ\w*|"
         r"\s+(?:о|на)\s+предоставлени\w*\s+(?:возобновляем\w*\s+)?кредитн\w*\s+лини\w*|"
         r"\s+о\s+предоставлени\w*\s+(?:потребительск\w*\s+)?"

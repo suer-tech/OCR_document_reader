@@ -1,6 +1,8 @@
 """Current-claim evidence and public delivery checks without external providers."""
 import copy
+import json
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -234,6 +236,25 @@ def test_creditor_without_verbatim_evidence_is_not_accepted():
     assert result["creditor_application_date"]["value"] is None
 
 
+def test_federal_tax_name_in_claim_and_filing_quotes():
+    # Anonymized excerpts from the same ruling. The filing omits «России».
+    name = "Федеральная налоговая служба России"
+    claim = ("с заявлением Федеральной налоговой службы России (ИНН …, ОГРН …, …) "
+             "о включении требования в реестр требований кредиторов")
+    filing = ("01.02.2026 Федеральная налоговая служба обратилась в арбитражный суд … с заявлением "
+              "о включении в реестр требований кредиторов должника требования в сумме 102 рубля 02 копейки.")
+    data = {
+        "creditor_name": {"value": name, "evidence_quote": claim},
+        "creditor_application_date": {"value": "01.02.2026", "evidence_quote": filing},
+    }
+    pending = {}
+    guard_contract(f"{claim}\n{filing}", data, pending_dates=pending)
+    assert data["creditor_name"]["value"] == name
+    assert data["creditor_application_date"]["value"] == "01.02.2026"
+    assert not pending
+    assert all("validation_issue" not in info for info in data.values())
+
+
 def test_grounded_creditor_does_not_retain_unsupported_succession_in_reasoning():
     data = fields()
     data["creditor_name"]["reasoning"] = "Другой банк — первоначальный кредитор, требования переданы заявителю."
@@ -248,6 +269,8 @@ async def test_combined_extraction_requests_new_fields_and_guards_stale_remote_p
     profile = load_profile("rtk2")
     data = {}
     for name, value in fields().items():
+        if name == "case_number":
+            continue
         data.update({name: value["value"], name + "_confidence": .95, name + "_reasoning": "Из текста"})
     data.update(creditor_name_quote=FILING, creditor_application_date_quote=FILING,
                 review_required_quote=DUTY, has_text_distortions=False)
@@ -262,6 +285,21 @@ async def test_combined_extraction_requests_new_fields_and_guards_stale_remote_p
     assert result["creditor_application_date"]["value"] == "28.08.2026"
     assert run.await_count == 1
     assert "NEVER calculate" in run.call_args.args[0]
+    assert "<field>_confidence" in run.call_args.args[0]
+
+
+def test_current_schema_requests_only_model_fields():
+    schema = extraction_agent.Rtk2Result.model_json_schema()
+    path = Path(extraction_agent.__file__).parents[1] / "config/pipelines/schemas/rtk2/Rtk2Result.json"
+    assert json.loads(path.read_text(encoding="utf-8")) == schema
+    assert not any(key.startswith("case_number") for key in schema["properties"])
+    profile = load_profile("rtk2")
+    for name in ("decision_date", "debtor_full_name", "procedure_type", "financial_manager_full_name", "hearing_date"):
+        instruction = profile["fields"][name]["prompt_instruction"]
+        keys = {name, name + "_confidence", name + "_reasoning"}
+        assert keys <= set(schema["required"])
+        assert keys == set(extraction_agent._rtk2_retry_type([name]).model_fields)
+        assert "GenericFieldResult" not in instruction and all(key in instruction for key in keys)
 
 
 @pytest.mark.asyncio

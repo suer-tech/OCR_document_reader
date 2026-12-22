@@ -41,6 +41,9 @@ async def run(monkeypatch, tmp_path, body, amounts, printed=None, *, tax=False, 
     monkeypatch.setattr(field_review, "request_decision", judge)
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, text, "rtk")
     assert len(calls) == 1 + int(retry or repeat_partial)
+    prompt = "\n".join(message["content"] for message in calls[0]["messages"] if message["role"] == "user")
+    assert "только текущего требования" in prompt
+    assert "НАИВЫСШИЙ приоритет" not in prompt and "схемы GroundsResult" not in prompt
     for request in calls:
         assert any("document_total" in message["content"] and "components_complete" in message["content"]
                    for message in request["messages"] if message["role"] == "user")
@@ -88,6 +91,51 @@ async def test_unreliable(monkeypatch, tmp_path, case):
                           count=3 if case == "contracts" else 1, complete=case != "partial")
     assert result["human_review_required"]
     assert any(i["field_name"] == "claims_amount" for i in result["validation_issues"])
+
+
+# Anonymized petition excerpts. Preserve the monetary roles and the model's list of components.
+@pytest.mark.parametrize("text,amounts,total", [
+    pytest.param(
+        "в размере 120 руб. из которых: сумма основного долга 100 руб., "
+        "задолженность по процентам 20 руб., судебные расходы в размере 0 руб.",
+        [100, 20], 120, id="zero-expense-omitted",
+    ),
+    pytest.param(
+        "п. 2 ст. 213.8, п. 3 ст. 213.27 Федерального закона от 26.10.2002 № 127-ФЗ … "
+        "о взыскании задолженности в общей сумме 150 руб., из которых: "
+        "- задолженность по просроченному основному долгу – 100 руб. "
+        "- задолженность по просроченным процентам – 20 руб. "
+        "- задолженность по комиссии за … – 15 руб. "
+        "- задолженность по неустойкам (штрафам, пеням) – 10 руб. "
+        "- сумма госпошлины – 5 руб.",
+        [100, 20, 15, 10, 5], 150, id="legal-citation-is-not-money",
+    ),
+])
+def test_confirmed_petition_breakdown(text, amounts, total):
+    data = extraction_agent.ClaimsAmountResult(
+        commitments_count=1, amounts=amounts, components_complete=True, document_total=total,
+        confidence=1, reasoning="По заявлению",
+    )
+    info = claims_amount(data, text, "llm_claims_amount")
+    assert info["value"] == info["document_total"] == f"{total:.2f}"
+    assert "amount_issue" not in info
+    assert not profile_field_issues({"claims_amount": info}, "rtk")
+
+
+def test_agreement_subtotals_are_not_competing_grand_totals():
+    text = ("по Соглашению № 1 от 01.02.2020 г. … 100 руб., из которых: "
+            "основной долг 90 руб., проценты 11 руб.; "
+            "по Соглашению № 2 от 01.03.2020 г. … 50 руб., из которых: "
+            "основной долг 45 руб., проценты 5,01 руб. Общая сумма требований 150 руб.")
+    data = extraction_agent.ClaimsAmountResult(
+        commitments_count=2, amounts=[100, 50], components_complete=True, document_total=150,
+        confidence=1, reasoning="По соглашениям",
+    )
+    info = claims_amount(data, text, "llm_claims_amount")
+    assert info["value"] == "150.00"
+    assert "подытог" in info["amount_issue"] and "противоречивые итоги" not in info["amount_issue"]
+    issues = profile_field_issues({"claims_amount": info}, "rtk")
+    assert review_requirement(1, issues) == (True, "rtk_amount_requires_review")
 
 
 @pytest.mark.asyncio
@@ -530,6 +578,17 @@ async def test_amount_transport_budget(monkeypatch, succeeds):
     assert result["claims_amount"]["value"] == ("500.00" if succeeds else None)
     if not succeeds:
         assert result["claims_amount"]["reasoning"] == "timeout"
+
+
+def test_ground_instructions_match_individual_and_combined_schemas():
+    from ocr_platform.orchestration.router import load_profile
+
+    instruction = load_profile("rtk")["fields"]["grounds"]["prompt_instruction"]
+    assert "только текущего требования" in instruction and "GroundsResult" not in instruction
+    assert "grounds" in extraction_agent.GroundsResult.model_fields
+    assert {"confidence", "reasoning"} <= set(extraction_agent.GroundsResult.model_fields)
+    for model in (extraction_agent.RtkCombinedResult, extraction_agent.RtkTaxCombinedResult):
+        assert {"grounds", "grounds_confidence", "grounds_reasoning"} <= set(model.model_fields)
 
 
 @pytest.mark.asyncio

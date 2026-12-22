@@ -23,7 +23,7 @@ _ADVANCE = re.compile(
     r"(?:дней|дня|день)\s+до\b|\bдо\s+(?:даты\s+)?(?:окончания|истечения)\s+(?:срока\s+)?процедур\w*", re.I,
 )
 _DAYS_BEFORE = re.compile(r"\bза\s+(?:\d+|[а-яё]+)\s+(?:рабочих\s+|календарных\s+)?(?:дней|дня|день)\s+до\b", re.I)
-_SUBMIT = re.compile(r"\b(?:представить|предоставить|представление|направить|направление)\b", re.I)
+_SUBMIT = re.compile(r"\b(?:представить|предоставить|представление|направить|направление|подать)\b", re.IGNORECASE)
 _REPORT = re.compile(r"\bотч[её]т(?:а|у|ом|ы|ов|ности)?\b", re.I)
 _SUBJECT = re.compile(r"\b(?:финансов\w+\s+управляющ\w+|арбитражн\w+\s+управляющ\w+)\b", re.I)
 _DATE = re.compile(
@@ -31,13 +31,13 @@ _DATE = re.compile(
     r"(?<!\d)[«\"“”„]*(?P<wd>\d{1,2})\s*[»\"“”]*\s+(?P<wm>" + "|".join(MONTHS) +
     r")\s+(?P<wy>\d{4})(?!\d)", re.I,
 )
-_DUE_LABEL = re.compile(r"(?:\bдо|\bне\s+позднее(?:\s+чем)?)\s*$", re.I)
+_DUE_LABEL = re.compile(r"(?:\bдо|\bк|\bне\s+позднее(?:\s+чем)?)\s*$", re.IGNORECASE)
 _OTHER_OBJECT = re.compile(r"\b(?:заявлени\w*|позици\w*|публикаци\w*|анализ\w*|доказательств\w*|сведени\w*)\b", re.I)
 _ASSIGNMENT = re.compile(r"\b(?:финансовому|арбитражному)\s+управляющему\b|"
                          r"\bобязать\s+(?:финансового|арбитражного)\s+управляющего\b", re.I)
 _REPORT_ATTACHMENT = re.compile(r"\b(?:заявлени\w*|ходатайств\w*)\s+о\s+завершении"
                                 r"[\s\S]{0,200}?\bс\s+(?:представлением|приложением)\s+отч[её]т", re.I)
-_DATE_REFERENCE = re.compile(r"\bк\s+(?P<kind>указанной|назначенной)\s+(?:выше\s+)?дате\b", re.I)
+_DATE_REFERENCE = re.compile(r"\b(?:к|до)\s+(?P<kind>указанной|назначенной)\s+(?:выше\s+)?дат[еы]\b", re.IGNORECASE)
 _BULLET = re.compile(r"\n[ \t]*[-–—][ \t]+")
 
 
@@ -204,7 +204,11 @@ def extract_report_deadline_candidates(
     for marker in _DATE_REFERENCE.finditer(operative):
         end = _instruction_end(operative, marker.end(), min(len(operative), marker.end() + 600))
         fragment = operative[max(0, marker.start() - 120):end]
-        if not _is_report_instruction(fragment) or not _report_after_submission(operative[marker.start():end]):
+        if not _is_report_instruction(fragment):
+            continue
+        before = re.split(r"[.;\n]", operative[max(0, marker.start() - 350):marker.start()])[-1]
+        if not (_report_after_submission(operative[marker.start():end])
+                or (_report_after_submission(before) and re.search(r"\bотч[её]т\s*$", before, re.IGNORECASE))):
             continue
         referenced = resolve_report_date_reference(text, appointed=marker['kind'].casefold() == 'назначенной')
         if referenced is None:

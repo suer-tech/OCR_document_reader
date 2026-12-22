@@ -4,17 +4,18 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from ocr_platform.services.split_terms import contains_literal, repair_dates, repair_terms
+from ocr_platform.services.split_terms import contains_literal, literal_pattern, repair_dates, repair_terms
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
 from ocr_platform.services.court_decision_legacy_rules import CASE_NUMBER_RE, MONTHS, extract_case_number
-from ocr_platform.services.rtk3_requisites import tax_identity
+from ocr_platform.services.rtk3_requisites import tax_identity, tax_name_matches
 
 REQUIRED_FIELDS = (
     "case_number", "decision_date", "debtor_full_name", "procedure_type",
     "creditor_name", "creditor_application_date", "review_required",
 )
+_NUMERIC_DATE = r"\d{1,2}(?P<sep>[./-])\d{1,2}(?P=sep)\d{4}"
 DATE = re.compile(
-    r'(?<!\d)(?:\d{1,2}\.\d{1,2}\.\d{4}|[«"]?\d{1,2}[»"]?\s+'
+    r'(?<![\d/-])(?:' + _NUMERIC_DATE + r'|[«"]?\d{1,2}[»"]?\s+'
     r'(?:' + "|".join(MONTHS) + r')\s+\d{4})(?!\d)', re.I,
 )
 _BODY = re.compile(r"\b(?:судья|в\s+составе|рассмотрев|рассмотрел|установил[аи]?)\b", re.I)
@@ -22,14 +23,15 @@ _OPERATIVE = re.compile(r"\bо\s*п\s*р\s*е\s*д\s*е\s*л\s*и\s*л[аи]?\s*
 _SCHEDULE = re.compile(
     r"(?:назначить[^.;]{0,140}?(?:рассмотрение\s+требования|судебное\s+заседание|судебном\s+заседании)|"
     r"(?:судебное\s+заседание|рассмотрение\s+требования)[^.;]{0,120}?"
-    r"(?:назначить|назначено|состоится))[^.;]{0,100}?\bна\s*", re.I,
+    r"(?:назначить|назначено|(?<!не )состоится))[^.;]{0,100}?\bна\s*|"
+    r"\bсудебное\s+заседание\b[^.;]{0,120}?(?<!не )\bсостоится\s+", re.IGNORECASE,
 )
 _RECIPIENT = re.compile(r"\b(?:должник[ау]?|(?:финансов\w*|арбитражн\w*)\s+управляющ\w*)\b", re.I)
-_SUBMISSION = r"(?:представить|предоставить|направить)"
+_SUBMISSION = r"(?:представить|предоставить|направить|подать)"
 _SUBMIT = re.compile(rf"\b{_SUBMISSION}\b", re.I)
 _REVIEW = re.compile(r"\b(?:отзыв\w*|возражени\w*|пояснени\w*)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:вправе|могут|может|при\s+наличии|при\s+необходимости)\b", re.I)
-_OBJECTIONS_IF_ANY = re.compile(r"\bпредставить\s+возражения\s*\(\s*при\s+наличии\s*\)", re.IGNORECASE)
+_OBJECTIONS_IF_ANY = re.compile(r"\b(?:представить|подать)\s+возражения\s*\(\s*при\s+наличии\s*\)", re.IGNORECASE)
 _PROPOSE = re.compile(r"\bпредложить\b", re.I)
 _CONDITION = re.compile(
     r"\b(?:при\s+(?:условии|(?:их\s+|его\s+)?наличии|необходимости|несогласии)|в\s+случае|если|только\s+при)\b", re.I,
@@ -39,11 +41,29 @@ _REVIEW_TARGET = rf"\b{_ADDRESSEE}(?:\s+и\s+{_ADDRESSEE})?"
 _REVIEW_NOUN = r"(?:письменный\s+|мотивированный\s+)*отзыв\b"
 _DIRECT_REVIEW = re.compile(rf"\s+{_REVIEW_TARGET}\s+{_SUBMISSION}\s+{_REVIEW_NOUN}", re.I)
 _LIST_REVIEW = re.compile(rf"{_REVIEW_TARGET}\s*[:–—-]\s*{_REVIEW_NOUN}", re.I)
-_NEGATED = re.compile(r"\b(?:не\s+(?:обязан\w*|требуется|представлять|предоставлять|направлять))\b", re.I)
+_NEGATED = re.compile(rf"\bне\s+(?:обязан\w*|требуется|представлять|предоставлять|направлять|подавать|{_SUBMISSION})\b", re.IGNORECASE)
 _INCOMING = re.compile(
-    r"\b(?:вх\.?|входящ\w*|зарегистрир\w*|регистрац\w*|поступ(?:ил|лен|ивш|ающ|ает)\w*|получен\w*)\b",
+    r"\b(?:вх\.?|входящ\w*|зарегистрир\w*|регистрац\w*(?!\w|\s+(?:права|по месту|должника|кредитора|транспорта)\b)"
+    r"|поступ(?:ил|лен|ивш|ающ|ает)\w*|получен\w*)\b",
     re.I,
 )
+_FILING_ACTION = re.compile(
+    r"\b(?:обратил\w*|подал\w*|подан\w*|направил\w*|направлен\w*|отправил\w*|отправлен\w*"
+    r"|подача|отправка|дата\s+(?:подачи|отправки))\b", re.IGNORECASE,
+)
+_CREDITOR_LABEL = re.compile(r"^(?:кредитор|взыскатель)\s*[:–—-]\s*", re.IGNORECASE)
+_COPY_TO_PARTY = re.compile(
+    r"\bкопи[юия]\s+(?:заявления|требования)\b|\b(?:должнику|управляющему|кредиторам)\b", re.IGNORECASE,
+)
+
+
+def _filing_action(clause: str) -> bool:
+    action = _FILING_ACTION.search(clause)
+    if not action:
+        return False
+    if re.match(r"направ|отправ", action[0], re.IGNORECASE):
+        return not _COPY_TO_PARTY.search(clause) or bool(re.search(r"\bв\s+(?:арбитражный\s+)?суд\b", clause, re.IGNORECASE))
+    return True
 
 
 def _has_non_receipt_date(text: str, value: str) -> bool:
@@ -64,7 +84,8 @@ def _has_non_receipt_date(text: str, value: str) -> bool:
 # reinstate a calculated hearing date or the old keyword-only review policy.
 CONTRACT_INSTRUCTION = """
 RTK2 contract (takes precedence over older field instructions):
-Keep the existing fields. creditor_name is the fullest name in nominative case
+Use only the requested keys in the active response schema, including the field-specific
+<field>_confidence and <field>_reasoning. creditor_name is the fullest name in nominative case
 of the creditor whose CURRENT claim is being considered. creditor_application_date
 is the filing date of THAT creditor's claim, never the debtor's bankruptcy filing,
 publication, current/previous ruling, objection deadline or future review date.
@@ -99,8 +120,8 @@ def compact(text: str) -> str:
 
 def date_value(value: str) -> str | None:
     try:
-        if re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{4}", value):
-            parsed = datetime.strptime(value, "%d.%m.%Y")
+        if re.fullmatch(_NUMERIC_DATE, value):
+            parsed = datetime.strptime(re.sub(r"[/-]", ".", value), "%d.%m.%Y")
         else:
             parts = re.sub(r'[«»"]', "", compact(value)).lower().split()
             parsed = datetime(int(parts[2]), int(MONTHS[parts[1]]), int(parts[0]))
@@ -110,7 +131,7 @@ def date_value(value: str) -> str | None:
 
 
 def header(text: str) -> str:
-    text = repair_terms(text[:2000])
+    text = repair_terms(text[:2000].replace("\\n", "\n"))
     boundary = _BODY.search(text)
     return text[:boundary.start()] if boundary else text
 
@@ -161,16 +182,29 @@ def _quote(info: dict, text: str) -> str:
 def _creditor_in_quote(name: str, quote: str) -> bool:
     # Normalize inflected tax-office names only after checking the verbatim quote.
     # Require the number and region together, not a bag of words from different parties.
-    office = tax_identity(name)
-    if office and re.match(r"м?ифнс №\d", office):
-        return bool(re.search(r"(?<!\w)" + re.escape(office) + r"(?!\w)", tax_identity(quote) or ""))
+    if tax_identity(name):
+        return tax_name_matches(name, quote)
     quoted_name = re.search(r"[«\"]([^»\"]+)[»\"]", name)
     if quoted_name:
         return contains_literal(quote.casefold(), compact(quoted_name[1]).casefold())
     common = {"общество", "общества", "акционерное", "публичное", "банк", "пао", "ао", "ооо",
               "ограниченной", "ответственностью", "индивидуальный", "предприниматель"}
-    words = [word for word in re.findall(r"[а-яёa-z]+", name.lower()) if len(word) >= 4 and word not in common]
+    tokens = [word for word in re.findall(r"[а-яёa-z0-9]+", name.lower()) if word not in common]
+    if tokens and re.search(r"(?<![\w-])" + re.escape(compact(name)) + r"(?![\w-])", quote, re.IGNORECASE):
+        return True
+    words = [word for word in tokens if len(word) >= 4 and word.isalpha()]
     return bool(words) and all(contains_literal(quote.lower(), word[:-1]) for word in words)
+
+
+def _labelled_creditor(text: str, quote: str, name: str) -> bool:
+    # A truncated quote must not turn "первоначальный кредитор" into a current role.
+    label = _CREDITOR_LABEL.match(quote)
+    if not label or not re.search(r"(?:^|[.;])\s*" + literal_pattern(quote) + r"(?![\w-])", text, re.MULTILINE):
+        return False
+    subject = re.split(
+        r";|\b(?:должник|представитель|взыскатель|кредитор)\b", quote[label.end():], maxsplit=1, flags=re.IGNORECASE,
+    )[0]
+    return _creditor_in_quote(name, subject)
 
 
 def _ambiguous_date(pending: dict | None, key: str, info: dict, dates: set, quote: str, **context) -> None:
@@ -228,16 +262,28 @@ def _addressed_review(clause: str, proposal: re.Match) -> bool:
                for item in items.split(";"))
 
 
+def _filing_passage(quote: str) -> str:
+    """Keep an independent filing statement when a quote also includes the court's stamp."""
+    if not _INCOMING.search(quote):
+        return quote
+    clauses = re.split(
+        r";\s*|,\s*(?=(?:(?:заявление|которое)\s+)?(?:поступил|зарегистрир|вх\.))",
+        quote, flags=re.IGNORECASE,
+    )
+    filings = [clause for clause in clauses if not _INCOMING.search(clause) and _filing_action(clause)]
+    return filings[0] if len(filings) == 1 and DATE.search(filings[0]) else quote
+
+
 def guard_filing(text: str, fields: dict[str, dict], pending_dates: dict | None) -> None:
     creditor = fields.get("creditor_name")
     filing = fields.get("creditor_application_date")
     if filing:
-        quote = _quote(filing, text)
+        quote = _filing_passage(_quote(filing, text))
         name = (creditor or {}).get("value")
         dates = {date_value(m[0]) for m in DATE.finditer(quote)} - {None}
         raw_value = filing.get("value")
         value = date_value(raw_value) if isinstance(raw_value, str) else None
-        action = re.search(r"\b(?:обратил\w*|подал\w*|подан\w*|направил\w*|направлен\w*)\b", quote, re.I)
+        action = _filing_action(quote)
         claim = re.search(r"\b(?:заявлен\w*|требован\w*)\b", quote, re.I)
         if _INCOMING.search(quote):
             _set(filing, None, "Указана входящая дата поступления/регистрации заявления; она не заменяет отдельную дату подачи.",
@@ -270,7 +316,7 @@ def guard_filing(text: str, fields: dict[str, dict], pending_dates: dict | None)
 
 def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
     """Validate evidence before storage; preserve unrelated legacy fields."""
-    text = repair_dates(repair_terms(text))
+    text = repair_dates(repair_terms(text.replace("\\n", "\n")))
     if "case_number" in fields:
         fields["case_number"] = case_field(text)
 
@@ -293,7 +339,9 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
         quote = _quote(creditor, text)
         name = creditor["value"]
         claim = re.search(r"\b(?:заявлен\w*|требован\w*)\b", quote, re.I)
-        if not isinstance(name, str) or not quote or not claim or not _creditor_in_quote(name, quote):
+        if not isinstance(name, str) or not quote or not (
+            _creditor_in_quote(name, quote) if claim else _labelled_creditor(text, quote, name)
+        ):
             if pending_dates is not None and isinstance(name, str) and name.strip():
                 pending_dates["creditor_name"] = {
                     "value": compact(name), "quote": creditor.get("evidence_quote") or "",
@@ -323,7 +371,7 @@ def guard_contract(text: str, fields: dict[str, dict], *, pending_dates: dict | 
                 tail = re.split(r"[.;](?=\s|$)", operative[match.end():match.end() + 200], maxsplit=1)[0]
                 # A direction to submit documents is not the subject of the hearing.
                 tail = re.split(r",\s*(?=(?:к\s+заседанию|к\s+судебному\s+заседанию|"
-                                r"[^,;]{0,80}\b(?:представить|предоставить|направить|истребовать|обязать)\b))",
+                                rf"[^,;]{{0,80}}\b(?:{_SUBMISSION}|истребовать|обязать)\b))",
                                 tail, maxsplit=1, flags=re.IGNORECASE)[0]
                 appointment = operative[scheduled.start():match.end()] + tail
                 # Preserve all competing dates as context. Excluding one must

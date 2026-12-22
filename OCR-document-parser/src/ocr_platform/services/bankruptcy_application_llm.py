@@ -26,10 +26,10 @@ from ocr_platform.services.passport_vision_service import (
     _document_images,
     _normalize_passport_value,
 )
+from ocr_platform.services.rtk3_requisites import date_value
 from ocr_platform.services.split_terms import (
     contains_literal,
     literal_pattern,
-    repair_dates,
     repair_terms,
 )
 
@@ -318,18 +318,12 @@ def _supports_value(name: str, value: str, evidence: str, *, header: str = "") -
         return bool(re.search(pattern, evidence, re.IGNORECASE) and re.search(pattern, header or evidence, re.IGNORECASE)
                     or _nominative(name, value, _canonical(evidence), header))
     if name in {"birth_date", "issue_date"}:
-        evidence = repair_dates(repair_terms(evidence))
-        dates = re.findall(r"(?<![0-9])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.\s*([0-9]{4})(?![0-9])", evidence)
-        if value in {f"{int(d):02}.{int(m):02}.{y}" for d, m, y in dates}:
-            return True
-        months = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
-        for d, month, y in re.findall(r"\b([0-9]{1,2})\s+(" + "|".join(months) + r")\s+([0-9]{4})\b", evidence, re.IGNORECASE):
-            if value == f"{int(d):02}.{months.index(month.casefold())+1:02}.{y}":
-                return True
-        return False
+        return date_value(value, repair_terms(evidence)) is not None
     def compact(s):
         if name in {"passport_series", "passport_number", "department_code", "post_index"}:
             return re.sub(r"[\s№-]", "", s).casefold()
+        if name == "registration_address":
+            s = s.replace(";", ",")
         return re.sub(r"[\s,]", "", _canonical(s)).casefold()
     return compact(value) in compact(evidence)
 
@@ -384,6 +378,13 @@ def _passport_pair_supports(name: str, value: str, header: str) -> bool:
     )
     index = 1 if name == "passport_number" else 0
     supported = {re.sub(r"\s+", "", pair[index]) for pair in pairs}
+    # A separately labelled requisite is useful even if the other part is
+    # illegible. Count competing labels as well as complete pairs.
+    label = (r"(?:номер\s+паспорта(?:\s+РФ)?|паспорт(?:\s+РФ)?\s*(?:номер|№|N))"
+             if index else r"(?:серия\s+паспорта(?:\s+РФ)?|паспорт(?:\s+РФ)?\s*[:,]?\s*серия)")
+    length = 6 if index else 4
+    for match in re.finditer(rf"\b{label}\s*[:№]?\s*(\d(?:\s*\d){{{length - 1}}})(?!\w|\s*\d)", header, re.IGNORECASE):
+        supported.add(re.sub(r"\s+", "", match[1]))
     return supported == {value}
 
 

@@ -65,6 +65,8 @@ def _bounded(text: str, limit: int) -> str:
 
 def case_header(text: str, profile: str) -> str:
     court = profile in {"rtk2", "rtk3", "court_decision_ru"}
+    if profile == "rtk2":
+        text = text.replace("\\n", "\n")
     source = repair_terms(_bounded(text, 2000 if court else 10000))
     source = _BODY.split(source, maxsplit=1)[0]
     if profile == "rtk2":
@@ -148,6 +150,15 @@ def rtk_case_field(text: str, pattern: str) -> dict:
         elif re.fullmatch(r"[АA]\s*\d+\s*/\s*(?:\d{2}|\d{4})", label[1], re.IGNORECASE):
             # Preserve the legacy profile's undashed OCR spelling.
             found.add(_canonical(label[1]))
+    # OCR may corrupt the label while preserving the number on repeated
+    # page headers. Do not rely on the spelling of the damaged label.
+    if not found:
+        first = header.strip().partition("\n")[0]
+        match = _NUMBER.search(first)
+        if match and not first[match.end():].strip() and not _REFERENCE.search(first[:match.start()]):
+            number = _canonical(match[0])
+            if sum(_canonical(m[0]) == number for m in _NUMBER.finditer(header)) > 1:
+                found.add(number)
     # A single label can introduce a list. A second unlabelled case is
     # ambiguous too, except for an explicit reference to another document.
     if found:
@@ -170,7 +181,9 @@ def _confirmed(reply: CaseReply, header: str, profile: str) -> str | None:
     number = _canonical(raw)
     if {_canonical(m[0]) for m in _NUMBER.finditer(quote)} != {number}:
         return None
-    matches = list(_NUMBER.finditer(header))
+    # Exclude only identified references, using the original context even
+    # when the model supplied a quote consisting of the number alone.
+    matches = [m for m in _NUMBER.finditer(header) if not _REFERENCE.search(_line_prefix(header, m.start()))]
     if {_canonical(m[0]) for m in matches} != {number}:
         return None
     if profile == "rtk" and _RTK_UNDASHED.search(header):
@@ -183,9 +196,6 @@ def _confirmed(reply: CaseReply, header: str, profile: str) -> str | None:
 
         if not valid_case(raw) or any(not valid_case(m[0]) for m in matches):
             return None
-    # Check context in the document even when the model quotes only the number.
-    if all(_REFERENCE.search(_line_prefix(header, m.start())) for m in matches):
-        return None
     return _base(number) if profile == "rtk2" else number
 
 
