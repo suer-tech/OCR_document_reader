@@ -140,6 +140,13 @@ class RtkTaxCombinedResult(RtkCombinedResult):
 class _Rtk2Output(BaseModel):
     """Full response or a field-only retry of the same extraction."""
 
+    @field_validator("financial_manager_full_name", check_fields=False)
+    @classmethod
+    def normalize_manager(cls, value: str | None) -> str | None:
+        if isinstance(value, str) and value.strip().casefold() in {"", "null"}:
+            return None
+        return value
+
 
 class Rtk2Result(_Rtk2Output):
     """Результат извлечения данных из судебного Определения (профиль rtk2)."""
@@ -173,7 +180,7 @@ class Rtk2Result(_Rtk2Output):
     procedure_type_reasoning: str
 
     financial_manager_full_name: str | None = Field(
-        description="ФИО финансового управляющего в именительном падеже, либо null"
+        description="Полное ФИО действующего управляющего в именительном падеже либо фамилия с инициалами как в документе. Если управляющий не установлен, верни null."
     )
     financial_manager_full_name_confidence: float = Field(ge=0.0, le=1.0)
     financial_manager_full_name_reasoning: str
@@ -2027,11 +2034,10 @@ async def _run_agent_extraction_impl(
             )
             combined_prompt_parts = []
             for f in present_rtk2_fields:
-                f_instruction = get_field_instruction(
-                    profile_id or "rtk2",
-                    f,
-                    default=fields_config[f].get("prompt_instruction", ""),
-                )
+                # The older remote manager instruction explicitly discards initials.
+                f_instruction = fields_config[f].get("prompt_instruction", "")
+                if f != "financial_manager_full_name":
+                    f_instruction = get_field_instruction("rtk2", f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
             combined_prompt = (
@@ -2566,8 +2572,10 @@ async def _run_agent_extraction_impl(
 
         elif extraction_method in ["llm", "llm_with_tools", "llm_claims_amount"]:
             prompt_instruction = field_def.get("prompt_instruction", "")
-            # Keep RTK evidence rules and the grounds list aligned with local validation.
-            if (profile_id, field_name) not in {("rtk", "claims_amount"), ("rtk", "grounds")}:
+            # Keep these field instructions aligned with local validation on fallback too.
+            if (profile_id, field_name) not in {
+                ("rtk", "claims_amount"), ("rtk", "grounds"), ("rtk2", "financial_manager_full_name"),
+            }:
                 prompt_instruction = get_field_instruction(profile_id or "", field_name, default=prompt_instruction)
             if profile_id == "rtk3" and field_name == "claims":
                 prompt_instruction += "\n\n" + field_def.get("claimed_amount_instruction", "")
@@ -3014,6 +3022,8 @@ async def _run_agent_extraction_impl(
 
                     data = result.data
                     val = data.value
+                    if (profile_id, field_name) == ("rtk2", "financial_manager_full_name"):
+                        val = _Rtk2Output.normalize_manager(val)
                     if profile_id == "rtk3" and field_name == "claims" and val is not None:
                         val = [claim.model_dump() for claim in val]
                     confidence = data.confidence

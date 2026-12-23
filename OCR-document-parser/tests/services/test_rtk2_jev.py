@@ -463,3 +463,90 @@ async def test_right_to_object(monkeypatch):
     assert len(calls) == 1 and list(calls[0][1]["questions"]) == [key]
     assert result[key]["value"] is True
     assert [issue.field_name for issue in profile_field_issues(result, "rtk2")] == [key]
+
+
+MANAGER = "financial_manager_full_name"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "clause", "expected"), [
+    ("Багиева В.А.", "Финансовым управляющим утверждена Багиева В.А.", "Багиева В.А."),
+    ("Багиева В. А.", "Финансовым управляющим должника утверждена Багиева В. А.", "Багиева В. А."),
+    ("Багиева В.А.", "Финансовым управляющим должника утверждена Багиева В. А.", "Багиева В. А."),
+    ("Иванову А.С.", "Утвердить финансовым управляющим Иванову А.С.", "Иванову А.С."),
+    ("Петров П.П.", "Финансовый управляющий Петров П.П.", "Петров П.П."),
+    ("Петров Пётр Петрович",
+     "Финансовым управляющим утверждён Петров Пётр Петрович. Финансовый управляющий Петров П.П.",
+     "Петров Пётр Петрович"),
+    ("Закиров Тимур Назифович",
+     "Финансовым управляющим суд утвердил Закирова Тимура Назифовича. Финансовый управляющий Закиров Т.Н.",
+     "Закиров Тимур Назифович"),
+    ("Закиров Тимур Назифович", "Финансовым управляющим суд утвердил Закирова Тимура Назифовича.",
+     "Закиров Тимур Назифович"),
+    (None, "", None),
+    ("null", "", None),
+    ("", "", None),
+], ids=["compact", "spaced", "source-spacing", "order", "label", "both", "inflected", "full",
+        "absent", "string-null", "empty"])
+async def test_manager_delivery(monkeypatch, tmp_path, answer, clause, expected):
+    calls = decisions(monkeypatch, {})
+    agent = agent_transport(monkeypatch, [rtk2_answer(financial_manager_full_name=answer)])
+    text = TEXT.replace(FILING, clause + "\n" + FILING)
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert len(agent) == 1 and not calls
+    assert stored[MANAGER]["value"] == expected
+    assert sent["fields"][MANAGER]["value"] == returned["fields"][MANAGER]["value"] == expected
+    assert not returned["human_review_required"] and returned["validation_status"] == "ok"
+    assert stored["creditor_application_date"]["value"] == "28.08.2026"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["confirmed", "rejected", "timeout"])
+async def test_disputed_manager_initials(monkeypatch, tmp_path, decision):
+    # The partial-recovery fixture proposes a name with no appointment in TEXT.
+    calls = decisions(monkeypatch, "timeout" if decision == "timeout" else {
+        MANAGER: score(.9 if decision == "confirmed" else .1),
+    })
+    agent = agent_transport(monkeypatch, [rtk2_answer(financial_manager_full_name="Иванов И.И.")])
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT)
+    assert len(agent) == 1 and len(calls) == (2 if decision == "timeout" else 1)
+    for _, body in calls:
+        assert list(body["questions"]) == [MANAGER]
+        assert body["state"]["fields"] == {MANAGER: {"value": "Иванов И.И.", "quote": ""}}
+    for data in (returned["fields"], sent["fields"], stored):
+        assert data[MANAGER]["value"] == "Иванов И.И."
+    assert [(i["field_name"], i["code"]) for i in returned["validation_issues"]] == (
+        [] if decision == "confirmed" else [(MANAGER, "jev_field_requires_review")]
+    )
+    assert returned["human_review_required"] is (decision != "confirmed")
+    assert returned["validation_status"] == ("ok" if decision == "confirmed" else "errors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("clause", "proposal"), [
+    (("Утвердить финансовым управляющим Иванову А.С.\n"
+      "Утвердить финансовым управляющим Сидорова Сергея Петровича."), "Иванову А.С."),
+    (("Утвердить финансовым управляющим Иванову А.С.\n"
+      "Утвердить Багиеву Викторию Александровну финансовым управляющим имуществом должника."), "Иванову А.С."),
+    (("Финансовый управляющий Петров П.П.\n"
+      "Утвердить Иванову Анну Сергеевну (ИНН 123) финансовым управляющим имуществом Петрова Ивана Сергеевича."),
+     "Петров П.П."),
+    (("Финансовый управляющий Петров П.П.\n"
+      "Утвердить на должность финансового управляющего должника Иванову Анну Сергеевну."), "Петров П.П."),
+    ("Утвердить финансовым управляющим Иванову А.С.", "Иванова Анна Сергеевна"),
+    ("Финансовый управляющий Петров П.П.", "Петров Пётр Петрович"),
+    ("Бывший финансовый управляющий Петров П.П. освобождён от исполнения обязанностей.", "Петров П.П."),
+    ("Должник просит утвердить финансовым управляющим Иванову А.С.", "Иванову А.С."),
+], ids=["replacement", "reordered", "registration", "position", "expansion", "label-expansion", "former", "request"])
+async def test_manager_conflict(monkeypatch, tmp_path, clause, proposal):
+    calls = decisions(monkeypatch, {MANAGER: score(.1)})
+    text = TEXT.replace(FILING, clause + "\n" + FILING)
+    agent = agent_transport(monkeypatch, [rtk2_answer(financial_manager_full_name=proposal)])
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert len(agent) == 1
+    assert len(calls) == 1 and list(calls[0][1]["questions"]) == [MANAGER]
+    assert calls[0][1]["state"]["fields"] == {MANAGER: {"value": proposal, "quote": ""}}
+    for data in (returned["fields"], sent["fields"], stored):
+        assert data[MANAGER]["value"] == proposal
+    assert [issue["field_name"] for issue in returned["validation_issues"]] == [MANAGER]
+    assert returned["human_review_required"] and returned["validation_status"] == "errors"

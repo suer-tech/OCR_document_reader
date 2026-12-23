@@ -130,7 +130,7 @@
           "type": "null"
         }
       ],
-      "description": "ФИО финансового управляющего в именительном падеже, либо null",
+      "description": "Полное ФИО действующего управляющего в именительном падеже либо фамилия с инициалами как в документе. Если управляющий не установлен, верни null.",
       "title": "Financial Manager Full Name"
     },
     "financial_manager_full_name_confidence": {
