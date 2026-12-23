@@ -7,6 +7,7 @@ import httpx
 from ocr_platform.services import field_review
 from ocr_platform.observability import timeline
 from ocr_platform.services.court_case_number_format import normalize_court_case_number
+from ocr_platform.services.field_retries import NullableValue
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.services.model_json import current_recovery
 from ocr_platform.services.split_terms import align_value, contains_literal, repair_terms
@@ -51,8 +52,8 @@ _REFERENCE = re.compile(
 
 class CaseReply(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    case_number: str | None
-    quote: str | None
+    case_number: NullableValue[str]
+    quote: NullableValue[str]
 
 
 def _bounded(text: str, limit: int) -> str:

@@ -19,6 +19,7 @@ from ocr_platform.services.court_decision_legacy_rules import (
 )
 from ocr_platform.services.court_procedure_duration import extract_procedure_duration
 from ocr_platform.services.field_retries import (
+    NullableValue,
     MAX_EMPTY_FIELD_RETRIES,
     empty_value,
     preserves_values,
@@ -85,7 +86,7 @@ class StrictModel(BaseModel):
 
 
 class Fact(StrictModel, Generic[T]):
-    value: T | None
+    value: NullableValue[T]
     source: Literal["header", "motivating_part", "resolutive_part", "signature_block", "document"] | None
     quote: str
     reasoning: str
@@ -99,11 +100,11 @@ class Span(StrictModel):
 
 
 class ExcludedCreditor(StrictModel):
-    creditor_name: str | None
-    creditor_inn: str | None
-    amount: str | None
+    creditor_name: NullableValue[str]
+    creditor_inn: NullableValue[str]
+    amount: NullableValue[str]
     restriction_text: str
-    basis_act_date: str | None
+    basis_act_date: NullableValue[str]
     basis_text: str
 
 

@@ -154,6 +154,29 @@ def test_sanctions_only_queue_has_zero_principal_in_both_fallback_formats():
                 for row in rows] == expected
 
 
+def test_fixed_claim_retry_keeps_confirmed_queue_and_normalizes_unknown_values():
+    evidence, _ = ledger([False])
+    claim, = evidence.claims
+    layout = [Claim(claim.decision_quote, {}, None)]
+    accepted = {"claim_1_priority_queue": service.Verified(claim.priority_queue, 1.0)}
+    types = service._fallback_schema(layout, accepted, set())
+    assert set(types) == {"claim_1_" + key for key in service.CLAIM_TYPES if key != "priority_queue"}
+    schema = create_model("MissingClaimFields", **types)
+    fields = schema.model_validate(dict.fromkeys(types, "null"))
+    assert fields.model_dump() == dict.fromkeys(types)
+
+
+def test_unknown_document_total_preserves_claim():
+    evidence, _ = ledger([False])
+    model = create_model("FullClaims", **service._fallback_schema([], {}, set()))
+    fields = model.model_validate({
+        "document_included_total": "null", "claims": [evidence.claims[0].model_dump()],
+        "claims_complete": True, "uncertainty": "",
+    })
+    assert fields.document_included_total is None
+    assert fields.claims == evidence.claims
+
+
 def test_two_contracts_in_one_order_keep_amounts_and_collateral_independent():
     evidence, _ = ledger([False, False])
     heading = 'Включить в третью очередь требования ПАО «Пример»: '

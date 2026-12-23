@@ -286,6 +286,41 @@ async def test_delivery(monkeypatch, tmp_path, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "expected"), [
+    ("null", None), ("", None), (None, None), ("14.10.2026", "14.10.2026"),
+], ids=["string-null", "empty", "absent", "scheduled"])
+async def test_hearing_delivery(monkeypatch, tmp_path, answer, expected):
+    calls = decisions(monkeypatch, {})
+    agent = agent_transport(monkeypatch, [rtk2_answer(hearing_date=answer)])
+    text = TEXT
+    if expected:
+        text = TEXT.split("2. Требование")[0] + "2. " + SCHEDULE.split(" Назначить")[0]
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert len(agent) == 1 and not calls
+    for data in (stored, returned["fields"], sent["fields"]):
+        assert data[H]["value"] == expected
+        assert data[F]["value"] == "28.08.2026"
+    assert not stored[H].get("field_verifications")
+    assert returned["validation_status"] == "ok" and not returned["human_review_required"]
+    assert not returned["validation_issues"]
+
+
+@pytest.mark.asyncio
+async def test_null_hearing_does_not_mask_filing_dispute(monkeypatch, tmp_path):
+    calls = decisions(monkeypatch, {F: score(.09)})
+    agent = agent_transport(monkeypatch, [rtk2_answer(
+        hearing_date="null", creditor_name_quote=FILING[:-1], creditor_application_date_quote=BASIS,
+    )])
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT.replace(FILING, BASIS))
+    assert len(agent) == len(calls) == 1 and list(calls[0][1]["questions"]) == [F]
+    for data in (stored, returned["fields"], sent["fields"]):
+        assert data[H]["value"] is None
+        assert data[F]["value"] == "28.08.2026"
+    assert [i["field_name"] for i in returned["validation_issues"]] == [F]
+    assert returned["human_review_required"] and returned["validation_status"] == "errors"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("proposed", [None, "19.11.2026", "14.10.2026"])
 async def test_unrelated_hearings(monkeypatch, tmp_path, proposed):
     calls = decisions(monkeypatch, {H: score(.1)})

@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from ocr_platform.services import rtk3_requisites as req
+from ocr_platform.services.field_retries import NullableValue
 from ocr_platform.services.rtk3_evidence import (
     AMOUNT, AMOUNTS, DUPLICATED_RUBLE_UNIT, CATEGORY_FIELDS, OPERATIVE, SEPARATE_SANCTIONS, Component, Fact, compact, excluded_component, previous_cost,
     remove_currency_page_marker, source_case,
@@ -25,7 +26,7 @@ class Components(BaseModel):
 
 class Salary(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    value: bool | None
+    value: NullableValue[bool]
     quote: str
 
 

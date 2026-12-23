@@ -26,7 +26,7 @@ from ocr_platform.services.court_regex_resolutive_part_date import (
 from ocr_platform.services.court_regex_next_session_date import extract_next_session_date_candidates
 from ocr_platform.services.model_json import recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
-from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, required_names
+from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, NullableValue, empty_value, required_names
 
 logger = get_logger(__name__)
 T = TypeVar("T")
@@ -46,9 +46,9 @@ class ReportDeadlineField(SelectiveCourtField[str]):
 
 class DebtorName(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    debtor_last_name: str | None
-    debtor_first_name: str | None
-    debtor_patronymic: str | None
+    debtor_last_name: NullableValue[str]
+    debtor_first_name: NullableValue[str]
+    debtor_patronymic: NullableValue[str]
 
 
 class SectionBoundary(BaseModel):
@@ -422,7 +422,7 @@ async def extract_court_llm_fields(
                                         "source": "court_llm_fallback", "model": result.winner_model}
                         errors[name] = "Проверь поле по полному тексту документа."
                         continue
-                    review.remember(name, raw.get("value"), raw.get("evidence", ""))
+                    review.remember(name, item.model_dump()["value"], raw.get("evidence", ""))
                     output = _field_output(name, raw, text)
                     if output.get("validation_issue") and item.value is not None:
                         raise ValueError(output["validation_issue"])

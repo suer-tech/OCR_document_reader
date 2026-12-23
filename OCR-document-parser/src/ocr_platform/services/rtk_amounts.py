@@ -7,18 +7,19 @@ from typing import ClassVar
 from pydantic import BaseModel, Field
 
 from ocr_platform.services import field_review
+from ocr_platform.services.field_retries import NullableValue
 from ocr_platform.services.rtk3_evidence import AMOUNT, EXCESSIVE_GROUPS, TABLE_MONEY, compact, component_subtotal, money
 
 
 class AmountEvidence(BaseModel):
     # A completeness flag alone is not a finding for model_json recovery.
     local_only_fields: ClassVar = {"components_complete"}
-    commitments_count: int | None = Field(gt=0, description="Количество обязательств или null")
-    amounts: list[float] | None = Field(description="Непересекающиеся составляющие без общего итога или null")
-    components_complete: bool | None = Field(default=None, description="Подтверждена вся разбивка требования")
-    document_total: float | None = Field(default=None, allow_inf_nan=False,
+    commitments_count: NullableValue[int] = Field(gt=0, description="Количество обязательств или null")
+    amounts: NullableValue[list[float]] = Field(description="Непересекающиеся составляющие без общего итога или null")
+    components_complete: NullableValue[bool] = Field(default=None, description="Подтверждена вся разбивка требования")
+    document_total: NullableValue[float] = Field(default=None, allow_inf_nan=False,
                                          description="Прямо указанный общий итог заявления, иначе null")
-    document_total_quote: str | None = Field(default=None, description="Цитата с общим итогом требования")
+    document_total_quote: NullableValue[str] = Field(default=None, description="Цитата с общим итогом требования")
 
 
 _REQUEST = re.compile(r"(?=\b(?:прошу|просим|просит\s+суд|просят\s+суд)\b)")

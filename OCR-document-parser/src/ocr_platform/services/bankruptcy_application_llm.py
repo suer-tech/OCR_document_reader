@@ -15,6 +15,7 @@ from ocr_platform.observability.logging import get_logger
 from ocr_platform.services import bankruptcy_application_jev as jev
 from ocr_platform.services import field_review
 from ocr_platform.services.field_retries import (
+    NullableValue,
     MAX_EMPTY_FIELD_RETRIES,
     empty_value,
     merge_missing,
@@ -41,7 +42,7 @@ logger = get_logger(__name__)
 
 class FieldEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    value: str | None
+    value: NullableValue[str]
     confidence: float = Field(ge=0, le=1, strict=True, allow_inf_nan=False)
     evidence: str
     reasoning: str

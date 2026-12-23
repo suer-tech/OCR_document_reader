@@ -57,8 +57,17 @@ def test_reserve_output_preserves_boolean_or_null_without_model_call(value):
     assert json.loads(FieldValue(name=FLAG, **output).model_dump_json())["value"] is value
 
 
-@pytest.mark.parametrize("value", ["True", "False", "true", "false", "null", 0, 1])
-def test_reserve_schema_rejects_strings_and_numbers(value):
+@pytest.mark.parametrize("value", ["null", "", "  NuLl  "])
+def test_reserve_placeholder_is_public_null(value):
+    raw = {"value": value, "confidence": .9, "reasoning": "Окончание не определено",
+           "ambiguous": False, "evidence": None}
+    output = court_selective_llm._field_output(FLAG, raw, HEADER + CASES[2][0])
+    assert output["value"] is None
+    assert json.loads(FieldValue(name=FLAG, **output).model_dump_json())["value"] is None
+
+
+@pytest.mark.parametrize("value", ["True", "False", "true", "false", 0, 1])
+def test_reserve_schema_rejects_boolean_strings_and_numbers(value):
     with pytest.raises(ValidationError):
         court_selective_llm.field_result_model(FLAG).model_validate({
             "value": value, "confidence": .9, "reasoning": "reason",

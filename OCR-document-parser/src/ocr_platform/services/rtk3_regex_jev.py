@@ -21,7 +21,7 @@ from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services import rtk3_ambiguity, rtk3_requisites as req
 from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
-from ocr_platform.services.field_retries import preserves_values
+from ocr_platform.services.field_retries import NullableValue, preserves_values
 from ocr_platform.services.rtk3_evidence import (
     EXCESSIVE_GROUPS, QUEUES, SEPARATE_RECOVERY, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
     build_fields, commission_item, compact, excluded_component, fee_in_prior_order, included_contract_cost, is_duty_only,
@@ -115,13 +115,13 @@ def _fallback_schema(layout: list[Claim], accepted: dict, scalar_names: set[str]
     if "pledge_resolution" in scalar_names:
         schema["document_pledge"] = (PledgeFact, ...)
     if not layout:
-        schema.update(document_included_total=(CourtTotal | None, ...), claims=(list[ClaimEvidence], ...), claims_complete=(bool, ...), uncertainty=(str, ...))
+        schema.update(document_included_total=(NullableValue[CourtTotal], ...), claims=(list[ClaimEvidence], ...), claims_complete=(bool, ...), uncertainty=(str, ...))
         return schema
     for index in range(len(layout)):
         for name, kind in CLAIM_TYPES.items():
             key = _claim_key(index, name)
             if key not in accepted:
-                schema[key] = (kind | None, ...)
+                schema[key] = (NullableValue[kind], ...)
     return schema
 
 
@@ -1200,7 +1200,7 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
                               "validation_issue": claims["claims"].get("validation_issue", "")}
     if not questions:
         return claims
-    types = {key: (CourtTotal | None if field == "included_total" else MoneyClarification | None, ...)
+    types = {key: (NullableValue[CourtTotal if field == "included_total" else MoneyClarification], ...)
              for key, (_, field) in targets.items()}
     answers = await _gemini(text, profile["models"]["llm_extraction"], context, types, [], {},
                             money_questions=questions)
@@ -1437,7 +1437,7 @@ async def extract_fields(
         )
     )]
     if missing and len(anchors) == len(rows):
-        retry_types = {_claim_key(i, "principal_debt"): (Components | None, ...) for i in missing}
+        retry_types = {_claim_key(i, "principal_debt"): (NullableValue[Components], ...) for i in missing}
         patches = await _gemini(text, profile["models"]["llm_extraction"], context, retry_types, anchors, {},
                                 principal_retry=rows)
         for i in missing:

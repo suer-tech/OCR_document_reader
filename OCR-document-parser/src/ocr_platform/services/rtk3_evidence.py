@@ -26,6 +26,7 @@ from ocr_platform.services.model_json import recover_fields, validate_fields_rep
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.field_retries import (
+    NullableValue,
     MAX_EMPTY_FIELD_RETRIES, empty_value, has_empty_value, merge_missing, preserves_values, required_names,
 )
 from ocr_platform.services.rtk3_requisites import date_value as date_value
@@ -83,16 +84,16 @@ def publication_date_field() -> dict:
 
 class Fact(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    value: str | None
+    value: NullableValue[str]
     quote: str
 
 
 class PriorityFact(Fact):
-    value: Literal["1 очередь", "2 очередь", "3 очередь", "4 очередь", "За реестром", "Иное"] | None
+    value: NullableValue[Literal["1 очередь", "2 очередь", "3 очередь", "4 очередь", "За реестром", "Иное"]]
 
 
 class PledgeFact(Fact):
-    value: Literal["yes", "no", "separated"] | None
+    value: NullableValue[Literal["yes", "no", "separated"]]
 
 
 class Component(BaseModel):
@@ -122,7 +123,7 @@ class ClaimEvidence(BaseModel):
     principal_by_remainder: bool = False
     pledge_resolution: Literal["yes", "no", "separated", "unknown"]
     pledge_quote: str
-    is_salary_or_severance: bool | None = Field(description="True for explicit salary/severance, false for a confirmed different nature, null if unknown")
+    is_salary_or_severance: NullableValue[bool] = Field(description="True for explicit salary/severance, false for a confirmed different nature, null if unknown")
     salary_quote: str
     uncertainty: str
 

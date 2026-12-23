@@ -321,6 +321,38 @@ async def test_individual_manager_fallback(monkeypatch, answer, expected):
     assert result["hearing_date"]["value"] is None
 
 
+@pytest.mark.asyncio
+async def test_individual_hearing_fallback(monkeypatch):
+    profile = load_profile("rtk2")
+    requested = {name: profile["fields"][name] for name in ("procedure_type", "hearing_date")}
+    combined = AsyncMock(side_effect=RuntimeError("combined failed"))
+    generic = AsyncMock(side_effect=[
+        SimpleNamespace(data=SimpleNamespace(value=value, confidence=.95, reasoning="Из текста"))
+        for value in ("реализация имущества", "null")
+    ])
+    monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", combined)
+    monkeypatch.setattr(extraction_agent.agent_generic, "run", generic)
+    monkeypatch.setattr(extraction_agent.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(extraction_agent, "get_field_instruction", lambda *a, **kw: kw["default"])
+    monkeypatch.setattr(extraction_agent, "_get_lf_client", lambda: None)
+    # Inspect before the hearing guard can overwrite the placeholder and conceal the defect.
+    result = await extraction_agent._run_agent_extraction_impl(TEXT, requested, "rtk2", profile)
+    assert combined.await_count == 3 and generic.await_count == 2
+    assert result["hearing_date"]["value"] is None and result["hearing_date"]["source"] == "llm"
+    assert result["procedure_type"]["value"] == "реализация имущества"
+
+
+def test_hearing_retry_schema_normalizes_placeholder():
+    retry = extraction_agent._rtk2_retry_type(["hearing_date"])
+    result = retry.model_validate({
+        "hearing_date": "null", "hearing_date_confidence": .95,
+        "hearing_date_reasoning": "Без проведения судебного заседания.",
+    })
+    assert result.hearing_date is None
+    assert result.hearing_date_confidence == .95
+    assert result.hearing_date_reasoning == "Без проведения судебного заседания."
+
+
 def test_current_schema_requests_only_model_fields():
     schema = extraction_agent.Rtk2Result.model_json_schema()
     path = Path(extraction_agent.__file__).parents[1] / "config/pipelines/schemas/rtk2/Rtk2Result.json"

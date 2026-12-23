@@ -198,7 +198,7 @@ def test_argon_salary_evidence_in_single_contract_header(mode, extra, decision, 
     assert result["claims"]["value"][0]["is_salary_or_severance"] is expected
 
 
-@pytest.mark.parametrize("answer", ["recovered", "empty", "unquoted", "wrong_total", "already_known"])
+@pytest.mark.parametrize("answer", ["recovered", "empty", "string-null", "unquoted", "wrong_total", "already_known"])
 @pytest.mark.asyncio
 async def test_targeted_principal_retry(monkeypatch, answer):
     principal = MODEL_CLAIM["components"][0]
@@ -224,9 +224,16 @@ async def test_targeted_principal_retry(monkeypatch, answer):
                 item["quote"] = "неподтверждённые 100 руб. основного долга"
             if answer == "wrong_total":
                 item.update(amount="108 руб.", quote=ORDER)
-            return SimpleNamespace(parsed={key: None if answer == "empty" else {
+            payload = {key: None if answer == "empty" else {
                 "items": [item], "complete": True, "quote": ORDER,
-            }, "claim_1_financial_sanctions": None})
+            }, "claim_1_financial_sanctions": None}
+            if answer == "string-null":
+                payload[key] = "null"
+            try:
+                request["validate_reply"](payload, False)
+            except ValueError as exc:
+                pytest.fail(str(exc))
+            return SimpleNamespace(parsed=payload)
         return SimpleNamespace(parsed={"claims_complete": True, "uncertainty": "", "claims": [{
             **MODEL_CLAIM, "components": [principal, PENALTY] if known else [PENALTY],
         }]})
@@ -240,6 +247,7 @@ async def test_targeted_principal_retry(monkeypatch, answer):
         assert fields["total_claimed_amount"]["value"] == row["total_amount"] == "108.00"
     else:
         assert row["principal_debt"] is None
+        assert row["financial_sanctions"] is None
 
 
 @pytest.mark.parametrize("case", ["terminated", "other_applicant", "extra_award", "multiple_rows"])
@@ -667,7 +675,7 @@ async def test_argon_incomplete_reply_keeps_rtk3_evidence_and_requests_review(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["confirmed", "unrelated", "unknown", "empty", "incomplete"])
+@pytest.mark.parametrize("mode", ["confirmed", "unrelated", "unknown", "empty", "blank", "incomplete"])
 async def test_targeted_sanction_confirmation_preserves_known_money(monkeypatch, mode):
     claim = {**MODEL_CLAIM, "components_complete": False, "complete_categories": ["principal_debt"]}
     queries = []
@@ -689,7 +697,12 @@ async def test_targeted_sanction_confirmation_preserves_known_money(monkeypatch,
         answer = {"quote": PENALTY["quote"] if mode != "unrelated" else "другая очередь",
                   "items": [PENALTY], "complete": mode != "incomplete",
                   "relation": "unknown" if mode == "unknown" else "sanctions"}
-        return SimpleNamespace(parsed={"claim_1_financial_sanctions": None if mode == "empty" else answer})
+        payload = {"claim_1_financial_sanctions": {"empty": None, "blank": ""}.get(mode, answer)}
+        try:
+            request["validate_reply"](payload, False)
+        except ValueError as exc:
+            pytest.fail(str(exc))
+        return SimpleNamespace(parsed=payload)
 
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     monkeypatch.setattr(service, "_enrich_creditor_inn", AsyncMock(return_value=None))

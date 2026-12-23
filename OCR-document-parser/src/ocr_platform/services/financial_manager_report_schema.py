@@ -3,6 +3,7 @@
 from datetime import date
 from typing import Annotated, Generic, Literal, TypeVar
 
+from ocr_platform.services.field_retries import NullableValue
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 Money = Annotated[str, StringConstraints(pattern=r"^-?[0-9]+\.[0-9]{2}$")]
@@ -31,7 +32,7 @@ class Source(ReportModel):
 
 
 class Fact(ReportModel, Generic[T]):
-    value: T | None
+    value: NullableValue[T]
     source: Source | None
     reason: Literal["not_stated", "unreadable", "ambiguous", "not_applicable"] | None
 

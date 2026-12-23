@@ -30,6 +30,7 @@ def fields(total, claims):
 
 
 @pytest.mark.parametrize("value,expected", [
+    pytest.param("null", None, id="string-null"), pytest.param("", None, id="empty"),
     (None, None), ("75000.00", "75000.00"), (75000, "75000.00"),
     (38010.25, "38010.25"), (Decimal("1000000"), "1000000.00"), (0, "0.00"),
 ])
