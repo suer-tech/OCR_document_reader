@@ -2,9 +2,23 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any
+from typing import Annotated, Any, TypeVar
+
+from pydantic import BeforeValidator
 
 MAX_EMPTY_FIELD_RETRIES = 3
+T = TypeVar("T")
+
+
+def normalize_model_value(value: Any) -> Any:
+    """Treat whole-string placeholders as JSON null, before type and evidence checks."""
+    if isinstance(value, str) and value.strip().casefold() in {"", "null"}:
+        return None
+    return value
+
+
+# Apply only to nullable model output fields, never to the source transcription.
+NullableValue = Annotated[T | None, BeforeValidator(normalize_model_value)]
 
 
 def required_names(fields_config: dict) -> set[str]:

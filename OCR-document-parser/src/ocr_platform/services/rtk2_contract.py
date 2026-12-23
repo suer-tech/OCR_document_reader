@@ -94,6 +94,11 @@ MUST NOT substitute for a filing date. If only receipt/registration is documente
 return creditor_application_date=null; a human must review it. Quote an explicit
 filing statement separately from any receipt/registration statement.
 Return null when absent. decision_date is the CURRENT ruling's header date.
+For financial_manager_full_name prefer the current manager's full name in the
+nominative case anywhere in the document. If only the surname and initials are
+given, return the surname and initials exactly as printed in the value itself,
+including dots and spacing. Never expand initials. Exclude the judge, debtor,
+nominees and former managers. If unidentified, return JSON null, never a string.
 hearing_date is ONLY an explicitly scheduled hearing of this claim, otherwise null;
 NEVER calculate decision_date + one month or use a deadline for written review.
 review_required is true ONLY for a direct court obligation on the debtor or

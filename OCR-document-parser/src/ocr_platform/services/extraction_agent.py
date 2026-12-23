@@ -18,7 +18,9 @@ from ocr_platform.services.agent_limits import BoundedAgent as Agent
 from ocr_platform.services.model_json import (
     ExtractionStopped, agent_completion, agent_result_type, current_recovery, recover_fields,
 )
-from ocr_platform.services.field_retries import MAX_EMPTY_FIELD_RETRIES, empty_value, merge_missing, required_names
+from ocr_platform.services.field_retries import (
+    MAX_EMPTY_FIELD_RETRIES, NullableValue, empty_value, merge_missing, normalize_model_value, required_names,
+)
 from pydantic import BaseModel, Field, create_model, field_validator
 
 from ocr_platform.observability.logging import get_logger
@@ -69,13 +71,13 @@ logger = get_logger(__name__)
 
 
 class CreditorResult(BaseModel):
-    creditor_name: str | None = Field(
+    creditor_name: NullableValue[str] = Field(
         description="Наименование кредитора, найденное в тексте, или null"
     )
-    creditor_name_web: str | None = Field(
+    creditor_name_web: NullableValue[str] = Field(
         description="Наименование из интернета, если использовался поиск, иначе null"
     )
-    creditor_final: str | None = Field(
+    creditor_final: NullableValue[str] = Field(
         description="ИТОГОВОЕ финальное наименование кредитора после анализа"
     )
     confidence: float = Field(ge=0.0, le=1.0)
@@ -83,7 +85,7 @@ class CreditorResult(BaseModel):
 
 
 class CreditorInnResult(BaseModel):
-    INN: str | None = Field(description="10 или 12 цифр ИНН кредитора")
+    INN: NullableValue[str] = Field(description="10 или 12 цифр ИНН кредитора")
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str
 
@@ -94,7 +96,7 @@ class ClaimsAmountResult(AmountEvidence):
 
 
 class GroundsResult(BaseModel):
-    grounds: str | None = Field(
+    grounds: NullableValue[str] = Field(
         description="Точное значение из списка допустимых оснований, либо null"
     )
     confidence: float = Field(ge=0.0, le=1.0)
@@ -102,7 +104,7 @@ class GroundsResult(BaseModel):
 
 
 class TaxCreditorHeaderResult(BaseModel):
-    creditor_header: str | None = Field(
+    creditor_header: NullableValue[str] = Field(
         description="Дословное имя или наименование кредитора из шапки документа или null"
     )
     confidence: float = Field(ge=0.0, le=1.0)
@@ -110,10 +112,10 @@ class TaxCreditorHeaderResult(BaseModel):
 
 
 class RtkCombinedResult(AmountEvidence):
-    creditor_header: str | None = Field(description="Кредитор дословно из шапки документа или null")
+    creditor_header: NullableValue[str] = Field(description="Кредитор дословно из шапки документа или null")
     creditor_header_confidence: float = Field(ge=0.0, le=1.0)
     creditor_header_reasoning: str
-    creditor_inn: str | None = Field(
+    creditor_inn: NullableValue[str] = Field(
         description="ИНН кредитора (10 или 12 цифр), либо null"
     )
     creditor_inn_confidence: float = Field(ge=0.0, le=1.0)
@@ -126,7 +128,7 @@ class RtkCombinedResult(AmountEvidence):
         description="True, если текст документа содержит искажения/ошибки OCR, из-за которых суммы или другие цифры могут быть прочитаны неверно. False, если текст чёткий и все суммы читаются однозначно."
     )
 
-    grounds: str | None = Field(
+    grounds: NullableValue[str] = Field(
         description="Точное значение из списка допустимых оснований, либо null"
     )
     grounds_confidence: float = Field(ge=0.0, le=1.0)
@@ -144,41 +146,41 @@ class _Rtk2Output(BaseModel):
 class Rtk2Result(_Rtk2Output):
     """Результат извлечения данных из судебного Определения (профиль rtk2)."""
 
-    decision_date: str | None = Field(
+    decision_date: NullableValue[str] = Field(
         description="Дата вынесения определения в формате ДД.ММ.ГГГГ, либо null"
     )
     decision_date_confidence: float = Field(ge=0.0, le=1.0)
     decision_date_reasoning: str
 
-    creditor_name: str | None = Field(description="Полное наименование кредитора текущего требования, именительный падеж; иначе null")
+    creditor_name: NullableValue[str] = Field(description="Полное наименование кредитора текущего требования, именительный падеж; иначе null")
     creditor_name_confidence: float = Field(ge=0.0, le=1.0)
     creditor_name_reasoning: str
     creditor_name_quote: str = Field(description="Дословная цитата с наименованием кредитора текущего требования; пустая строка при отсутствии")
 
-    creditor_application_date: str | None = Field(description="Дата подачи заявления именно этим кредитором, ДД.ММ.ГГГГ; иначе null")
+    creditor_application_date: NullableValue[str] = Field(description="Дата подачи заявления именно этим кредитором, ДД.ММ.ГГГГ; иначе null")
     creditor_application_date_confidence: float = Field(ge=0.0, le=1.0)
     creditor_application_date_reasoning: str
     creditor_application_date_quote: str = Field(description="Дословная цитата: дата, наименование кредитора и факт подачи заявления; пустая строка при отсутствии")
 
-    debtor_full_name: str | None = Field(
+    debtor_full_name: NullableValue[str] = Field(
         description="ФИО должника в именительном падеже (например, 'Кузнецов Александр Александрович'), либо null"
     )
     debtor_full_name_confidence: float = Field(ge=0.0, le=1.0)
     debtor_full_name_reasoning: str
 
-    procedure_type: str | None = Field(
+    procedure_type: NullableValue[str] = Field(
         description="Тип процедуры банкротства: 'реструктуризация долгов' или 'реализация имущества', либо null"
     )
     procedure_type_confidence: float = Field(ge=0.0, le=1.0)
     procedure_type_reasoning: str
 
-    financial_manager_full_name: str | None = Field(
-        description="ФИО финансового управляющего в именительном падеже, либо null"
+    financial_manager_full_name: NullableValue[str] = Field(
+        description="Полное ФИО действующего управляющего в именительном падеже либо фамилия с инициалами как в документе. Если управляющий не установлен, верни null."
     )
     financial_manager_full_name_confidence: float = Field(ge=0.0, le=1.0)
     financial_manager_full_name_reasoning: str
 
-    hearing_date: str | None = Field(
+    hearing_date: NullableValue[str] = Field(
         description=(
             "Только явно назначенная дата заседания по текущему требованию, ДД.ММ.ГГГГ. "
             "Без заседания, без явной даты или при наличии только сроков отзыва/рассмотрения — null. Не вычислять дату."
@@ -187,7 +189,7 @@ class Rtk2Result(_Rtk2Output):
     hearing_date_confidence: float = Field(ge=0.0, le=1.0)
     hearing_date_reasoning: str
 
-    review_required: bool | None = Field(
+    review_required: NullableValue[bool] = Field(
         description=(
             "True — прямая обязанность должника/управляющего подать отзыв, возражения по требованию "
             "или заменяющие отзыв пояснения. False — обязанности нет; общие права и служебные фразы не учитываются. "
@@ -214,10 +216,10 @@ def _rtk2_retry_type(fields):
 
 class Rtk3Claim(BaseModel):
     """Отдельное требование (очередь) в рамках профиля rtk3."""
-    priority_queue: str | None = Field(description="Очередность удовлетворения (например, '3 очередь', 'За реестром'), либо null")
-    principal_debt: float | None = Field(description="Сумма основного долга (включает проценты и госпошлину, исключает судебные расходы, как в ТЗ).")
-    financial_sanctions: float | None = Field(description="Сумма финансовых санкций (пени, неустойки, штрафы).")
-    total_amount: float | None = Field(description="Общая сумма по данной очереди (основной долг + санкции).")
+    priority_queue: NullableValue[str] = Field(description="Очередность удовлетворения (например, '3 очередь', 'За реестром'), либо null")
+    principal_debt: NullableValue[float] = Field(description="Сумма основного долга (включает проценты и госпошлину, исключает судебные расходы, как в ТЗ).")
+    financial_sanctions: NullableValue[float] = Field(description="Сумма финансовых санкций (пени, неустойки, штрафы).")
+    total_amount: NullableValue[float] = Field(description="Общая сумма по данной очереди (основной долг + санкции).")
     claimed_amount: str | None = Field(
         default=None,
         pattern=r"^[0-9]+\.[0-9]{2}$",
@@ -231,33 +233,33 @@ class Rtk3Claim(BaseModel):
     @field_validator("claimed_amount", mode="before")
     @classmethod
     def normalize_claimed_amount(cls, value: Any) -> str | None:
-        return format_claimed_amount(value)
+        return format_claimed_amount(normalize_model_value(value))
 
 
 class Rtk3ClaimsResult(BaseModel):
-    value: list[Rtk3Claim] | None
+    value: NullableValue[list[Rtk3Claim]]
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str | None
 
 class Rtk3Result(BaseModel):
     """Результат извлечения данных из профиля rtk3 (ЕФРСБ Включение кредитора)."""
-    inclusion_date: str | None = Field(description="Дата вынесения определения в формате ДД.ММ.ГГГГ, либо null")
+    inclusion_date: NullableValue[str] = Field(description="Дата вынесения определения в формате ДД.ММ.ГГГГ, либо null")
     inclusion_date_confidence: float = Field(ge=0.0, le=1.0)
     inclusion_date_reasoning: str
 
-    creditor: str | None = Field(description="Наименование кредитора")
+    creditor: NullableValue[str] = Field(description="Наименование кредитора")
     creditor_confidence: float = Field(ge=0.0, le=1.0)
     creditor_reasoning: str
 
-    total_claimed_amount: float | None = Field(description="Общая сумма заявленных требований по всему документу")
+    total_claimed_amount: NullableValue[float] = Field(description="Общая сумма заявленных требований по всему документу")
     total_claimed_amount_confidence: float = Field(ge=0.0, le=1.0)
     total_claimed_amount_reasoning: str
 
-    claims: list[Rtk3Claim] | None = Field(description="Список требований (разбивка по очередям)")
+    claims: NullableValue[list[Rtk3Claim]] = Field(description="Список требований (разбивка по очередям)")
     claims_confidence: float = Field(ge=0.0, le=1.0)
     claims_reasoning: str
 
-    grounds: str | None = Field(description="Основания возникновения задолженности (например, реквизиты договоров)")
+    grounds: NullableValue[str] = Field(description="Основания возникновения задолженности (например, реквизиты договоров)")
     grounds_confidence: float = Field(ge=0.0, le=1.0)
     grounds_reasoning: str
 
@@ -268,6 +270,8 @@ class Rtk3Result(BaseModel):
     has_text_distortions: bool = Field(description="True, если текст документа содержит искажения/ошибки OCR. False, если текст чёткий.")
 
 class GenericFieldResult(BaseModel):
+    _normalize_value = field_validator("value", mode="before")(normalize_model_value)
+
     value: Any = Field(description="Извлеченное значение поля, либо null")
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str | None
@@ -283,97 +287,97 @@ class EarlyReportRequiredResult(BaseModel):
 
 
 class CourtDecisionResult(BaseModel):
-    debtor_last_name: str | None = Field(
+    debtor_last_name: NullableValue[str] = Field(
         description="Фамилия должника в именительном падеже, либо null"
     )
-    debtor_first_name: str | None = Field(
+    debtor_first_name: NullableValue[str] = Field(
         description="Имя должника в именительном падеже, либо null"
     )
-    debtor_patronymic: str | None = Field(
+    debtor_patronymic: NullableValue[str] = Field(
         description="Отчество должника в именительном падеже, либо null"
     )
     debtor_name_confidence: float = Field(ge=0.0, le=1.0)
     debtor_name_reasoning: str
 
-    debtor_gender: str | None = Field(
+    debtor_gender: NullableValue[str] = Field(
         description="Пол должника: 'Мужской' или 'Женский', определяется по ФИО (имени и отчеству), либо null"
     )
     debtor_gender_confidence: float = Field(ge=0.0, le=1.0)
     debtor_gender_reasoning: str
 
-    debtor_birth_place: str | None = Field(
+    debtor_birth_place: NullableValue[str] = Field(
         description="Место рождения должника (например, 'гор. Москва' или 'д. Ивановка'), либо null"
     )
     debtor_birth_place_confidence: float = Field(ge=0.0, le=1.0)
     debtor_birth_place_reasoning: str
 
-    debtor_snils: str | None = Field(
+    debtor_snils: NullableValue[str] = Field(
         description="СНИЛС должника (формат 'XXX-XXX-XXX XX' или 'XXXXXXXXXXX'), либо null"
     )
     debtor_snils_confidence: float = Field(ge=0.0, le=1.0)
     debtor_snils_reasoning: str
 
-    debtor_registration_address: str | None = Field(
+    debtor_registration_address: NullableValue[str] = Field(
         description="Адрес регистрации должника (например, 'г. Москва, ул. Ленина, д. 1, кв. 1'), либо null"
     )
     debtor_registration_address_confidence: float = Field(ge=0.0, le=1.0)
     debtor_registration_address_reasoning: str
 
-    debtor_inn: str | None = Field(
+    debtor_inn: NullableValue[str] = Field(
         description="ИНН должника (10 или 12 цифр), либо null"
     )
     debtor_inn_confidence: float = Field(ge=0.0, le=1.0)
     debtor_inn_reasoning: str
 
-    judge_full_name: str | None = Field(
+    judge_full_name: NullableValue[str] = Field(
         description="ФИО судьи в формате 'Фамилия И.О.' или 'Фамилия Имя Отчество', либо null"
     )
     judge_full_name_confidence: float = Field(ge=0.0, le=1.0)
     judge_full_name_reasoning: str
 
-    financial_manager_full_name: str | None = Field(
+    financial_manager_full_name: NullableValue[str] = Field(
         description="ФИО финансового (арбитражного) управляющего, утвержденного судом, в именительном падеже, либо null"
     )
     financial_manager_full_name_confidence: float = Field(ge=0.0, le=1.0)
     financial_manager_full_name_reasoning: str
 
-    court_name: str | None = Field(
+    court_name: NullableValue[str] = Field(
         description="Полное название арбитражного суда, либо null"
     )
     court_name_confidence: float = Field(ge=0.0, le=1.0)
     court_name_reasoning: str
 
-    procedure_type: str | None = Field(
+    procedure_type: NullableValue[str] = Field(
         description="Тип процедуры банкротства: 'реализация имущества гражданина', 'реструктуризация долгов', либо null"
     )
     procedure_type_confidence: float = Field(ge=0.0, le=1.0)
     procedure_type_reasoning: str
 
-    motivating_part: str | None = Field(
+    motivating_part: NullableValue[str] = Field(
         description="Текст мотивировочной части судебного решения (между 'УСТАНОВИЛ' и 'РЕШИЛ'), либо null"
     )
     motivating_part_confidence: float = Field(ge=0.0, le=1.0)
     motivating_part_reasoning: str
 
-    resolutive_part: str | None = Field(
+    resolutive_part: NullableValue[str] = Field(
         description="Текст резолютивной части (после 'РЕШИЛ'/'ОПРЕДЕЛИЛ'), либо null"
     )
     resolutive_part_confidence: float = Field(ge=0.0, le=1.0)
     resolutive_part_reasoning: str
 
-    document_basis: str | None = Field(
+    document_basis: NullableValue[str] = Field(
         description="Основание: 'Решение' (если документ содержит 'РЕШИЛ') или 'Определение' (если документ содержит 'ОПРЕДЕЛИЛ'), либо null"
     )
     document_basis_confidence: float = Field(ge=0.0, le=1.0)
     document_basis_reasoning: str
 
-    decision_date: str | None = Field(
+    decision_date: NullableValue[str] = Field(
         description="Дата полного текста решения в формате ДД.ММ.ГГГГ, либо null. Ищи фразу 'Полный текст решения изготовлен' или 'Решение изготовлено'."
     )
     decision_date_confidence: float = Field(ge=0.0, le=1.0)
     decision_date_reasoning: str
 
-    resolutive_part_date: str | None = Field(
+    resolutive_part_date: NullableValue[str] = Field(
         description="Дата резолютивной части решения в формате ДД.ММ.ГГГГ, либо null. Ищи фразу 'Резолютивная часть решения объявлена'."
     )
     resolutive_part_date_confidence: float = Field(ge=0.0, le=1.0)
@@ -387,67 +391,67 @@ class CourtDecisionResult(BaseModel):
 class PassportMainResult(BaseModel):
     """Результат извлечения данных с главной страницы (разворота) паспорта РФ."""
 
-    passport_series: str | None = Field(
+    passport_series: NullableValue[str] = Field(
         description="Серия паспорта (4 цифры), либо null"
     )
     passport_series_confidence: float = Field(ge=0.0, le=1.0)
     passport_series_reasoning: str
 
-    passport_number: str | None = Field(
+    passport_number: NullableValue[str] = Field(
         description="Номер паспорта (6 цифр), либо null"
     )
     passport_number_confidence: float = Field(ge=0.0, le=1.0)
     passport_number_reasoning: str
 
-    last_name: str | None = Field(
+    last_name: NullableValue[str] = Field(
         description="Фамилия владельца паспорта в именительном падеже, либо null"
     )
     last_name_confidence: float = Field(ge=0.0, le=1.0)
     last_name_reasoning: str
 
-    first_name: str | None = Field(
+    first_name: NullableValue[str] = Field(
         description="Имя владельца паспорта в именительном падеже, либо null"
     )
     first_name_confidence: float = Field(ge=0.0, le=1.0)
     first_name_reasoning: str
 
-    patronymic: str | None = Field(
+    patronymic: NullableValue[str] = Field(
         description="Отчество владельца паспорта в именительном падеже, либо null"
     )
     patronymic_confidence: float = Field(ge=0.0, le=1.0)
     patronymic_reasoning: str
 
-    gender: str | None = Field(
+    gender: NullableValue[str] = Field(
         description="Пол владельца паспорта: 'Мужской' или 'Женский', либо null"
     )
     gender_confidence: float = Field(ge=0.0, le=1.0)
     gender_reasoning: str
 
-    birth_date: str | None = Field(
+    birth_date: NullableValue[str] = Field(
         description="Дата рождения владельца паспорта в формате ДД.ММ.ГГГГ, либо null"
     )
     birth_date_confidence: float = Field(ge=0.0, le=1.0)
     birth_date_reasoning: str
 
-    birth_place: str | None = Field(
+    birth_place: NullableValue[str] = Field(
         description="Место рождения владельца паспорта, либо null"
     )
     birth_place_confidence: float = Field(ge=0.0, le=1.0)
     birth_place_reasoning: str
 
-    issue_date: str | None = Field(
+    issue_date: NullableValue[str] = Field(
         description="Дата выдачи паспорта в формате ДД.ММ.ГГГГ, либо null"
     )
     issue_date_confidence: float = Field(ge=0.0, le=1.0)
     issue_date_reasoning: str
 
-    department_code: str | None = Field(
+    department_code: NullableValue[str] = Field(
         description="Код подразделения (формат XXX-XXX), либо null"
     )
     department_code_confidence: float = Field(ge=0.0, le=1.0)
     department_code_reasoning: str
 
-    issued_by: str | None = Field(
+    issued_by: NullableValue[str] = Field(
         description="Наименование органа, выдавшего паспорт, либо null"
     )
     issued_by_confidence: float = Field(ge=0.0, le=1.0)
@@ -461,7 +465,7 @@ class PassportMainResult(BaseModel):
 class PassportRegistrationResult(BaseModel):
     """Результат извлечения данных со страницы прописки паспорта РФ."""
 
-    registration_address: str | None = Field(
+    registration_address: NullableValue[str] = Field(
         description="Адрес регистрации (прописки), либо null"
     )
     registration_address_confidence: float = Field(ge=0.0, le=1.0)
@@ -1285,7 +1289,7 @@ extraction_agent_with_tools = agent_generic_with_tools
 
 # Вспомогательные модели и агенты для верификации кредитора
 class CompanyNameResult(BaseModel):
-    company_name: str | None = Field(
+    company_name: NullableValue[str] = Field(
         description="Official company or organization name found in internet search results, or null"
     )
     reasoning: str | None = Field(
@@ -2027,11 +2031,10 @@ async def _run_agent_extraction_impl(
             )
             combined_prompt_parts = []
             for f in present_rtk2_fields:
-                f_instruction = get_field_instruction(
-                    profile_id or "rtk2",
-                    f,
-                    default=fields_config[f].get("prompt_instruction", ""),
-                )
+                # The older remote manager instruction explicitly discards initials.
+                f_instruction = fields_config[f].get("prompt_instruction", "")
+                if f != "financial_manager_full_name":
+                    f_instruction = get_field_instruction("rtk2", f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
             combined_prompt = (
@@ -2566,8 +2569,10 @@ async def _run_agent_extraction_impl(
 
         elif extraction_method in ["llm", "llm_with_tools", "llm_claims_amount"]:
             prompt_instruction = field_def.get("prompt_instruction", "")
-            # Keep RTK evidence rules and the grounds list aligned with local validation.
-            if (profile_id, field_name) not in {("rtk", "claims_amount"), ("rtk", "grounds")}:
+            # Keep these field instructions aligned with local validation on fallback too.
+            if (profile_id, field_name) not in {
+                ("rtk", "claims_amount"), ("rtk", "grounds"), ("rtk2", "financial_manager_full_name"),
+            }:
                 prompt_instruction = get_field_instruction(profile_id or "", field_name, default=prompt_instruction)
             if profile_id == "rtk3" and field_name == "claims":
                 prompt_instruction += "\n\n" + field_def.get("claimed_amount_instruction", "")
@@ -3013,7 +3018,7 @@ async def _run_agent_extraction_impl(
                                 await asyncio.sleep(15)
 
                     data = result.data
-                    val = data.value
+                    val = normalize_model_value(data.value)
                     if profile_id == "rtk3" and field_name == "claims" and val is not None:
                         val = [claim.model_dump() for claim in val]
                     confidence = data.confidence

@@ -295,8 +295,8 @@
 | `decision_date` | да | основной | Дата текущего определения. Сверка с шапкой, календарём и конкурирующими датами. | Без отдельной цитаты | [D01](LLM_VALIDATOR_MISMATCHES.md#d01) · [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
 | `debtor_full_name` | да | основной | ФИО должника. Схема ответа и обязательность. В rtk2_issues нет отдельной проверки каждой части ФИО. | Без отдельной цитаты | [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
 | `procedure_type` | да | основной | Тип процедуры. Схема ответа и обязательность. В rtk2_issues нет отдельной проверки категории по цитате. | Без отдельной цитаты | [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
-| `financial_manager_full_name` | нет | основной | ФИО управляющего. Сочетание фамилии с инициалами не считается полным именем. | Без отдельной цитаты | [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
-| `hearing_date` | нет | основной | Дата заседания. Проверка назначения в распоряжении суда. Срок представления документов сам по себе датой заседания не является. | Без отдельной цитаты | [T04](LLM_VALIDATOR_MISMATCHES.md#t04) · [D01](LLM_VALIDATOR_MISMATCHES.md#d01) · [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
+| `financial_manager_full_name` | нет | основной | Приоритет у полного ФИО. Если указаны только фамилия и инициалы действующего управляющего, сохранить их без расшифровки. | Без отдельной цитаты | [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
+| `hearing_date` | нет | основной | Пустая строка и строка `"null"` приводятся к `null` до передачи предложения на проверку. Дату заседания определяет назначение в распоряжении суда. Срок представления документов сам по себе датой заседания не является. | Без отдельной цитаты | [T04](LLM_VALIDATOR_MISMATCHES.md#t04) · [D01](LLM_VALIDATOR_MISMATCHES.md#d01) · [S03](LLM_VALIDATOR_MISMATCHES.md#s03) |
 | `review_required` | да | основной | Обязанность представить отзыв. Проверяются логический тип, адресат и обязательность распоряжения. Учитывается разница между обязанностью и правом возражать. | `review_required_quote` | [T05](LLM_VALIDATOR_MISMATCHES.md#t05) |
 
 **Проверить при аудите** — сопоставить даты подачи, поступления и принятия, исключить перенос дат из других заявлений. Проверить предложения представить отзыв и отдельное право участников возражать.
@@ -327,11 +327,11 @@
 
 | Ответ или источник | Как используется |
 | --- | --- |
-| `claims_complete`, `document_included_total`, `uncertainty` | Полнота списка, общий итог акта и оговорки модели. У [общего итога](../../OCR-document-parser/src/ocr_platform/services/rtk3_regex_candidates.py) проверяются `amount`, `scope`, `quote` и признак `principal_by_remainder`. Итог проверяется отдельно от сумм строк. |
+| `claims_complete`, `document_included_total`, `uncertainty` | Полнота списка, общий итог акта и оговорки модели. У [общего итога](../../OCR-document-parser/src/ocr_platform/services/rtk3_regex_candidates.py) проверяются `amount`, `scope`, `quote`. Итог проверяется отдельно от сумм строк. |
 | `claims[].decision_quote`, `breakdown_quote`, `uncertainty` | Связь с включённым требованием и его разбивкой. Для `contract_number` код извлекает реквизит из текста. В основной схеме `ClaimEvidence` нет самостоятельного ответа с этим ключом. |
 | `priority_queue.value`, `priority_queue.quote` | Основание и допустимое значение очереди `priority_queue`. |
 | `components[].kind`, `amount`, `quote` | Подтверждение денежных фрагментов. В `principal_debt` входят `principal`, `interest`, `prior_cost`, `contract_cost`. Отдельно проверяются `sanction` → `financial_sanctions` и `duty` → `pau_only_amount`. |
-| `components_complete`, `complete_categories`, `principal_by_remainder` | Полнота по категориям и допустимость вывода суммы по остатку. Пропущенная категория сама по себе не доказывает ноль. |
+| `components_complete`, `complete_categories` | Код определяет возможность расчёта по остатку по составу строки, итогу, его охвату и полноте вычетов. Пропущенная категория сама по себе не доказывает ноль. |
 | `included_total.value`, `included_total.quote`, `total_scope` | Проверка итога строки с учётом того, включена ли пошлина. При полной разбивке `claimed_amount` равен сумме основного долга и санкций, `total_amount` включает также пошлину строки. |
 | `pledge_resolution`, `pledge_quote`, `document_pledge.value`, `document_pledge.quote` | Согласование решения о залоге по строке и акту. Код выводит `secured_by_pledge`. |
 | `is_salary_or_severance`, `salary_quote` | Подтверждение природы выплаты в конкретном требовании. |

@@ -33,6 +33,7 @@ from ocr_platform.services.field_retries import (
     MAX_EMPTY_FIELD_RETRIES,
     empty_value,
     merge_missing,
+    normalize_model_value,
     required_names,
 )
 
@@ -212,6 +213,7 @@ def _parse_fields(content: str, profile: dict[str, Any], *, from_text: bool = Fa
     if not isinstance(data, dict) or set(data) != expected:
         raise ValueError("Passport vision returned unexpected or missing fields")
     raw_text = data.pop("raw_text")
+    data = {name: normalize_model_value(value) for name, value in data.items()}
     if not isinstance(raw_text, str):
         raise ValueError("Passport vision raw_text must be a string")  # noqa: TRY004 - Invalid provider JSON is a value error.
     source_reason = (

@@ -212,17 +212,19 @@ def validate_fields_reply(data: dict, schema, *, partial=False, allow_absent=Fal
         raise LlmResponseFailure("empty_fields")
     if not partial:
         try:
-            schema.model_validate(data)
+            data = schema.model_validate(data).model_dump(exclude_unset=True)
         except ValidationError as exc:
             raise LlmResponseFailure("invalid_schema") from exc
     valid = {}
     for name in data.keys() & schema.model_fields.keys():
         if partial:
             try:
-                TypeAdapter(schema.model_fields[name].rebuild_annotation()).validate_python(data[name])
+                adapter = TypeAdapter(schema.model_fields[name].rebuild_annotation())
+                valid[name] = adapter.dump_python(adapter.validate_python(data[name]), exclude_unset=True)
             except ValidationError:
                 continue
-        valid[name] = data[name]
+        else:
+            valid[name] = data[name]
     if not valid:
         raise LlmResponseFailure("invalid_schema")
     if allow_absent:

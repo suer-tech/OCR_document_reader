@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from ocr_platform.services import rtk3_requisites as req
+from ocr_platform.services.field_retries import NullableValue
 from ocr_platform.services.rtk3_evidence import (
     AMOUNT, AMOUNTS, DUPLICATED_RUBLE_UNIT, CATEGORY_FIELDS, OPERATIVE, SEPARATE_SANCTIONS, Component, Fact, compact, excluded_component, previous_cost,
     remove_currency_page_marker, source_case,
@@ -25,7 +26,7 @@ class Components(BaseModel):
 
 class Salary(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    value: bool | None
+    value: NullableValue[bool]
     quote: str
 
 
@@ -34,7 +35,6 @@ class CourtTotal(BaseModel):
     amount: str
     scope: Literal["with_duty", "without_duty", "unknown"]
     quote: str
-    principal_by_remainder: bool = False
 
 
 @dataclass
@@ -652,15 +652,17 @@ def pledge_candidate(quote: str) -> Fact | None:
     return Fact(value=label, quote=evidence)
 
 
+QUALIFIED_PENALTY = re.compile(
+    r"\b(?:пени|неустойк\w*)\s+[^,;.]{1,140},\s*начисленн\w*\s+на\s+[^,;.]{1,140}[-–—]\s*$", re.I,
+)
+
+
 def _component_quote(text: str, match: re.Match, lower: int, upper: int, *, amount_first: bool) -> str:
     before = text[lower:match.start()]
     preceding = re.split(r";|,(?![0-9])|(?<!\d)\.(?!\d)", before)[-1]
     if not amount_first:
         # The qualifier after the comma belongs to the same penalty label.
-        penalty = re.search(
-            r"\b(?:пени|неустойк\w*)\s+[^,;.]{1,140},\s*начисленн\w*\s+на\s+[^,;.]{1,140}[-–—]\s*$",
-            before, re.I,
-        )
+        penalty = QUALIFIED_PENALTY.search(before)
         if penalty:
             preceding = penalty[0]
     tail = text[match.end():upper]

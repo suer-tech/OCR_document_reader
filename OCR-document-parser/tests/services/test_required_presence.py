@@ -15,6 +15,11 @@ DATE = "creditor_application_date"
 PROC = "procedure_type"
 
 
+@pytest.fixture(params=[None, "null", ""], ids=["absent", "string-null", "empty"])
+def missing(request):
+    return request.param
+
+
 def reply(**changes):
     data = {}
     for key, info in fields().items():
@@ -30,6 +35,33 @@ def score(key, value):
     return SimpleNamespace(parsed={"answers": {key: {"type": "noul", "noul": value}}})
 
 
+def test_rtk2_required_retry_values(missing):
+    profile = load_profile("rtk2")
+    keys = [name for name, spec in profile["fields"].items()
+            if spec["required"] and name in extraction_agent.Rtk2Result.model_fields]
+    original = reply().data.model_dump()
+    for key in keys:
+        retry = extraction_agent._rtk2_retry_type([key])
+        payload = {name: original[name] for name in retry.model_fields}
+        payload[key] = missing
+        assert retry.model_validate(payload).model_dump() == {**payload, key: None}
+    assert reply(review_required=False).data.review_required is False
+
+
+@pytest.mark.parametrize("partial", [True, False], ids=["partial", "full"])
+def test_empty_finding_in_model_reply(partial, missing):
+    from ocr_platform.services import model_json
+    from ocr_platform.services.rtk3_evidence import Fact
+    from pydantic import create_model
+
+    schema = create_model("Debtor", debtor_inn=(Fact, ...))
+    payload = {"debtor_inn": {"value": missing, "quote": ""}}
+    with pytest.raises(model_json.LlmResponseFailure, match="empty_fields"):
+        model_json.validate_fields_reply(payload, schema, partial=partial)
+    model_json.validate_fields_reply(payload, schema, partial=partial, allow_absent=True)
+    assert payload["debtor_inn"]["value"] == missing
+
+
 def setup_agent(monkeypatch, *responses):
     agent = AsyncMock(side_effect=responses)
     monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", agent)
@@ -39,9 +71,9 @@ def setup_agent(monkeypatch, *responses):
 
 
 @pytest.mark.asyncio
-async def test_presence_worker(monkeypatch, tmp_path):
+async def test_presence_worker(monkeypatch, tmp_path, missing):
     text = TEXT.replace("28.08.2026 ", "") + " Введена реализация имущества."
-    agent = setup_agent(monkeypatch, reply(creditor_application_date=None, procedure_type=None,
+    agent = setup_agent(monkeypatch, reply(creditor_application_date=missing, procedure_type=missing,
                                          creditor_name_quote=FILING[11:]),
                         reply(creditor_name="Другой", debtor_full_name="Другой"))
     def assess(**request):
@@ -99,8 +131,8 @@ async def test_receipt_only_requires_review(monkeypatch, tmp_path, probability):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["null", "unavailable", "second", "uncertain", "invalid", "error"])
-async def test_unresolved(monkeypatch, mode):
-    first = reply(creditor_application_date=None)
+async def test_unresolved(monkeypatch, mode, missing):
+    first = reply(creditor_application_date=missing)
     second = reply(creditor_application_date="23.08.2026") if mode == "invalid" else first
     agent = setup_agent(monkeypatch, first, TimeoutError() if mode == "error" else second)
     scores = {"second": [TimeoutError(), score(DATE, .01)], "unavailable": [None, score(DATE, True)],
@@ -232,14 +264,14 @@ def no_data(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile_id,key", [("passport_main", "birth_place"),
                                             ("passport_registration", "registration_address")])
-async def test_passport_presence(monkeypatch, no_data, profile_id, key):
+async def test_passport_presence(monkeypatch, no_data, profile_id, key, missing):
     import json
 
     import httpx
     from test_field_retries import passport_answer
 
     profile = load_profile(profile_id)
-    answer = passport_answer(profile, **{key: None})
+    answer = passport_answer(profile, **{key: missing})
     provider = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("POST", "https://test.invalid"),
         json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(answer)}}]}))
     monkeypatch.setattr(httpx.AsyncClient, "post", provider)
@@ -250,13 +282,13 @@ async def test_passport_presence(monkeypatch, no_data, profile_id, key):
 
 
 @pytest.mark.asyncio
-async def test_rtk_presence(monkeypatch, no_data):
+async def test_rtk_presence(monkeypatch, no_data, missing):
     from test_rtk_identity import BANK, response
 
     from ocr_platform.services import rtk_identity
 
     data = response(BANK, None)
-    data.data.grounds = None
+    data.data = extraction_agent.RtkCombinedResult.model_validate({**vars(data.data), "grounds": missing})
     provider = AsyncMock(return_value=data)
     monkeypatch.setattr(extraction_agent.agent_rtk_combined, "run", provider)
     monkeypatch.setattr(rtk_identity, "dadata_party_suggestions", lambda *a, **k: [])
@@ -268,13 +300,13 @@ async def test_rtk_presence(monkeypatch, no_data):
 
 
 @pytest.mark.asyncio
-async def test_rtk3_presence(monkeypatch, no_data):
+async def test_rtk3_presence(monkeypatch, no_data, missing):
     from ocr_platform.services import rtk3_regex_jev as service
 
     def request(**kw):
         if kw["request_type"] == "decisions":
             return None
-        payload = {"debtor_inn": {"value": None, "quote": ""},
+        payload = {"debtor_inn": {"value": missing, "quote": ""},
                    "creditor": {"value": "Банк Русский Стандарт", "quote": FILING}}
         kw["validate_reply"](payload, False)
         return SimpleNamespace(parsed=payload, winner_model="test")
@@ -289,7 +321,7 @@ async def test_rtk3_presence(monkeypatch, no_data):
 
 
 @pytest.mark.asyncio
-async def test_court_presence(monkeypatch, no_data):
+async def test_court_presence(monkeypatch, no_data, missing):
     from test_court_selective_llm import field
 
     from ocr_platform.services import court_selective_llm
@@ -297,7 +329,7 @@ async def test_court_presence(monkeypatch, no_data):
     profile = load_profile("court_decision_ru").copy()
     key = "decision_date"
     profile["fields"] = {key: {**profile["fields"][key], "regex_jev_mode": "direct_llm"}}
-    provider = Mock(return_value=SimpleNamespace(parsed={key: field(None, evidence="")}, winner_model="test"))
+    provider = Mock(return_value=SimpleNamespace(parsed={key: field(missing, evidence="")}, winner_model="test"))
     monkeypatch.setattr(court_selective_llm, "call_llm_json_with_fallback", provider)
     result = await simple_extract_fields(TEXT, profile, "court_decision_ru", "run", "doc")
     assert no_data.call_count == provider.call_count == 1
@@ -305,14 +337,36 @@ async def test_court_presence(monkeypatch, no_data):
 
 
 @pytest.mark.asyncio
-async def test_application_presence(monkeypatch, no_data):
+@pytest.mark.parametrize("key", ["financial_manager_full_name", "procedure_end_date_is_calculated"])
+async def test_court_optional_placeholder(monkeypatch, missing, key):
+    from ocr_platform.services import court_selective_llm
+    from test_court_calculated_flag import CASES, HEADER
+    from test_court_selective_llm import field
+
+    profile = load_profile("court_decision_ru").copy()
+    profile["fields"] = {key: profile["fields"][key]}
+    text = HEADER + CASES[2][0]
+    provider = Mock(return_value=SimpleNamespace(parsed={key: field(missing, evidence="")}, winner_model="test"))
+    monkeypatch.setattr(court_selective_llm, "call_llm_json_with_fallback", provider)
+    judge = Mock(return_value=None)
+    monkeypatch.setattr(field_review, "request_presence", judge)
+    monkeypatch.setattr(field_review, "request_decision", judge)
+    result = await simple_extract_fields(text, profile, "court_decision_ru", "run", "doc")
+    assert provider.call_count == 1
+    judge.assert_not_called()
+    assert result[key]["value"] is None
+    assert not result[key].get("validation_issue")
+
+
+@pytest.mark.asyncio
+async def test_application_presence(monkeypatch, no_data, missing):
     from test_bankruptcy_application_llm import TEXT as application
     from test_bankruptcy_application_llm import answer
 
     from ocr_platform.services import bankruptcy_application_llm
 
     key = "birth_place"
-    provider = Mock(side_effect=lambda **kw: answer(kw, values={key: None}))
+    provider = Mock(side_effect=lambda **kw: answer(kw, values={key: missing}))
     monkeypatch.setattr(bankruptcy_application_llm, "call_llm_json_with_fallback", provider)
     pid = "bankruptcy_application"
     result = await simple_extract_fields(application, load_profile(pid), pid, "run", "doc")
@@ -321,8 +375,28 @@ async def test_application_presence(monkeypatch, no_data):
     assert field_review.confirmed_absent(result[key])
 
 
+def test_excluded_creditor_nulls_preserve_restriction(missing):
+    from ocr_platform.services import procedure_completion as completion
+
+    text = "Не применять освобождение к требованиям публичного акционерного общества «Сбербанк России» по акту от 19 ноября 2024 года."
+    names = ("creditor_name", "creditor_inn", "amount", "basis_act_date")
+    item = completion.ExcludedCreditor(**dict.fromkeys(names, missing), restriction_text=text, basis_text=text)
+    expected = dict.fromkeys(names) | {"restriction_text": text, "basis_text": text}
+    assert item.model_dump() == expected
+    pid = "procedure_completion"
+    review = field_review.Review(text, load_profile(pid), pid, "run", "doc")
+    token = field_review.current.set(review)
+    try:
+        output = {}
+        completion._excluded_creditors([item], text, output)
+        assert output["value"] == [expected]
+        assert not review.disputes
+    finally:
+        field_review.current.reset(token)
+
+
 @pytest.mark.asyncio
-async def test_completion_presence(monkeypatch, no_data):
+async def test_completion_presence(monkeypatch, no_data, missing):
     import test_procedure_completion as sample
 
     from ocr_platform.services import procedure_completion
@@ -330,6 +404,7 @@ async def test_completion_presence(monkeypatch, no_data):
     text = f"{sample.HEADER}\nОПРЕДЕЛИЛ:\n{sample.START}\n{sample.RELEASE}\n{sample.MANAGER}\n{sample.END}"
     payload = sample.evidence(judicial_act_date=sample.fact(),
                               document_is_completion_act=sample.fact(True, "ОПРЕДЕЛИЛ: " + sample.START, "resolutive_part"))
+    payload["judicial_act_date"]["value"] = missing
     provider = Mock(return_value=SimpleNamespace(parsed=payload, winner_model="test"))
     monkeypatch.setattr(procedure_completion, "call_llm_json_with_fallback", provider)
     pid = "procedure_completion"
@@ -339,13 +414,14 @@ async def test_completion_presence(monkeypatch, no_data):
 
 
 @pytest.mark.asyncio
-async def test_report_presence(monkeypatch, no_data, field_judge):
+async def test_report_presence(monkeypatch, no_data, field_judge, missing):
     from test_financial_manager_report import REPORT_TEXT, fact, model_report
 
     from ocr_platform.services import financial_manager_report
 
     data = model_report(page=1)
     data["report_date"] = fact()
+    data["report_date"]["value"] = missing
     provider = Mock(return_value=SimpleNamespace(parsed=data, winner_model="test"))
     monkeypatch.setattr(financial_manager_report, "call_llm_json_with_fallback", provider)
     pid = "financial_manager_report"
@@ -357,7 +433,7 @@ async def test_report_presence(monkeypatch, no_data, field_judge):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
-async def test_only_missing_case(monkeypatch, present):
+async def test_only_missing_case(monkeypatch, present, missing):
     from ocr_platform.services import case_lookup, rtk3_regex_jev
 
     number = "А01-123/2026"
@@ -365,7 +441,7 @@ async def test_only_missing_case(monkeypatch, present):
     profile = load_profile("rtk3")
     result = {"case_number": {"value": number}, "document_case_number": {"value": None}}
     judge = Mock(return_value=score("document_case_number", float(present)))
-    gateway = Mock(side_effect=[SimpleNamespace(parsed={"case_number": None, "quote": None}),
+    gateway = Mock(side_effect=[SimpleNamespace(parsed={"case_number": missing, "quote": None}),
                                 SimpleNamespace(parsed={"case_number": number + "-2", "quote": text})])
     monkeypatch.setattr(field_review, "request_presence", judge)
     monkeypatch.setattr(case_lookup, "call_llm_json_with_fallback", gateway)
@@ -435,15 +511,18 @@ async def test_main_number_retry_budget(monkeypatch, presence_yes, field_judge, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count,amounts", [
-    (1, []), (None, [500]), (1, None), (None, None),
-], ids=["empty", "no-count", "no-list", "null"])
+    (1, []), (None, [500]), (1, None), (None, None), ("null", "null"),
+], ids=["empty", "no-count", "no-list", "null", "string-null"])
 async def test_rtk_amount_components(monkeypatch, no_data, count, amounts):
     from test_rtk_identity import BANK, response
 
     from ocr_platform.services import rtk_identity
 
     data = response(BANK, None)
-    data.data.commitments_count, data.data.amounts = count, amounts
+    data.data = extraction_agent.RtkCombinedResult.model_validate({
+        **vars(data.data), "commitments_count": count, "amounts": amounts, "document_total_quote": "null",
+    })
+    assert data.data.document_total_quote is None
     retry = AsyncMock(return_value=SimpleNamespace(data=SimpleNamespace(
         commitments_count=None, amounts=None, confidence=0, reasoning="Не установлено",
     )))
@@ -454,7 +533,7 @@ async def test_rtk_amount_components(monkeypatch, no_data, count, amounts):
     profile = load_profile("rtk")
     result = await simple_extract_fields(text, profile, "rtk", "run", "doc")
     assert result["claims_amount"]["value"] is None
-    if amounts is None and count is None:
+    if amounts in (None, "null") and count in (None, "null"):
         retry.assert_not_called()
         assert field_review.confirmed_absent(result["claims_amount"])
         assert no_data.call_count == 1

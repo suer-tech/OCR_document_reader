@@ -25,7 +25,7 @@ def answer(order=ORDER, refs=REFS):
     rows = []
     for ref in refs:
         row = claim(order, None, queue_quote="третьей очереди")
-        row.update(breakdown_quote=ref, components_complete=False, principal_by_remainder=False,
+        row.update(breakdown_quote=ref, components_complete=False,
                    included_total={"value": None, "quote": ""}, total_scope="unknown")
         rows.append(row)
     return {"claims_complete": True, "claims": rows, "uncertainty": "Суммы по договорам не выделены.",

@@ -286,12 +286,78 @@ async def test_combined_extraction_requests_new_fields_and_guards_stale_remote_p
     assert run.await_count == 1
     assert "NEVER calculate" in run.call_args.args[0]
     assert "<field>_confidence" in run.call_args.args[0]
+    prompt = run.call_args.args[0]
+    assert profile["fields"]["financial_manager_full_name"]["prompt_instruction"] in prompt
+    assert "Полное ФИО имеет приоритет" in prompt
+    assert "верни фамилию и инициалы в самом поле" in prompt
+    assert "Never expand initials" in prompt.split("RTK2 contract", 1)[1]
+    assert "old instruction" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "expected"), [
+    ("Багиева В.А.", "Багиева В.А."), ("null", None), ("", None),
+], ids=["initials", "string-null", "empty"])
+async def test_individual_manager_fallback(monkeypatch, answer, expected):
+    profile = load_profile("rtk2")
+    key = "financial_manager_full_name"
+    requested = {name: profile["fields"][name] for name in (key, "hearing_date")}
+    combined = AsyncMock(side_effect=RuntimeError("combined failed"))
+    generic = AsyncMock(side_effect=[
+        SimpleNamespace(data=SimpleNamespace(value=value, confidence=.95, reasoning="Из текста"))
+        for value in (answer, None)
+    ])
+    monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", combined)
+    monkeypatch.setattr(extraction_agent.agent_generic, "run", generic)
+    monkeypatch.setattr(extraction_agent, "get_field_instruction", lambda *a, **kw: "old instruction")
+    monkeypatch.setattr(extraction_agent, "_get_lf_client", lambda: None)
+    text = "Финансовым управляющим утверждена Багиева В.А."
+    result = await extraction_agent.run_agent_extraction(text, requested, "rtk2", profile)
+    assert combined.await_count == 1 and generic.await_count == 2
+    manager_prompt, hearing_prompt = [call.args[0] for call in generic.await_args_list]
+    assert "верни фамилию и инициалы в самом поле" in manager_prompt and "old instruction" not in manager_prompt
+    assert "old instruction" in hearing_prompt
+    assert result[key]["value"] == expected and result[key]["source"] == "llm"
+    assert result["hearing_date"]["value"] is None
+
+
+@pytest.mark.asyncio
+async def test_individual_hearing_fallback(monkeypatch):
+    profile = load_profile("rtk2")
+    requested = {name: profile["fields"][name] for name in ("procedure_type", "hearing_date")}
+    combined = AsyncMock(side_effect=RuntimeError("combined failed"))
+    generic = AsyncMock(side_effect=[
+        SimpleNamespace(data=SimpleNamespace(value=value, confidence=.95, reasoning="Из текста"))
+        for value in ("реализация имущества", "null")
+    ])
+    monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", combined)
+    monkeypatch.setattr(extraction_agent.agent_generic, "run", generic)
+    monkeypatch.setattr(extraction_agent.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(extraction_agent, "get_field_instruction", lambda *a, **kw: kw["default"])
+    monkeypatch.setattr(extraction_agent, "_get_lf_client", lambda: None)
+    # Inspect before the hearing guard can overwrite the placeholder and conceal the defect.
+    result = await extraction_agent._run_agent_extraction_impl(TEXT, requested, "rtk2", profile)
+    assert combined.await_count == 3 and generic.await_count == 2
+    assert result["hearing_date"]["value"] is None and result["hearing_date"]["source"] == "llm"
+    assert result["procedure_type"]["value"] == "реализация имущества"
+
+
+def test_hearing_retry_schema_normalizes_placeholder():
+    retry = extraction_agent._rtk2_retry_type(["hearing_date"])
+    result = retry.model_validate({
+        "hearing_date": "null", "hearing_date_confidence": .95,
+        "hearing_date_reasoning": "Без проведения судебного заседания.",
+    })
+    assert result.hearing_date is None
+    assert result.hearing_date_confidence == .95
+    assert result.hearing_date_reasoning == "Без проведения судебного заседания."
 
 
 def test_current_schema_requests_only_model_fields():
     schema = extraction_agent.Rtk2Result.model_json_schema()
     path = Path(extraction_agent.__file__).parents[1] / "config/pipelines/schemas/rtk2/Rtk2Result.json"
     assert json.loads(path.read_text(encoding="utf-8")) == schema
+    assert "фамилия с инициалами" in schema["properties"]["financial_manager_full_name"]["description"]
     assert not any(key.startswith("case_number") for key in schema["properties"])
     profile = load_profile("rtk2")
     for name in ("decision_date", "debtor_full_name", "procedure_type", "financial_manager_full_name", "hearing_date"):

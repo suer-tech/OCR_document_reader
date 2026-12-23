@@ -8,13 +8,14 @@ from typing import Generic, Literal, TypeVar
 from pydantic import BaseModel, Field, StrictInt
 
 from ocr_platform.services import field_review
+from ocr_platform.services.field_retries import NullableValue
 from ocr_platform.services.split_terms import contains_literal
 
 T = TypeVar("T")
 
 
 class CourtField(BaseModel, Generic[T]):
-    value: T | None
+    value: NullableValue[T]
     reasoning: str
     confidence: float = Field(ge=0, le=1)
     ambiguous: bool = Field(description="Есть неразрешимое противоречие или неоднозначность")

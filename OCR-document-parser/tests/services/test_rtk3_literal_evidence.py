@@ -36,7 +36,7 @@ def admitted_contracts(order, references, printed=None, tail=""):
     items = []
     for ref in references:
         row = claim(order, None, queue_quote="третью очередь")
-        row.update(breakdown_quote=ref, components_complete=False, principal_by_remainder=False,
+        row.update(breakdown_quote=ref, components_complete=False,
                    included_total={"value": None, "quote": ""}, total_scope="unknown")
         items.append(service.ClaimEvidence.model_validate(row))
     reply = {"claims": items, "claims_complete": True, "document_included_total": printed}
@@ -63,6 +63,10 @@ def test_three_contracts_overdue_components_and_cost_in_same_quote():
     numbers, total = admitted_contracts(order, references)
     assert numbers == ["101", "202", "303"]
     assert total == Decimal("121801.50")
+    # As in the disputed joint table scenario, an additional table total must
+    # not be ignored when the document amount is inferred from shared items.
+    _, disputed = admitted_contracts(order, references, tail=" Итого (руб.): 121801,51.")
+    assert disputed is None
     act = service.AwardSource(order)
     summary = (
         "Суд включил общие суммы основного долга (100 000,10 руб.), процентов (20 000,20 руб. и 1 000,30 руб.), "

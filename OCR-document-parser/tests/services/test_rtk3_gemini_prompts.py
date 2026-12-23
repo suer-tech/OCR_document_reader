@@ -41,6 +41,8 @@ def test_full_and_fixed_prompts_follow_their_actual_schemas():
     assert 'items:' in prompt and 'components_complete' not in prompt
     # Public calculated fields and external KAD date are absent from both requests.
     for model in (full, fixed):
+        assert 'principal_by_remainder' not in str(model.model_json_schema())
+        assert 'principal_by_remainder' not in build_gemini_prompt(set(model.model_fields), full_claims=model is full)
         assert not {'total_claimed_amount', 'secured_by_pledge', 'kad_publication_date'} & set(model.model_fields)
 
 
@@ -152,6 +154,29 @@ def test_sanctions_only_queue_has_zero_principal_in_both_fallback_formats():
     for rows in (full_rows, fixed_rows):
         assert [(row['priority_queue'], row['principal_debt'], row['financial_sanctions'])
                 for row in rows] == expected
+
+
+def test_fixed_claim_retry_keeps_confirmed_queue_and_normalizes_unknown_values():
+    evidence, _ = ledger([False])
+    claim, = evidence.claims
+    layout = [Claim(claim.decision_quote, {}, None)]
+    accepted = {"claim_1_priority_queue": service.Verified(claim.priority_queue, 1.0)}
+    types = service._fallback_schema(layout, accepted, set())
+    assert set(types) == {"claim_1_" + key for key in service.CLAIM_TYPES if key != "priority_queue"}
+    schema = create_model("MissingClaimFields", **types)
+    fields = schema.model_validate(dict.fromkeys(types, "null"))
+    assert fields.model_dump() == dict.fromkeys(types)
+
+
+def test_unknown_document_total_preserves_claim():
+    evidence, _ = ledger([False])
+    model = create_model("FullClaims", **service._fallback_schema([], {}, set()))
+    fields = model.model_validate({
+        "document_included_total": "null", "claims": [evidence.claims[0].model_dump()],
+        "claims_complete": True, "uncertainty": "",
+    })
+    assert fields.document_included_total is None
+    assert fields.claims == evidence.claims
 
 
 def test_two_contracts_in_one_order_keep_amounts_and_collateral_independent():

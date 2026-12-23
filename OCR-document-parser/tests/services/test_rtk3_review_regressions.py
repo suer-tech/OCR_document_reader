@@ -21,7 +21,6 @@ def claim(order=ORDER, amount="100 руб.", queue="3 очередь", queue_quo
         "breakdown_quote": "",
         "components_complete": True,
         "components": [],
-        "principal_by_remainder": True,
         "included_total": {"value": amount, "quote": order},
         "total_scope": "without_duty",
         "is_salary_or_severance": False,
@@ -89,6 +88,46 @@ def needs_review(fields):
     return review_requirement(1.0, profile_field_issues(fields, "rtk3"))[0]
 
 
+async def test_confirmed_sole_principal_award(extract):
+    order = "Включить в третью очередь требование в сумме 25 647,37 руб. основного долга."
+    evidence = claim(order, "25 647,37 руб.")
+    evidence["complete_categories"] = ["principal_debt", "financial_sanctions", "pau_only_amount"]
+    fields, calls, _ = await extract(order, [evidence])
+    row, = fields["claims"]["value"]
+    assert row["principal_debt"] == row["claimed_amount"] == fields["total_claimed_amount"]["value"] == "25647.37"
+    assert row["financial_sanctions"] == row["pau_only_amount"] == "0.00"
+    assert "rtk3_principal_retry" not in calls
+
+
+async def test_breakdown_repeats_the_entire_principal(extract):
+    heading = "Включить в третью очередь требование в размере 10 333,00 руб."
+    order = heading + ", из которых 10 333,00 руб. – основной долг."
+    evidence = claim(order, "10 333,00 руб.")
+    evidence.update(total_scope="with_duty", included_total={"value": "10 333,00 руб.", "quote": heading})
+    fields, calls, _ = await extract(order, [evidence])
+    row, = fields["claims"]["value"]
+    assert row["principal_debt"] == row["claimed_amount"] == fields["total_claimed_amount"]["value"] == "10333.00"
+    assert row["financial_sanctions"] == row["pau_only_amount"] == "0.00"
+    assert "rtk3_principal_retry" not in calls
+
+
+async def test_itemized_contract_expenses_preserve_the_award(extract):
+    order = ("Включить в третью очередь требование по договору в размере 45 279,6 руб., "
+             "из которых 18 850 руб. основной долг, 24 429,60 руб. проценты, 2 000 руб. госпошлины.")
+    evidence = claim(order, "45 279,6 руб.")
+    evidence.update(total_scope="with_duty", components=[
+        {"kind": "principal", "amount": "18 850 руб.", "quote": "18 850 руб. основной долг"},
+        {"kind": "interest", "amount": "24 429,60 руб.", "quote": "24 429,60 руб. проценты"},
+        {"kind": "contract_cost", "amount": "2 000 руб.", "quote": "2 000 руб. госпошлины"},
+    ])
+    fields, calls, _ = await extract(order, [evidence])
+    row, = fields["claims"]["value"]
+    assert row["principal_debt"] == row["claimed_amount"] == row["total_amount"] == "45279.60"
+    assert row["financial_sanctions"] == row["pau_only_amount"] == "0.00"
+    assert fields["total_claimed_amount"]["value"] == "45279.60"
+    assert "rtk3_principal_retry" not in calls and "rtk3_money_clarification" not in calls
+
+
 @pytest.mark.parametrize("second", [ORDER, ORDER.rstrip(".")], ids=["identical", "punctuation"])
 async def test_duplicate_remainder_is_not_counted_twice(extract, second):
     fields, _, _ = await extract(ORDER, [claim(), claim(second)])
@@ -123,7 +162,7 @@ async def test_two_verbs_cannot_reuse_one_printed_award(extract, itemized):
     rows = [claim(order), claim(short)]
     if itemized:
         for row in rows:
-            row.update(principal_by_remainder=False, components=[
+            row.update(components=[
                 {"kind": "principal", "amount": "100 руб.", "quote": "100 руб. основного долга"},
             ])
     fields, _, _ = await extract(order, rows)
@@ -157,7 +196,7 @@ async def test_equal_printed_components_in_independent_orders_are_distinct(extra
     second = first.replace("Включить", "Учесть")
     rows = [claim(first), claim(second)]
     for row in rows:
-        row.update(principal_by_remainder=False, components=[
+        row.update(components=[
             {"kind": "principal", "amount": "100 руб.", "quote": "100 руб. основного долга"},
         ])
     fields, _, _ = await extract(first + " " + second, rows)
@@ -192,8 +231,7 @@ async def test_equal_totals_for_distinct_queues(extract, itemized):
     rows = [claim(order, queue="2 очередь", queue_quote="вторую очередь"), claim(order)]
     if itemized:
         for row in rows:
-            row.update(components=[{"kind": "principal", "amount": "100 руб.", "quote": item}],
-                       principal_by_remainder=False)
+            row.update(components=[{"kind": "principal", "amount": "100 руб.", "quote": item}])
     fields, _, _ = await extract(order, rows)
     assert [row["priority_queue"] for row in fields["claims"]["value"]] == ["2 очередь", "3 очередь"]
     assert fields["total_claimed_amount"]["value"] == "200.00"
@@ -211,8 +249,7 @@ async def test_each_queue_requires_its_own_amount(extract, itemized, variant):
         token = f"{amount} руб."
         row = claim(order, token, queue, quote)
         if itemized:
-            row.update(components=[{"kind": "principal", "amount": token, "quote": token + " основного долга"}],
-                       principal_by_remainder=False)
+            row.update(components=[{"kind": "principal", "amount": token, "quote": token + " основного долга"}])
         rows.append(row)
     fields, _, _ = await extract(order, rows)
     expected = {"reuse": ["100.00", None], "swapped": [None, None]}.get(variant, ["100.00", "25.00"])
@@ -222,6 +259,23 @@ async def test_each_queue_requires_its_own_amount(extract, itemized, variant):
     assert fields["total_claimed_amount"]["value"] == ("125.00" if None not in expected else None)
     if None in expected:
         assert needs_review(fields)
+
+
+async def test_document_total_precedes_queue_breakdown(extract):
+    second = "для удовлетворения во вторую очередь – 314 088,31 руб. по основному долгу"
+    third = ("для удовлетворения в третью очередь – 92 025,65 руб., в т. ч. "
+             "основной долг – 4 259,81 руб., пени – 87 765,84 руб.")
+    order = (f"Включить требование в размере 406 113,96 руб., из них: – {second}, – {third}, "
+             "в третью очередь реестра требований кредиторов.")
+    rows = [claim(order, "314 088,31 руб.", "2 очередь", "вторую очередь"), claim(order, "92 025,65 руб.")]
+    for row, fragment in zip(rows, (second, third)):
+        row.update(breakdown_quote=fragment, total_scope="with_duty")
+        row["included_total"]["quote"] = fragment
+    rows[1]["components"] = [{"kind": "sanction", "amount": "87 765,84 руб.", "quote": "пени – 87 765,84 руб."}]
+    fields, calls, _ = await extract(order, rows)
+    assert [r["principal_debt"] for r in fields["claims"]["value"]] == ["314088.31", "4259.81"]
+    assert fields["total_claimed_amount"]["value"] == "406113.96"
+    assert "rtk3_principal_retry" not in calls
 
 
 async def test_queue_amount_retry_remains_bound_to_its_queue(extract):
@@ -302,7 +356,7 @@ async def test_clipped_decision_cannot_certify_a_component_on_retry(extract):
     excerpt = "Включить в третью очередь основной долг 100 руб."
     item = {"kind": "principal", "amount": "100 руб.", "quote": "основной долг 100 руб."}
     evidence = claim(excerpt)
-    evidence.update(principal_by_remainder=False, components=[item], included_total={"value": None, "quote": ""})
+    evidence.update(components=[item], included_total={"value": None, "quote": ""})
     patch = {"items": [item], "complete": True, "quote": excerpt}
     fields, calls, _ = await extract(excerpt + " 99 коп.", [evidence], principal=patch)
     row, = fields["claims"]["value"]
@@ -325,7 +379,7 @@ async def test_retry_cannot_use_clipped_total(extract, reply, expected):
 async def test_conflicting_total_retry_preserves_itemized_debt(extract):
     order = ORDER + " основного долга. Взыскать отдельно 5 руб. пошлины."
     evidence = claim(order, "999 руб.")
-    evidence.update(principal_by_remainder=False, components=[
+    evidence.update(components=[
         {"kind": "principal", "amount": "100 руб.", "quote": "100 руб. основного долга"},
     ])
     patch = {"claim_1_included_total": {"amount": "5 руб.", "quote": "5 руб. пошлины", "scope": "without_duty"}}
@@ -341,7 +395,7 @@ async def test_sanction_retry_does_not_replace_verified_debt(extract, amount):
     order = ORDER + ", в том числе 100 руб. основного долга и 8,99 руб. пеней."
     evidence = claim(order)
     evidence.update(
-        components_complete=False, principal_by_remainder=False, complete_categories=["principal_debt"],
+        components_complete=False, complete_categories=["principal_debt"],
         components=[{"kind": "principal", "amount": "100 руб.", "quote": "100 руб. основного долга"}],
     )
     patch = {
@@ -367,7 +421,7 @@ async def test_component_must_not_start_inside_an_amount(extract, kind, label, f
     order = ORDER.replace("100 руб.", f"100,99 руб. {label}.")
     evidence = claim(order)
     evidence.update(
-        included_total={"value": None, "quote": ""}, principal_by_remainder=False,
+        included_total={"value": None, "quote": ""},
         components=[{"kind": kind, "amount": "99 руб.", "quote": f"99 руб. {label}"}],
     )
     fields, _, _ = await extract(order, [evidence])
@@ -850,19 +904,26 @@ async def test_no_admission_in_operative_part(extract, requested):
     assert needs_review(fields)
 
 
-@pytest.mark.parametrize("variant", ["refused", "component", "retry", "admitted"])
+@pytest.mark.parametrize("variant", ["refused", "component", "retry", "admitted", "refused-penalty", "no-penalty"])
 async def test_distinguish_admission_from_refusal_in_a_single_quote(extract, variant):
-    order = ORDER + " В удовлетворении требования в размере 25 руб. основного долга отказать."
-    evidence = claim(order, "100 руб." if variant == "admitted" else "25 руб.")
+    refused = "пеней" if variant == "refused-penalty" else "основного долга"
+    order = ORDER + f" В удовлетворении требования в размере 25 руб. {refused} отказать."
+    if variant == "no-penalty":
+        order = ORDER + " Пени не начислялись."
+    admitted = variant in {"admitted", "refused-penalty", "no-penalty"}
+    evidence = claim(order, "100 руб." if admitted else "25 руб.")
     if variant == "component":
-        evidence.update(principal_by_remainder=False, components=[
+        evidence.update(components=[
             {"kind": "principal", "amount": "25 руб.", "quote": "25 руб. основного долга"},
         ])
     patch = {"claim_1_included_total": {"amount": "25 руб.", "quote": "25 руб.", "scope": "without_duty"}}
     fields, calls, _ = await extract(order, [evidence], money_reply=patch if variant == "retry" else None)
     row, = fields["claims"]["value"]
-    expected = "100.00" if variant == "admitted" else None
+    expected = "100.00" if admitted else None
     assert row["principal_debt"] == row["claimed_amount"] == fields["total_claimed_amount"]["value"] == expected
+    if admitted:
+        assert row["financial_sanctions"] == "0.00"
+        assert "rtk3_principal_retry" not in calls
     if variant == "retry":
         assert calls.count("rtk3_money_clarification") == 1
 
@@ -889,7 +950,7 @@ async def test_negative_clause_is_scoped_to_its_own_amount(extract, clause, firs
 async def test_principal_retry_cannot_exceed_admitted_total(extract):
     order = ORDER + " Из них 110 руб. основного долга."
     evidence = claim(order)
-    evidence.update(components_complete=False, principal_by_remainder=False)
+    evidence.update(components_complete=False)
     patch = {
         "items": [{"kind": "principal", "amount": "110 руб.", "quote": "110 руб. основного долга"}],
         "complete": True, "quote": order,
@@ -921,7 +982,7 @@ async def test_empty_principal_retry_requires_complete_balanced_evidence(extract
     evidence.update(
         components_complete=False,
         components=[{"kind": "sanction", "amount": "8 руб.", "quote": "8 руб. пеней"}],
-        complete_categories=["financial_sanctions"], principal_by_remainder=False,
+        complete_categories=["financial_sanctions"],
     )
     patch = {"items": [], "complete": complete, "quote": ORDER if answer == "unrelated" else order}
     fields, calls, _ = await extract(order, [evidence], principal=None if answer == "missing" else patch, money_reply=fee)

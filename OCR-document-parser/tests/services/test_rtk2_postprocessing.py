@@ -28,11 +28,10 @@ def test_scheduled_review_is_kept_despite_general_no_hearing_rule() -> None:
     assert guard_rtk2_results(text, fields)["hearing_date"]["value"] == "30.11.2026"
 
 
-def test_initials_are_not_full_name() -> None:
+def test_manager_initials_are_kept() -> None:
     fields = {"financial_manager_full_name": {"value": "Багиева В.А.", "confidence": 0.8}}
     result = guard_rtk2_results("Финансовым управляющим утвержден Багиева В.А.", fields)
-    assert result["financial_manager_full_name"]["value"] is None
-    assert "Багиева В.А." in result["financial_manager_full_name"]["reasoning"]
+    assert result["financial_manager_full_name"] == {"value": "Багиева В.А.", "confidence": 0.8}
 
 
 def test_full_name_is_kept() -> None:
