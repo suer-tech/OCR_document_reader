@@ -22,7 +22,7 @@ class AmountEvidence(BaseModel):
     document_total_quote: NullableValue[str] = Field(default=None, description="Цитата с общим итогом требования")
 
 
-_REQUEST = re.compile(r"(?=\b(?:прошу|просим|просит\s+суд|просят\s+суд)\b)")
+_REQUEST = re.compile(r"(?=\b(?:прошу|просим|просит(?=\s*:)|просит\s+суд|просят\s+суд)\b)")
 _END = re.compile(r"\bприложени[ея]\s*:")
 # Currency-bearing expressions and decimal cells in a ruble breakdown.
 _TOKEN = re.compile(AMOUNT + r"|(?<![\w.,])(?:\d{1,3}(?: \d{3})+|\d+)[.,]\d{2}(?!\d|[.,]\d|\s*%)", re.I)
@@ -49,6 +49,14 @@ def _has_breakdown(after):
 
 
 _CONTRACT = re.compile(r"\b(?:по\s+)?(?:кредитному\s+)?(?:договору|кредиту|соглашению)\s*№\s*[\w/-]+")
+_QUEUE = re.compile(
+    r"\b(в первую|во вторую|в третью) очередь(?: реестра требований кредиторов)?"
+    r"(?: задолженность(?: в бюджет и внебюджетные фонды| по обязательным платежам)?)?"
+    r"(?: в (?:размере|сумме))?\s*[:–—-]?\s*(?=\d)"
+)
+_PAYMENT_DETAILS = re.compile(
+    r"\b(?:реквизиты для оп[лн]аты:\s*банк получателя:|данные для оформления платежных документов\b)"
+)
 
 
 def _contract_amounts(request):
@@ -96,13 +104,20 @@ def _source(text):
     request = re.sub(r"\bвзыскать\b.*?(?=\b(?:включить|установить|признать|итого|общая сумма требований)\b|$)", " ", sections[-1])
     values = Counter()
     totals, subtotals = Counter(), Counter()
+    queue_breakdowns = []
+    details = None
     # Avoid repeatedly scanning suffixes of an unbounded run of digit groups.
     # Such a run exceeds the supported monetary precision.
     if EXCESSIVE_GROUPS.search(body):
-        return request, Counter({None: 1}), totals, subtotals
+        return request, Counter({None: 1}), totals, subtotals, queue_breakdowns
+    # A sole queue may simply repeat the total for the whole petition.
+    queues = {m.end(): m[1] for m in _QUEUE.finditer(request)}
+    multiple_queues = len(set(queues.values())) > 1
+    if multiple_queues and (footer := _PAYMENT_DETAILS.search(request, max(queues))):
+        request = request[:footer.start()]
     roles = _contract_amounts(request)
     if roles is None:
-        return request, None, totals, subtotals
+        return request, None, totals, subtotals, queue_breakdowns
     previous = None
     for match in _TOKEN.finditer(_mask_numbers(request)):
         amount = money(match[0])
@@ -114,12 +129,24 @@ def _source(text):
             continue
         previous = amount
         values[amount] += 1
+        after = request[match.end():match.end() + 300]
+        # A queue can be a leaf or introduce its own breakdown. Only the
+        # leaves belong in the comparison with the model's non-overlapping list.
+        if multiple_queues and match.start() in queues:
+            subtotals[amount] += 1
+            details = None
+            if _has_breakdown(after):
+                details = []
+                queue_breakdowns.append((amount, details))
+            continue
         if match.start() in roles:
             subtotals[amount] += 1
             continue
-        after = request[match.end():match.end() + 300]
         if (_TOTAL.search(before) and not component_subtotal(before)) or _has_breakdown(after):
             totals[amount] += 1
+            details = None
+        elif details is not None:
+            details.append(amount)
     # A summary sometimes precedes ПРОШУ. Do not mix in historical payments
     # or the balance of a different contract from the narrative.
     if len(sections) > 1:
@@ -134,11 +161,11 @@ def _source(text):
                 found_summary = True
         if found_summary:
             request = body
-    return request, values, totals, subtotals
+    return request, values, totals, subtotals, queue_breakdowns
 
 
 def _reconcile(info, data, text, parts):
-    request, values, totals, subtotals = _source(text)
+    request, values, totals, subtotals, queue_breakdowns = _source(text)
     declared = getattr(data, "document_total", None)
     complete = getattr(data, "components_complete", None)
     quote = getattr(data, "document_total_quote", None)
@@ -160,6 +187,7 @@ def _reconcile(info, data, text, parts):
         values.subtract(totals)
     elif printed is not None:
         values[printed] -= 1
+    values.subtract(subtotal for subtotal, _ in queue_breakdowns)
 
     # A lone total without a breakdown remains a document value. Do not
     # compare it to itself or multiply it by the number of contracts.
@@ -175,6 +203,20 @@ def _reconcile(info, data, text, parts):
             parts.remove(printed)
             info["value"] = format(sum(parts), ".2f")
 
+    # A quoted sole amount in the request can also be the grand total without
+    # an explicit "итого" label. A quote of one of several components cannot.
+    discrepancy = ""
+    if complete is False and declared is not None and (totals or (quote and not +values)):
+        info["value"] = info["document_total"]
+        calculated = sum(parts)
+        if calculated <= 0:
+            return "Неполная разбивка содержит неположительную сумму. Сохранён итог заявления."
+        discrepancy = (f"Неполная разбивка. Итог заявления {printed:.2f} руб., "
+                       f"сумма составляющих {calculated:.2f} руб., разница {abs(printed - calculated):.2f} руб.")
+    if any(not details or sum(details) != subtotal for subtotal, details in queue_breakdowns):
+        return ("Подытог очереди не совпадает с её составляющими. " + discrepancy).strip()
+    if discrepancy:
+        return discrepancy
     if complete is False or len(parts) < data.commitments_count or 0 < subtotals.total() < data.commitments_count:
         return "Не подтверждён полный состав требований по обязательствам."
     if any(n < 0 for n in parts) or sum(parts) <= 0:

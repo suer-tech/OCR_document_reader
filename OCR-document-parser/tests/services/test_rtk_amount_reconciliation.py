@@ -1,5 +1,6 @@
 """Ordinary RTK and tax petitions, from model transport through GET and webhook."""
 import json
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,7 @@ from test_profile_recovery import agent_transport
 from test_rtk2_contract import worker_result
 from test_rtk_identity import BANK, ORG, bank_row, response
 
-from ocr_platform.services import extraction_agent, field_review, rtk_identity
+from ocr_platform.services import extraction_agent, field_review, rtk_amounts, rtk_identity
 from ocr_platform.services.rtk_amounts import claims_amount
 from ocr_platform.services.validation_service import profile_field_issues, review_requirement
 
@@ -16,10 +17,11 @@ PARTS = "1 000 руб. 10 коп. основного долга и 20,20 руб.
 
 
 async def run(monkeypatch, tmp_path, body, amounts, printed=None, *, tax=False, count=1, complete=True,
-              retry=False, quote=None, repeat_partial=False):
+              retry=False, quote=None, repeat_partial=False, heading="Ранее уплачено 900 руб.\nПРОСИМ СУД:",
+              rejected_parts=None):
     name = TAX if tax else BANK
-    text = (f"Кредитор: {name} ИНН {ORG}\nДело № А71-8761/2026\nРанее уплачено 900 руб.\n"
-            f"ПРОСИМ СУД:\nВключить в реестр {body}\nПриложения: копия чека на 50 руб.")
+    text = (f"Кредитор: {name} ИНН {ORG}\nДело № А71-8761/2026\n{heading}\n"
+            f"Включить в реестр {body}\nПриложения: копия чека на 50 руб.")
     amounts_data = dict(commitments_count=count, amounts=amounts, document_total=printed,
                         document_total_quote=quote, components_complete=complete)
     initial = vars(response(name, ORG).data)
@@ -34,8 +36,12 @@ async def run(monkeypatch, tmp_path, body, amounts, printed=None, *, tax=False, 
     monkeypatch.setattr(rtk_identity, "dadata_party_suggestions", lambda *a, **k: [dict(bank_row(), value=name)])
 
     def judge(**kw):
-        assert "claims_amount" not in kw["decisions_questions"]
         from test_bankruptcy_application_llm import jev_reply
+        if "claims_amount" in kw["decisions_questions"]:
+            assert rejected_parts is not None
+            fields = kw["decisions_state"]["fields"]
+            assert list(fields) == ["claims_amount"] and fields["claims_amount"]["value"] == rejected_parts
+            return jev_reply(kw, 0)
         return jev_reply(kw, 1)
 
     monkeypatch.setattr(field_review, "request_decision", judge)
@@ -52,6 +58,87 @@ async def run(monkeypatch, tmp_path, body, amounts, printed=None, *, tax=False, 
     assert info["source"] == ("llm_claims_amount" if retry else "rtk_tax_combined" if tax else "rtk_combined")
     assert info.get("empty_field_retries", 0) == int(retry or repeat_partial)
     return returned, info
+
+
+# Only OCR and the saved value were available on 11 December. Do not invent a model reply.
+def test_queue_details_end_before_bank_contacts():
+    text = ("Задолженность по обязательным платежам в сумме 83825,76 руб.: "
+            "- во вторую очередь реестра требований кредиторов задолженность по обязательным "
+            "платежам в размере 46050,53 руб. "
+            "- в третью очередь реестра требований кредиторов задолженность по обязательным "
+            "платежам в размере 37775,23 руб., в том числе: по налогу — 25815,00 руб., "
+            "по нени - 11960,23 руб. Реквизиты для опнаты: Банк получателя: … телефон …, 706.39")
+    _, values, totals, subtotals, breakdowns = rtk_amounts._source(text)
+    assert list(totals.elements()) == [Decimal("83825.76")]
+    assert sum(subtotals.elements()) == Decimal("83825.76")
+    assert breakdowns == [(Decimal("37775.23"), [Decimal("25815.00"), Decimal("11960.23")])]
+    assert Decimal("706.39") not in values
+
+
+# Anonymized OCR and model replies from 23 December. The table precedes the request.
+@pytest.mark.asyncio
+async def test_partial_tax_queues_keep_grand_total(monkeypatch, tmp_path):
+    quote = "задолженность в общей сумме 142 061,77 руб."
+    body = (f"требований кредиторов требования ФНС России, {quote}, в том числе:\n"
+            "- во вторую очередь реестра требований кредиторов задолженность в бюджет и "
+            "внебюджетные фонды в размере 70 902,95 руб. (основной долг).\n"
+            "- в третью очередь реестра требований кредиторов задолженность в бюджет и "
+            "внебюджетные фонды в размере 71 158,82 руб., в том числе: основной "
+            "долг – 8 674,00 руб., задолженность по пени – 59 234,82 руб.")
+    result, info = await run(monkeypatch, tmp_path, body, [70902.95, 8674, 59234.82], 142061.77,
+                             quote=quote, tax=True, complete=False,
+                             heading="| 1 300,00 | Штрафы |\n| 1 950,00 | Штрафы |\nПРОСИТ:")
+    assert info["value"] == info["document_total"] == "142061.77"
+    assert result["human_review_required"] and result["validation_status"] == "errors"
+    issue, = result["validation_issues"]
+    assert issue["field_name"] == "claims_amount" and issue["message"] == info["amount_issue"]
+    assert "Подытог очереди" in issue["message"]
+    assert all(value in issue["message"] for value in ("142061.77", "138811.77", "3250.00"))
+
+
+@pytest.mark.asyncio
+async def test_complete_tax_queues_count_details_once(monkeypatch, tmp_path):
+    quote = "задолженность в общей сумме 101 699,19 руб."
+    body = (f"требований кредиторов требования ФНС России, {quote}, в том числе:\n"
+            "- во вторую очередь реестра требований кредиторов задолженность в бюджет и "
+            "внебюджетные фонды в размере 83990,66 руб. (основной долг).\n"
+            "- в третью очередь реестра требований кредиторов задолженность в бюджет и "
+            "внебюджетные фонды в размере 17708,53 руб., в том числе: основной долг – 337 руб., "
+            "задолженность по пени – 12371,53 руб., задолженность по штрафам – 5000,00 руб.")
+    result, info = await run(monkeypatch, tmp_path, body, [83990.66, 337, 12371.53, 5000], 101699.19,
+                             quote=quote, tax=True, heading="в размере 84327,66 руб.\nПРОСИТ:")
+    assert info["value"] == info["document_total"] == "101699.19"
+    assert not result["human_review_required"] and result["validation_issues"] == []
+
+
+@pytest.mark.asyncio
+async def test_only_queue_repeats_petition_total(monkeypatch, tmp_path):
+    quote = "задолженность по обязательным платежам в сумме 2056,73 руб."
+    body = (f"{quote}: - в третью очередь в размере 2056,73 руб., в том числе: "
+            "основной долг (налог) – 1970,00 руб., пени – 86,73 руб.")
+    result, info = await run(monkeypatch, tmp_path, body, [1970, 86.73], 2056.73, quote=quote, tax=True)
+    assert info["value"] == info["document_total"] == "2056.73"
+    assert not result["human_review_required"] and result["validation_issues"] == []
+
+
+@pytest.mark.asyncio
+async def test_partial_contracts_exceed_quoted_request(monkeypatch, tmp_path):
+    quote = "требования Товарищества собственников жилья в размере 166 564,53 рублей"
+    result, info = await run(monkeypatch, tmp_path, quote, [4958.8, 300, 15548.12, 310.96, 97097.44,
+                             1556.46, 46120.47, 791.81], 166564.53, quote=quote, complete=False, count=4)
+    assert info["value"] == info["document_total"] == "166564.53"
+    assert result["human_review_required"] and "119.53" in info["amount_issue"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_components_preserve_quoted_request(monkeypatch, tmp_path):
+    quote = "установленные судебным приказом в размере 933,5 руб."
+    result, info = await run(monkeypatch, tmp_path, "требования, " + quote, [-1], 933.5,
+                             quote=quote, complete=False, rejected_parts=[-1])
+    assert info["value"] == info["document_total"] == "933.50"
+    check = info["field_verifications"]["claims_amount"]
+    assert check["value"] == [-1] and not check["accepted"]
+    assert result["human_review_required"] and "неположительную" in info["amount_issue"]
 
 
 @pytest.mark.asyncio
