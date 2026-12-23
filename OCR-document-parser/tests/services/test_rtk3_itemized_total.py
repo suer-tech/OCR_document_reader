@@ -193,7 +193,7 @@ async def test_require_review(monkeypatch, tmp_path, case):
     if case == "salary":
         claim["is_salary_or_severance"] = None
     if case == "remainder":
-        claim.update(principal_by_remainder=True, components=claim["components"][-1:])
+        claim.update(components=claim["components"][-1:])
     result = await process(monkeypatch, tmp_path, [claim], extra=extra, complete=case != "list")
     assert result["human_review_required"] and result["validation_status"] == "errors"
     assert any(i["field_name"].startswith("claims") for i in result["validation_issues"])

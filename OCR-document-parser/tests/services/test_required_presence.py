@@ -375,6 +375,26 @@ async def test_application_presence(monkeypatch, no_data, missing):
     assert field_review.confirmed_absent(result[key])
 
 
+def test_excluded_creditor_nulls_preserve_restriction(missing):
+    from ocr_platform.services import procedure_completion as completion
+
+    text = "Не применять освобождение к требованиям публичного акционерного общества «Сбербанк России» по акту от 19 ноября 2024 года."
+    names = ("creditor_name", "creditor_inn", "amount", "basis_act_date")
+    item = completion.ExcludedCreditor(**dict.fromkeys(names, missing), restriction_text=text, basis_text=text)
+    expected = dict.fromkeys(names) | {"restriction_text": text, "basis_text": text}
+    assert item.model_dump() == expected
+    pid = "procedure_completion"
+    review = field_review.Review(text, load_profile(pid), pid, "run", "doc")
+    token = field_review.current.set(review)
+    try:
+        output = {}
+        completion._excluded_creditors([item], text, output)
+        assert output["value"] == [expected]
+        assert not review.disputes
+    finally:
+        field_review.current.reset(token)
+
+
 @pytest.mark.asyncio
 async def test_completion_presence(monkeypatch, no_data, missing):
     import test_procedure_completion as sample

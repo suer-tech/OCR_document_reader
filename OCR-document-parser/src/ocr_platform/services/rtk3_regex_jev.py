@@ -802,11 +802,11 @@ def _fixed_claims(layout: list[Claim], verified: dict, response: dict, text: str
                 issues.append("Пени рассчитаны из указанного судом итога и основного долга: в сумме пеней напечатано три знака после запятой.")
         printed = money(total.amount) if total else None
         principal_key = _claim_key(index, "principal_debt")
-        if total and total.principal_by_remainder:
-            amounts["principal_debt"] = None
-            if principal_key in response and response[principal_key] is None:
-                amounts["principal_debt"] = principal_from_award(
-                    printed, total.scope, amounts["financial_sanctions"], amounts["pau_only_amount"])
+        # Only an explicit null permits subtraction. Never override a verified item.
+        if total and principal_key not in verified and principal_key in response and response[principal_key] is None:
+            amounts["principal_debt"] = principal_from_award(
+                printed, total.scope, amounts["financial_sanctions"], amounts["pau_only_amount"],
+            )
         minimum = (amounts["principal_debt"] or 0) + (amounts["financial_sanctions"] or 0)
         if total and total.scope == "with_duty":
             minimum += amounts["pau_only_amount"] or 0
@@ -945,7 +945,7 @@ def _joint_award(printed: CourtTotal | None, evidence: list[ClaimEvidence], rows
         return None
     if not printed:
         if (re.search(r"пошлин|расход|взыскать|итого|всего|в том числе|из них|из котор|включая", operative)
-                or TABLE_MONEY.search(operative) or any(c.components_complete or c.principal_by_remainder for c in evidence)
+                or TABLE_MONEY.search(operative) or any(c.components_complete for c in evidence)
                 or rows[0]["priority_queue"] not in QUEUES
                 or not all(queue_supported(c, act.text, full_order, allow_shared=False) for c in evidence)):
             return None
@@ -1179,6 +1179,8 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
                            "Если указан итог строки, входит ли пошлина в него или присуждена сверх него?",
     }
     for index, (claim, row) in enumerate(zip(evidence, rows)):
+        if index in claims["claims"].get("_pending_balances", {}):
+            continue
         if not quoted(claim.decision_quote, text) or not quoted(claim.priority_queue.quote, claim.decision_quote):
             continue
         ranges = act.queue_ranges(claim.decision_quote, row["priority_queue"])
@@ -1422,6 +1424,13 @@ async def extract_fields(
     if response.get("claims") and not field_review.current.get():
         response["claims"] = [await rtk3_ambiguity.resolve_claim(c, text, verification) for c in response["claims"]]
     claims = _model_claims(text, profile, response, fields)
+    if pending := claims["claims"].get("_pending_balances"):
+        paths = sorted(set().union(*pending.values()))
+        proposals = {path: args for path, *args in reversed(claims["claims"]["_disputes"])}
+        for path in paths:
+            review.reject(path, *proposals[path])
+        await review.unconfirmed(*paths)
+        claims = _model_claims(text, profile, response, fields)
     if not field_review.current.get():
         claims = await _clarify_evidence(text, profile, context, response, fields, claims)
     rows = claims["claims"]["value"]
@@ -1431,7 +1440,8 @@ async def extract_fields(
     shared = _joint_award(printed, evidence, rows, AwardSource(text)) if response.get("claims_complete") is True else None
     anchors = [Claim(c.breakdown_quote or c.decision_quote, {}, None) for c in evidence]
     confirmed_absence: set[tuple[int, str]] = set()
-    missing = [] if shared else [i for i, row in enumerate(rows) if row["principal_debt"] is None and not (
+    blocked_balances = claims["claims"].get("_pending_balances", {})
+    missing = [] if shared else [i for i, row in enumerate(rows) if i not in blocked_balances and row["principal_debt"] is None and not (
         field_review.current.get() and i < len(evidence) and any(
             c.kind in CATEGORY_FIELDS["principal_debt"] for c in evidence[i].components
         )
@@ -1457,7 +1467,7 @@ async def extract_fields(
             kept = [c for c in current.components if c.kind not in CATEGORY_FIELDS["principal_debt"]]
             updated["claims"] = list(response["claims"])
             updated["claims"][i] = current.model_copy(update={
-                "components": [*kept, *patch.items], "principal_by_remainder": False,
+                "components": [*kept, *patch.items],
                 "complete_categories": list(dict.fromkeys([*current.complete_categories, "principal_debt"])),
             })
             candidate = _model_claims(text, profile, updated, fields, confirmed_absence=absent,
@@ -1513,6 +1523,7 @@ async def extract_fields(
             }
     fields.update(claims)
     if review := field_review.current.get():
+        fields["claims"].pop("_pending_balances", None)
         fields["claims"].pop("_incomplete_layout", None)
         pledge_rows = {}
         for path, value, quote, reason in fields["claims"].pop("_disputes", []):

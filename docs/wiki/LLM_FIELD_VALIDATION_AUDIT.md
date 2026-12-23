@@ -327,11 +327,11 @@
 
 | Ответ или источник | Как используется |
 | --- | --- |
-| `claims_complete`, `document_included_total`, `uncertainty` | Полнота списка, общий итог акта и оговорки модели. У [общего итога](../../OCR-document-parser/src/ocr_platform/services/rtk3_regex_candidates.py) проверяются `amount`, `scope`, `quote` и признак `principal_by_remainder`. Итог проверяется отдельно от сумм строк. |
+| `claims_complete`, `document_included_total`, `uncertainty` | Полнота списка, общий итог акта и оговорки модели. У [общего итога](../../OCR-document-parser/src/ocr_platform/services/rtk3_regex_candidates.py) проверяются `amount`, `scope`, `quote`. Итог проверяется отдельно от сумм строк. |
 | `claims[].decision_quote`, `breakdown_quote`, `uncertainty` | Связь с включённым требованием и его разбивкой. Для `contract_number` код извлекает реквизит из текста. В основной схеме `ClaimEvidence` нет самостоятельного ответа с этим ключом. |
 | `priority_queue.value`, `priority_queue.quote` | Основание и допустимое значение очереди `priority_queue`. |
 | `components[].kind`, `amount`, `quote` | Подтверждение денежных фрагментов. В `principal_debt` входят `principal`, `interest`, `prior_cost`, `contract_cost`. Отдельно проверяются `sanction` → `financial_sanctions` и `duty` → `pau_only_amount`. |
-| `components_complete`, `complete_categories`, `principal_by_remainder` | Полнота по категориям и допустимость вывода суммы по остатку. Пропущенная категория сама по себе не доказывает ноль. |
+| `components_complete`, `complete_categories` | Код определяет возможность расчёта по остатку по составу строки, итогу, его охвату и полноте вычетов. Пропущенная категория сама по себе не доказывает ноль. |
 | `included_total.value`, `included_total.quote`, `total_scope` | Проверка итога строки с учётом того, включена ли пошлина. При полной разбивке `claimed_amount` равен сумме основного долга и санкций, `total_amount` включает также пошлину строки. |
 | `pledge_resolution`, `pledge_quote`, `document_pledge.value`, `document_pledge.quote` | Согласование решения о залоге по строке и акту. Код выводит `secured_by_pledge`. |
 | `is_salary_or_severance`, `salary_quote` | Подтверждение природы выплаты в конкретном требовании. |

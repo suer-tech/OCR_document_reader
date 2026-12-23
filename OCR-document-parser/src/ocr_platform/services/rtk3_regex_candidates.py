@@ -35,7 +35,6 @@ class CourtTotal(BaseModel):
     amount: str
     scope: Literal["with_duty", "without_duty", "unknown"]
     quote: str
-    principal_by_remainder: bool = False
 
 
 @dataclass
@@ -653,15 +652,17 @@ def pledge_candidate(quote: str) -> Fact | None:
     return Fact(value=label, quote=evidence)
 
 
+QUALIFIED_PENALTY = re.compile(
+    r"\b(?:пени|неустойк\w*)\s+[^,;.]{1,140},\s*начисленн\w*\s+на\s+[^,;.]{1,140}[-–—]\s*$", re.I,
+)
+
+
 def _component_quote(text: str, match: re.Match, lower: int, upper: int, *, amount_first: bool) -> str:
     before = text[lower:match.start()]
     preceding = re.split(r";|,(?![0-9])|(?<!\d)\.(?!\d)", before)[-1]
     if not amount_first:
         # The qualifier after the comma belongs to the same penalty label.
-        penalty = re.search(
-            r"\b(?:пени|неустойк\w*)\s+[^,;.]{1,140},\s*начисленн\w*\s+на\s+[^,;.]{1,140}[-–—]\s*$",
-            before, re.I,
-        )
+        penalty = QUALIFIED_PENALTY.search(before)
         if penalty:
             preceding = penalty[0]
     tail = text[match.end():upper]

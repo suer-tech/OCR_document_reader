@@ -41,6 +41,8 @@ def test_full_and_fixed_prompts_follow_their_actual_schemas():
     assert 'items:' in prompt and 'components_complete' not in prompt
     # Public calculated fields and external KAD date are absent from both requests.
     for model in (full, fixed):
+        assert 'principal_by_remainder' not in str(model.model_json_schema())
+        assert 'principal_by_remainder' not in build_gemini_prompt(set(model.model_fields), full_claims=model is full)
         assert not {'total_claimed_amount', 'secured_by_pledge', 'kad_publication_date'} & set(model.model_fields)
 
 
