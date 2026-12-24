@@ -7,25 +7,25 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 import re
-from typing import Literal
+from typing import Literal, Union
 
 import httpx
 from requests.exceptions import ConnectionError, RequestException, Timeout
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
-from ocr_platform.services import field_review
+from ocr_platform.services import field_review, rtk3_contracts
 from ocr_platform.services.split_terms import align_value, literal_pattern, repair_terms
 from ocr_platform.observability import timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services import rtk3_ambiguity, rtk3_requisites as req
-from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, validate_fields_reply
+from ocr_platform.services.model_json import FALLBACK_MODEL, recover_fields, refusal_signal, validate_fields_reply
 from ocr_platform.services.llm_gateway import call_llm_json_with_fallback, decision_probabilities
 from ocr_platform.services.field_retries import NullableValue, preserves_values
 from ocr_platform.services.rtk3_evidence import (
     EXCESSIVE_GROUPS, QUEUES, SEPARATE_RECOVERY, VERSION, AwardSource, ClaimEvidence, DocumentEvidence, Fact, PledgeFact, PriorityFact, amount_supported,
-    build_fields, commission_item, compact, excluded_component, fee_in_prior_order, included_contract_cost, is_duty_only,
-    joint_component_sum, joint_contract_numbers, joint_debt_order, normalize_case, queue_supported, table_total_conflict, TABLE_MONEY,
+    admitted_order, build_fields, commission_item, compact, complete_itemized_cost, excluded_component, fee_in_prior_order, included_contract_cost, is_duty_only,
+    joint_component_sum, joint_contract_numbers, joint_debt_order, joint_expense, normalize_case, queue_supported, table_total_conflict, TABLE_MONEY,
     notarial_collection_cost, ordinary_admission_without_pledge, previous_cost, principal_from_award,
     separately_accounted_sanction, single_contract_salary_evidence,
     public_payment_principal, publication_date_field, quoted, remove_currency_page_marker, row_pledges, source_case,
@@ -105,6 +105,62 @@ async def _verify(text: str, candidates, config: dict, context: dict) -> dict:
     return accepted
 
 
+async def _contracts(text, profile, context, response, fields):
+    verification = profile["models"]["verification"]
+    threshold = float(verification.get("threshold", 0.6))
+    timeout = float(verification.get("timeout_seconds", 40))
+    clock = asyncio.get_running_loop().time
+    limit = field_review.deadline.get()
+    # Reserve time for independent checks and storing the result.
+    stop = clock() + .8 * (limit - clock()) if limit is not None else float("inf")
+    signal = refusal_signal.get()
+
+    async def ask(facts, prompts):
+        state = {"document": text, "fields": facts}
+        questions = {key: _question(prompt) for key, prompt in prompts.items()}
+        refused = False
+        for _ in range(2):
+            budget = min(timeout, stop - clock())
+            if budget <= 0 or signal and signal.is_set():
+                break
+            details = {}
+            try:
+                reply = await asyncio.wait_for(asyncio.to_thread(
+                    call_llm_json_with_fallback, task_name="rtk3_contract_verification", **context,
+                    provider=verification["provider"], models=[verification["model"]], request_type="decisions",
+                    system_prompt="", user_content="", decisions_state=state, decisions_questions=questions,
+                    response_schema=questions, timeout_seconds=budget, single_attempt=True, failure_details=details,
+                ), timeout=budget)
+                refused |= details.get("code") == "provider_refusal"
+                scores = decision_probabilities(reply.parsed, list(questions)) if reply else {}
+            except (httpx.HTTPError, OSError, TypeError, ValueError, RuntimeError, AttributeError):
+                continue
+            if questions.keys() <= scores.keys():
+                return {k: True if scores[k] >= threshold else False if 1 - scores[k] >= threshold else None
+                        for k in questions}
+        if refused and signal is not None:
+            signal.set()
+        return {}
+
+    async def clarify(name, kind, question):
+        config = profile["models"]["llm_extraction"]
+        budget = min(float(config.get("timeout_seconds", 180)), stop - clock())
+        if budget <= 0 or signal and signal.is_set():
+            return None, None
+        end = min(clock() + budget * 2, stop)
+        try:
+            answer = await asyncio.wait_for(_gemini(
+                text, {**config, "timeout_seconds": min(budget, (end - clock()) / 2)}, context,
+                {name: (kind, ...)}, [], {}, evidence_questions={name: question}, retry_before=end),
+                timeout=end - clock())
+        except TimeoutError:
+            return None, None
+        return answer.get(name), answer.get("_route", "gemini_argon")
+
+    creditor = fields.get("creditor", {}).get("value") or "из распоряжения суда"
+    return await rtk3_contracts.reconcile(response, AwardSource(text), creditor, ask, clarify)
+
+
 class GroundsFact(Fact):
     fragments: list[str] = Field(default_factory=list)
 
@@ -115,6 +171,8 @@ def _fallback_schema(layout: list[Claim], accepted: dict, scalar_names: set[str]
     if "pledge_resolution" in scalar_names:
         schema["document_pledge"] = (PledgeFact, ...)
     if not layout:
+        schema.update(amount_allocation=(Literal["shared", "individual", "partial", "unknown"], ...),
+                      amount_allocation_quote=(str, ...))
         schema.update(document_included_total=(NullableValue[CourtTotal], ...), claims=(list[ClaimEvidence], ...), claims_complete=(bool, ...), uncertainty=(str, ...))
         return schema
     for index in range(len(layout)):
@@ -130,10 +188,41 @@ class MoneyClarification(Components):
     relation: Literal["sanctions", "separate_duty", "included_cost", "absent", "unknown"]
 
 
+def _clarification_schema(property_types: dict) -> dict:
+    """Describe each answer type once, regardless of the number of contracts."""
+    variants = tuple(dict.fromkeys(t for t, _ in property_types.values()))
+    entry = create_model("Clarification", __config__=ConfigDict(extra="forbid"),
+                         key=(str, ...), value=(Union[variants], ...))
+    return create_model("Clarifications", __config__=ConfigDict(extra="forbid"),
+                        answers=(list[entry], ...)).model_json_schema()
+
+
+def _by_key(data: dict, requested: dict) -> dict:
+    # Never choose between duplicate answers or assign a value by list position.
+    answers = data.get("answers") if isinstance(data, dict) else None
+    if not isinstance(answers, list):
+        return {}
+    items = {}
+    duplicates = set()
+    for answer in answers:
+        if not isinstance(answer, dict) or set(answer) != {"key", "value"}:
+            continue
+        key = answer["key"]
+        if not isinstance(key, str) or key not in requested or key in duplicates:
+            continue
+        if key in items:
+            duplicates.add(key)
+            del items[key]
+        else:
+            items[key] = answer["value"]
+    return items
+
+
 async def _gemini(
     text: str, config: dict, context: dict, property_types: dict, layout: list[Claim], accepted: dict,
     *, principal_retry: list[dict] | None = None, money_questions: dict | None = None,
     evidence_questions: dict | None = None, document_retry: bool = False, creditor_subject: str | None = None,
+    retry_before: float | None = None,
 ) -> dict:
     if not property_types:
         return {}
@@ -184,6 +273,16 @@ async def _gemini(
             "Уже известные санкции и отдельную пошлину не включай. Итог строки сам по себе не доказательство "
             "основного долга. Если состав не установлен, верни null."
         )
+    # Small requests keep their existing schema. Large retries still use one
+    # provider call and validate each answer against its original field type.
+    indexed = len(property_types) > 6 and (principal_retry is not None or bool(money_questions))
+    if indexed:
+        body["requested_keys"] = list(property_types)
+        instructions += (
+            "\nВерни answers — список из одной записи на каждый ключ requested_keys. "
+            "В key скопируй точный ключ с номером строки, в value верни ответ для этого поля или null."
+        )
+    schema = _clarification_schema(property_types) if indexed else model.model_json_schema()
     try:
         result = await asyncio.to_thread(
             call_llm_json_with_fallback, task_name="rtk3_gemini_missing_fields", provider=config["provider"],
@@ -193,16 +292,19 @@ async def _gemini(
             **context, models=[config["model"]],
             system_prompt=instructions, user_content=json.dumps(body, ensure_ascii=False),
             validate_reply=lambda data, fallback: validate_fields_reply(
-                data, model, partial=True, allow_absent=not fallback and bool(
+                _by_key(data, property_types) if indexed else {
+                    k: v for k, v in data.items() if k not in {"amount_allocation", "amount_allocation_quote"}
+                }, model, partial=True, allow_absent=not fallback and bool(
                     document_retry or evidence_questions or money_questions or creditor_subject or principal_retry is not None
                 ),
             ),
             response_schema={"type": "json_schema", "json_schema": {
-                "name": "rtk3_missing_fields", "strict": True, "schema": model.model_json_schema(),
+                "name": "rtk3_missing_fields", "strict": True, "schema": schema,
             }},
             timeout_seconds=float(config.get("timeout_seconds", 180)), temperature=float(config.get("temperature", 0)),
             reasoning_effort=config.get("reasoning_effort", "low"),
             mlflow_params={"requested_fields": ",".join(property_types)},
+            retry_before=retry_before,
         )
     except (ValidationError, ValueError, TypeError, httpx.HTTPError) as exc:
         logger.warning("rtk3_gemini_failed", **context, error=type(exc).__name__)
@@ -211,12 +313,13 @@ async def _gemini(
         return {}
     # Validate independently so an invalid optional answer cannot erase a valid
     # and unrelated INN, queue or component returned in the same response.
+    parsed = _by_key(result.parsed, property_types) if indexed else result.parsed
     items = {}
     for name, (annotation, _) in property_types.items():
-        if name not in result.parsed:
+        if name not in parsed:
             continue
         try:
-            items[name] = TypeAdapter(annotation).validate_python(result.parsed[name])
+            items[name] = TypeAdapter(annotation).validate_python(parsed[name])
         except ValidationError:
             logger.warning("rtk3_gemini_field_invalid", **context, field=name)
     if items and getattr(result, "winner_model", None) == FALLBACK_MODEL:
@@ -896,14 +999,24 @@ _PER_CONTRACT = re.compile(
 
 
 def _joint_award(printed: CourtTotal | None, evidence: list[ClaimEvidence], rows: list[dict],
-                 act: AwardSource) -> Decimal | None:
+                 act: AwardSource, allocation: rtk3_contracts.Allocation | None = None) -> Decimal | None:
     """Only one admitted aggregate, with no row amounts to reconcile or overwrite."""
-    numbers = joint_contract_numbers(evidence, act)
+    if allocation is not None:
+        numbers = allocation.numbers
+        if (not allocation.shared or allocation.missing or len(numbers) + len(allocation.covered_without_row) < 2
+                or not all(numbers) or len(set(map(compact, numbers))) != len(numbers)
+                or not admitted_order(act.order(evidence[0].decision_quote)[1])
+                or any(compact(c.decision_quote) != compact(evidence[0].decision_quote) for c in evidence)):
+            return None
+    else:
+        numbers = joint_contract_numbers(evidence, act)
     if (not numbers or numbers != [row.get("contract_number") for row in rows]
             or len({row["priority_queue"] for row in rows}) != 1
             or any(row[k] is not None for row in rows for k in (*CATEGORY_FIELDS, "claimed_amount", "total_amount"))):
         return None
     _, decision = act.order(evidence[0].decision_quote)
+    # JEV confirmed membership. Missing row metadata cannot supply a pledge or a row amount.
+    numbers = numbers + allocation.covered_without_row if allocation else numbers
     total = money(printed.amount) if printed else joint_component_sum(decision)
     if (not total or printed and not quoted(printed.quote, decision)
             or EXCESSIVE_GROUPS.search(act.admitted, act.operative)):
@@ -912,6 +1025,14 @@ def _joint_award(printed: CourtTotal | None, evidence: list[ClaimEvidence], rows
     # Remove it by position, never by value (a penalty can equal the fee).
     operative = act.admitted[act.operative:]
     full_order = decision
+    if printed and printed.scope == "without_duty" and (fee := joint_expense(operative)):
+        # The same fee may be included in the decision quote or follow it.
+        # Keep the entire original quote as evidence, compare debt amounts only.
+        offset = operative.index(decision)
+        if fee.start() <= offset:
+            return None
+        decision = decision[:fee.start() - offset]
+        operative = operative[:fee.start()] + operative[fee.end():]
     if not printed:
         decision = joint_debt_order(full_order)
         if decision != full_order:
@@ -923,6 +1044,9 @@ def _joint_award(printed: CourtTotal | None, evidence: list[ClaimEvidence], rows
     recovery = (SEPARATE_RECOVERY.match(operative, operative.index(decision) + len(decision))
                 if decision == full_order else None)
     order_labels = _LIST_REFERENCE.sub(" №", decision)
+    # «По договору … путем подписания эмиссионного контракта №…» names
+    # one entry in the verified list. No amount intervenes.
+    order_labels = re.sub(r"\bпо договору (?=[а-яё -]*эмиссионного контракта №)", "", order_labels)
     if ((not printed or printed.scope == "without_duty") and recovery and operative.count("пошлин") == 1
             and not re.search(r"\bрасход\w*\b", decision)
             and not re.search(r"(?:\d+[.)]|в т\. ?ч\.|в том числе|включая|включены|входят)\s*$", order_labels)
@@ -961,8 +1085,10 @@ def _joint_award(printed: CourtTotal | None, evidence: list[ClaimEvidence], rows
     )):
         return None
     if "пошлин" in operative and (
-        not parts or CURRENT_DUTY.search(operative)
-        or re.search(r"за\s+(?:подачу|рассмотрение|включение)|по заявлени\w* о включении|текущ\w*\s+спор|отдельно|взыскать", operative)
+        not parts or CURRENT_DUTY.search(decision) or operative.count("пошлин") != decision.count("пошлин")
+        or re.search(r"за\s+(?:подачу|рассмотрение|включение)|по заявлени\w* о включении|текущ\w*\s+спор|взыскать",
+                     decision)
+        or "отдельно" in re.sub(r"\b(?:учесть|учитыва\w*) (?:в реестре )?отдельно\b", "", decision)
     ):
         return None
     return total
@@ -1032,18 +1158,22 @@ def _model_claims(text: str, profile: dict, response: dict, scalar: dict, *, con
     claims = response.get("claims") or []
     if not claims:
         return _claim_outputs([], ["Не установлены включённые требования."])
+    allocation = response.get("_allocation")
     evidence = DocumentEvidence(
         **{name: Fact(value=None, quote="") for name in (
             "document_case_number", "debtor_inn", "creditor_inn", "inclusion_date", "kad_publication_date",
         )},
         grounds=response.get("grounds") or Fact(value=None, quote=""),
         creditor=Fact(value=scalar.get("creditor", {}).get("value"), quote=scalar.get("creditor", {}).get("reasoning", "")),
-        claims=claims, claims_complete=response.get("claims_complete") is True,
+        claims=claims, claims_complete=response.get("claims_complete") is True and not (
+            allocation and (allocation.missing or allocation.covered_without_row)),
         uncertainty=response.get("uncertainty") or "",
     )
     printed = response.get("document_included_total")
     fields = build_fields(
         evidence, text, profile, recover_from_source=False, confirmed_absence=confirmed_absence,
+        contract_numbers=allocation.numbers if allocation else None,
+        undivided=set(range(len(claims))) - allocation.individual if allocation else None,
         document_total=Fact(value=printed.amount, quote=printed.quote) if printed else None, document_scope=printed.scope if printed else "unknown",
     )
     result = {}
@@ -1051,6 +1181,8 @@ def _model_claims(text: str, profile: dict, response: dict, scalar: dict, *, con
         if name not in fields:
             continue
         route = response.get("_route", "gemini_argon")
+        if name == "claims" and allocation and allocation.routes - {route}:
+            route = "merged_evidence"
         if name in {"secured_by_pledge", "total_claimed_amount"}:
             route = "computed"
         elif patch is not None and previous and name in previous:
@@ -1179,6 +1311,8 @@ async def _clarify_money(text, profile, context, response, fields, claims, confi
                            "Если указан итог строки, входит ли пошлина в него или присуждена сверх него?",
     }
     for index, (claim, row) in enumerate(zip(evidence, rows)):
+        if (allocation := response.get("_allocation")) and index not in allocation.individual:
+            continue
         if index in claims["claims"].get("_pending_balances", {}):
             continue
         if not quoted(claim.decision_quote, text) or not quoted(claim.priority_queue.quote, claim.decision_quote):
@@ -1423,6 +1557,10 @@ async def extract_fields(
 
     if response.get("claims") and not field_review.current.get():
         response["claims"] = [await rtk3_ambiguity.resolve_claim(c, text, verification) for c in response["claims"]]
+    allocation = await _contracts(text, profile, context, response, fields)
+    response["_allocation"] = allocation
+    if response.get("claims_complete") and len(response.get("claims") or []) == 1:
+        complete_itemized_cost(response, text)
     claims = _model_claims(text, profile, response, fields)
     if pending := claims["claims"].get("_pending_balances"):
         paths = sorted(set().union(*pending.values()))
@@ -1437,11 +1575,12 @@ async def extract_fields(
     printed = response.get("document_included_total")
     evidence = response.get("claims") or []
     # A shared award supplies no row amounts. Never ask a retry to distribute it.
-    shared = _joint_award(printed, evidence, rows, AwardSource(text)) if response.get("claims_complete") is True else None
+    shared = _joint_award(printed, evidence, rows, AwardSource(text), allocation) if response.get("claims_complete") is True else None
     anchors = [Claim(c.breakdown_quote or c.decision_quote, {}, None) for c in evidence]
     confirmed_absence: set[tuple[int, str]] = set()
     blocked_balances = claims["claims"].get("_pending_balances", {})
-    missing = [] if shared else [i for i, row in enumerate(rows) if i not in blocked_balances and row["principal_debt"] is None and not (
+    missing = [] if shared or allocation and allocation.block_money else [i for i, row in enumerate(rows) if (not allocation or i in allocation.individual)
+        and i not in blocked_balances and row["principal_debt"] is None and not (
         field_review.current.get() and i < len(evidence) and any(
             c.kind in CATEGORY_FIELDS["principal_debt"] for c in evidence[i].components
         )
@@ -1477,7 +1616,7 @@ async def extract_fields(
                     and _fits_award(candidate["claims"]["value"][i], total, anchors[i].quote)):
                 response, claims, confirmed_absence = updated, candidate, absent
     timeline.snapshot("before_money_check", claims)
-    if not shared:
+    if not shared and (not allocation or allocation.individual and not allocation.block_money):
         claims = await _clarify_money(text, profile, context, response, fields, claims, confirmed_absence)
     if missing and len(anchors) == len(rows):
         for i in missing:
@@ -1497,30 +1636,79 @@ async def extract_fields(
         else:
             column = "total_amount" if printed.scope == "with_duty" else "claimed_amount"
             values = [money(row[column]) for row in final_rows]
-            if all(n is not None for n in values):
+            if allocation and allocation.outside:
+                covered = [v for i, v in enumerate(values) if i not in allocation.outside]
+                if not covered or None in values or sum(covered) != money(printed.amount):
+                    reason = "Не сверены обязательства за пределами напечатанного итога."
+            elif all(n is not None for n in values):
                 conflict = sum(values) != money(printed.amount)
-                if conflict and field_review.current.get():
+                if conflict and (allocation or field_review.current.get()):
                     reason = "Общий итог в акте расходится с суммой по договорам."
                 else:
                     _flag_parent_total_conflict(claims, conflict)
             elif table_total_conflict(act, money(printed.amount)):
                 reason = "Общий итог расходится с табличной суммой в акте."
-            elif (claims["total_claimed_amount"]["value"] is None
-                  and (total := _joint_award(printed, evidence, final_rows, act)) is not None):
+            elif claims["total_claimed_amount"]["value"] is None and shared:
                 claims["total_claimed_amount"] = _field(
-                    _decimal(total), quote=printed.quote, route="document_included_total",
+                    _decimal(shared), quote=printed.quote, route="document_included_total",
                 )
+            elif allocation and allocation.shared:
+                reason = "Не подтверждены состав общего долга и вычет отдельной пошлины."
+                amounts = [money(m[0]) for m in AMOUNTS.finditer(compact(evidence[0].decision_quote))]
+                if (len(amounts) > 1 and None not in amounts and amounts[0] == money(printed.amount)
+                        and sum(amounts[1:]) != amounts[0] and not joint_expense(act.admitted[act.operative:])):
+                    reason = (f"Сумма в акте {amounts[0]:.2f} расходится с суммой последующих "
+                              f"денежных позиций {sum(amounts[1:]):.2f}. Требуется сверка состава.")
+            elif allocation and allocation.partial:
+                known = [money(final_rows[i]["claimed_amount"]) for i in allocation.individual if i < len(final_rows)]
+                if (printed.scope == "without_duty" and money(printed.amount) and None not in known
+                        and len(known) == len(allocation.individual) and sum(known) < money(printed.amount)
+                        and admitted_order(act.order(printed.quote)[1])):
+                    # The model can stop its quote at the total. Read the following breakdown in the act.
+                    start, decision = act.order(printed.quote)
+                    breakdown = re.compile(r"\s*[,.;:]?\s*(?:из которых|в том числе|из них|включая)\b\s*:?")
+                    labelled = [money(m[0]) for m in AMOUNTS.finditer(decision)
+                                if re.search(r"\bв общей сумме\s*$", decision[:m.start()])
+                                or breakdown.match(decision, m.end())]
+                    stated = labelled[0] if len(labelled) == 1 and labelled[0] else money(printed.amount)
+                    if stated != money(printed.amount):
+                        reason = f"Модель указала {money(printed.amount):.2f}, в акте указана общая сумма {stated:.2f}."
+                    else:
+                        claims["total_claimed_amount"] = _field(
+                            _decimal(stated), quote=printed.quote, route="document_included_total",
+                        )
+                    amount_end = next((m.end() for m in AMOUNTS.finditer(act.admitted, start)
+                                       if money(m[0]) == stated), len(act.admitted))
+                    tail = act.admitted[amount_end:]
+                    parts = breakdown.match(tail)
+                    group = re.split(r"\bпо (?:кредитн\w* )?договор\w*|№|\b(?:включить|взыскать|признать)\b",
+                                     tail[parts.end():], 1)[0] if parts else ""
+                    subtotal = joint_component_sum(group)
+                    if subtotal is not None and subtotal != stated:
+                        conflict = f"Сумма в акте {stated:.2f} расходится с суммой составляющих {subtotal:.2f}."
+                        reason = " ".join(filter(None, (reason, conflict)))
+                else:
+                    reason = "Не подтверждён общий итог при частичной разбивке."
         if reason:
             # Keep arithmetic and source checks independent of JEV's verdict on the quote.
             summary = claims["claims"]
             summary["validation_issue"] = " ".join(filter(None, (summary.get("validation_issue"), reason)))
-        if claims.get("total_claimed_amount", {}).get("extraction_route") == "document_included_total" or (
-            reason and field_review.reject("claims/document_included_total", printed.amount, printed.quote, reason)
-        ):
+            field_review.reject("claims/document_included_total", printed.amount, printed.quote, reason)
+        if (claims.get("total_claimed_amount", {}).get("extraction_route") == "document_included_total"
+                or reason or allocation and (allocation.issues or allocation.outside)):
             # Keep the reported amount separate from the computed row totals.
             claims["claims"]["evidence"] = {
                 "document_included_total": printed.model_dump(include={"amount", "scope", "quote"})
             }
+            if allocation and allocation.partial:
+                claims["claims"]["evidence"]["individual_contracts"] = [
+                    allocation.numbers[i] for i in sorted(allocation.individual)
+                ]
+    if allocation and allocation.issues:
+        summary = claims["claims"]
+        if allocation.proposals:
+            summary.setdefault("evidence", {})["contract_proposals"] = allocation.proposals
+        summary["validation_issue"] = " ".join(filter(None, [summary.get("validation_issue"), *allocation.issues]))
     fields.update(claims)
     if review := field_review.current.get():
         fields["claims"].pop("_pending_balances", None)

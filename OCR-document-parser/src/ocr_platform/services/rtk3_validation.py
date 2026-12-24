@@ -25,6 +25,15 @@ def _joint_total(fields: dict, rows: list) -> bool:
     evidence = fields["claims"].get("evidence")
     proof = evidence.get(route) if isinstance(evidence, dict) else None
     amounts = ("principal_debt", "financial_sanctions", "pau_only_amount", "claimed_amount", "total_amount")
+    individual = evidence.get("individual_contracts") if isinstance(evidence, dict) else None
+    if individual is not None:
+        if (not isinstance(individual, list) or not 0 < len(individual) < len(rows)
+                or not all(isinstance(row, dict) for row in rows) or not money(total.get("value"))):
+            return False
+        priced = [row for row in rows if row.get("contract_number") in individual]
+        if (len(priced) != len(individual) or any(money(row.get(k)) is None for row in priced for k in amounts)
+                or sum(money(row["claimed_amount"]) for row in priced) >= money(total["value"])):
+            return False
     return bool(isinstance(proof, dict) and isinstance(proof.get("quote"), str)
                 and isinstance(total.get("reasoning"), str) and quoted(proof["quote"], total["reasoning"])
                 and money(total.get("value"))
@@ -34,7 +43,8 @@ def _joint_total(fields: dict, rows: list) -> bool:
                      and isinstance(proof.get("amount"), str) and amount_supported(proof["amount"], proof["quote"]))
                 and len(rows) > 1 and all(isinstance(row, dict) and isinstance(row.get("contract_number"), str)
                                           and row["contract_number"].strip() and row.get("priority_queue") in QUEUES
-                                          and all(k in row and row[k] is None for k in amounts) for row in rows)
+                                          and (row["contract_number"] in (individual or [])
+                                               or all(k in row and row[k] is None for k in amounts)) for row in rows)
                 and len({row["contract_number"].casefold() for row in rows}) == len(rows)
                 and len({row["priority_queue"] for row in rows}) == 1)
 

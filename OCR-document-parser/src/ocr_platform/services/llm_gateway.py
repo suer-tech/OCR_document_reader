@@ -8,7 +8,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, ParamSpec
 
 import httpx
@@ -146,7 +146,8 @@ _P = ParamSpec("_P")
 
 
 def _document_request(task: str | None, kind: str | None) -> bool:
-    return task in {"case_number_lookup", "court_selective_llm"} or kind in {
+    return task in {"case_number_lookup", "court_selective_llm", "rtk3_gemini_missing_fields",
+                    "rtk3_contract_verification", "rtk3_regex_verification"} or kind in {
         "document_type_detection", "procedure_completion_fields", "bankruptcy_header_fields",
     }
 
@@ -207,6 +208,7 @@ def call_llm_json_with_fallback(
     single_attempt: bool = False,
     failure_details: dict[str, Any] | None = None,
     image_parts: list[dict[str, Any]] | None = None,
+    retry_before: float | None = None,
 ) -> LlmJsonResult | None:
     recovery = current_recovery.get() if validate_reply is not None and decisions_questions is None else None
     if failure_details is not None:
@@ -300,6 +302,9 @@ def call_llm_json_with_fallback(
                 reasons.append(describe_error(details))
                 if failure_details is not None:
                     failure_details.update(details)
+                break
+            if attempts and retry_before is not None and monotonic() >= retry_before:
+                # The refusal signal above takes priority over an expired retry.
                 break
             if targeted and attempts:
                 timeline.event("model_retry", retry=1, private={"model": model_name, "task": task_name})

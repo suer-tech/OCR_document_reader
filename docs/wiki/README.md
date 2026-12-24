@@ -10,6 +10,9 @@
 
 ### Карта обработки документов и скиллы Codex
 
+- [План валидатора РТК-3](../exec-plans/2026-12-24-rtk3-contracts-and-allocation.md) — перечень договоров, распределение долга, вопросы JEV и проверка общего итога.
+- [План LLM Gateway](../exec-plans/2026-12-24-llm-gateway-schema-recovery.md) — сложные схемы, разделение запросов, лимиты, резервная модель и уведомления Pulse.
+
 [Интерактивная карта](DOCUMENT_PROCESSING_SCENARIOS.html) · [Карта в Markdown](DOCUMENT_PROCESSING_SCENARIOS.md) · [Запуск и обновление на другом компьютере](../../tools/scenario_map/README.md)
 
 [Поля LLM и последующая проверка по всем профилям](LLM_FIELD_VALIDATION_AUDIT.md) · [Расхождения инструкций, схем и валидаторов](LLM_VALIDATOR_MISMATCHES.md) · [Открытое расхождение в РТК-3 по цитатам договоров](LLM_FIELD_VALIDATION_AUDIT.md#открытое-расхождение-в-ртк-3)

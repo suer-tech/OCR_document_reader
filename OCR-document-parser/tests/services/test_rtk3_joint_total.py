@@ -29,6 +29,7 @@ def answer(order=ORDER, refs=REFS):
                    included_total={"value": None, "quote": ""}, total_scope="unknown")
         rows.append(row)
     return {"claims_complete": True, "claims": rows, "uncertainty": "Суммы по договорам не выделены.",
+            "amount_allocation": "shared", "amount_allocation_quote": order,
             "document_included_total": {"amount": AMOUNT, "scope": "with_duty", "quote": order}}
 
 
@@ -72,6 +73,37 @@ async def test_joint_award_worker(monkeypatch, tmp_path, extra):
     assert returned["human_review_required"] and returned["validation_status"] == "errors"
     assert not any(i["field_name"] == "total_claimed_amount" for i in returned["validation_issues"])
     assert not any(i["field_name"].startswith("claims") for i in sent["validation_issues"])
+
+
+@pytest.mark.parametrize("mode", ["shared", "unavailable", "common", "individual"])
+async def test_unbound_joint_rows(monkeypatch, tmp_path, mode):
+    data = answer()
+    for row in data["claims"]:
+        row.update(contract=None, breakdown_quote="")
+    data["amount_allocation"] = "shared" if mode == "shared" else "unknown"
+    calls = setup_gateway(monkeypatch, data)
+    gateway = service.call_llm_json_with_fallback
+    checks = []
+
+    def respond(**kwargs):
+        if kwargs["task_name"] == "rtk3_contract_verification":
+            checks.append(kwargs["decisions_state"]["fields"]["numbers"])
+            if mode != "unavailable":
+                return SimpleNamespace(parsed={"answers": {k: {"type": "noul", "noul": .95 if k == mode else .05}
+                                                           for k in kwargs["decisions_questions"]}})
+        return gateway(**kwargs)
+
+    monkeypatch.setattr(service, "call_llm_json_with_fallback", respond)
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, "ОПРЕДЕЛИЛ:\n" + ORDER, "rtk3")
+    assert checks == [["Т-123", "456"]] * {"shared": 0, "unavailable": 2, "common": 1, "individual": 1}[mode]
+    assert "rtk3_principal_retry" not in calls and "rtk3_money_clarification" not in calls
+    assert "не сопоставлены" in stored["claims"]["validation_issue"]
+    if mode == "individual":
+        assert "Индивидуальные суммы" in stored["claims"]["validation_issue"]
+    if mode == "unavailable":
+        assert "JEV недоступен" in stored["claims"]["validation_issue"]
+    for result in (returned, sent):
+        assert result["human_review_required"] and any(i["field_name"] == "claims" for i in result["validation_issues"])
 
 
 @pytest.mark.parametrize("amount", [AMOUNT, "485 650,70 ₽"], ids=["rub", "symbol"])
@@ -340,8 +372,8 @@ async def test_confirmed_joint_auto_accept(monkeypatch, tmp_path, mode):
         assert [row["claimed_amount"] for row in fields["claims"]["value"]] == [None, None]
     for result in (returned, sent):
         if mode in allocations:
-            assert calls.count("rtk3_principal_retry") == 1
-            assert calls.count("rtk3_money_clarification") == 1
+            assert "rtk3_principal_retry" not in calls
+            assert "rtk3_money_clarification" not in calls
             assert result["human_review_required"] and result["validation_status"] == "errors"
             assert any(i["field_name"] == "total_claimed_amount" for i in result["validation_issues"])
         elif mode in {"budget_wrong", "uncertain", "remainder", "contradiction", "question", "mixed_note", "wrong_amount", "wrong_fee"}:
@@ -445,9 +477,14 @@ async def test_joint_total_requires_proof(monkeypatch, mode):
         text = total["quote"] + "\n" + text
     elif mode == "different_queues":
         data["claims"][1]["priority_queue"] = {"value": "2 очередь", "quote": "второй очереди"}
-    setup_gateway(monkeypatch, data)
+    calls = setup_gateway(monkeypatch, data)
     fields = await service.extract_fields(text, load_profile("rtk3"))
     assert fields["total_claimed_amount"]["value"] is None
+    if mode == "arithmetic":
+        message = fields["claims"]["validation_issue"]
+        assert "485650.70" in message and "485650.71" in message
+        assert fields["claims"]["evidence"]["document_included_total"] == total
+        assert "rtk3_principal_retry" not in calls and "rtk3_money_clarification" not in calls
     if mode == "wrong_list":
         assert "Не подтверждена полнота денежных компонентов." in fields["claims"]["validation_issue"]
     assert review_requirement(1, profile_field_issues(fields, "rtk3"))[0]
