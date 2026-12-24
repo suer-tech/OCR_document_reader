@@ -173,6 +173,7 @@ def test_unknown_document_total_preserves_claim():
     model = create_model("FullClaims", **service._fallback_schema([], {}, set()))
     fields = model.model_validate({
         "document_included_total": "null", "claims": [evidence.claims[0].model_dump()],
+        "amount_allocation": "unknown", "amount_allocation_quote": "",
         "claims_complete": True, "uncertainty": "",
     })
     assert fields.document_included_total is None
