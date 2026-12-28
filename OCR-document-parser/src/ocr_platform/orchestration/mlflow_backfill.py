@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.observability.mlflow_client import mlflow_log_payload_sync, mlflow_run_exists_by_tag
+from ocr_platform.orchestration.router import load_all_profiles
+from ocr_platform.services.quality_service import field_fill, metric_names
 from ocr_platform.storage import models, repository
 
 
@@ -22,15 +25,9 @@ class MlflowBackfillResult:
     failed_items: list[dict[str, str]] = field(default_factory=list)
 
 
-def _compute_field_fill_rate(structured_data: dict) -> tuple[int, int, float]:
-    total_fields = len(structured_data)
-    filled_fields = sum(1 for item in structured_data.values() if isinstance(item, dict) and item.get("value"))
-    field_fill_rate = (filled_fields / total_fields) if total_fields > 0 else 0.0
-    return total_fields, filled_fields, field_fill_rate
-
-
 def backfill_pipeline_runs_to_mlflow(*, limit: int, force: bool = False) -> MlflowBackfillResult:
     result = MlflowBackfillResult()
+    profiles = load_all_profiles()
 
     with repository.get_session() as session:
         runs = (
@@ -67,8 +64,18 @@ def backfill_pipeline_runs_to_mlflow(*, limit: int, force: bool = False) -> Mlfl
                 .first()
             )
 
-            structured_data = structured.data if structured and isinstance(structured.data, dict) else {}
-            total_fields, filled_fields, field_fill_rate = _compute_field_fill_rate(structured_data)
+            structured_data = structured.data if structured else None
+            if isinstance(structured_data, str):
+                try:
+                    structured_data = json.loads(structured_data)
+                except ValueError:
+                    structured_data = None
+            profile = profiles.get(run.profile_id)
+            if profile is None or not isinstance(structured_data, dict):
+                result.skipped_incomplete += 1
+                continue
+            names = metric_names(run.profile_id, structured_data, profile["fields"])
+            total_fields, filled_fields, field_fill_rate = field_fill(structured_data, names)
 
             tags = {
                 "component": "pipeline_request_backfill",

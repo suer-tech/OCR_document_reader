@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from ocr_platform.services.field_retries import empty_value
+from ocr_platform.services.quality_service import SERVICE_KEYS, metric_names
 
 
 def model_id(value):
@@ -58,7 +59,7 @@ class Diagnostics:
             config = data.get("configuration", {})
             self.profile_id = data.get("profile_id")
             fields = config.get("fields", {})
-            self.configured = {key for key in fields if re.fullmatch(r"[a-z][a-z0-9_]{0,62}", key)}
+            self.configured = {key for key in fields if re.fullmatch(r"[a-z][a-z0-9_]{0,62}", key)} - SERVICE_KEYS
             self.required = {key for key in self.configured if fields[key].get("required")}
             self.model = model_id(config.get("models", {}).get("llm_extraction", {}).get("model"))
             return
@@ -88,6 +89,8 @@ class Diagnostics:
             self.remember(fields)
         if data.get("reason") != "committed":
             return
+        self.configured = metric_names(self.profile_id, fields, self.configured)
+        self.required.intersection_update(self.configured)
         present = self.filled(fields)
         for info in fields.values():
             if isinstance(info, dict) and model_id(info.get("model")):

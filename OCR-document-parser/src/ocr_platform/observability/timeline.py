@@ -28,6 +28,7 @@ class Context:
     delivery: str
     document: str | None = None
     parent: str | None = None
+    step: str = "processing"
     diagnostics: Diagnostics = dataclasses.field(default_factory=Diagnostics, compare=False)
 
 
@@ -37,6 +38,56 @@ _BEARER = re.compile(r"(?i)(?:bearer\s+|sk-(?:proj-)?|ghp_|github_pat_)[a-z0-9._
 _IMAGE = re.compile(r"data:(?:image/[a-zA-Z0-9.+_-]{1,64}|application/pdf);base64,[a-zA-Z0-9+/=\r\n]+")
 _PUBLIC = {"duration_ms", "wait_ms", "http_status", "tokens_in", "tokens_out", "cost_usd",
            "count", "retry", "status_code", "success", "active", "http_ms"}
+
+
+_STEPS = {
+    "processing", "text_extraction", "document_classification", "pipeline_engine",
+    "entity_extraction", "validation", "quality_scoring", "save_result", "webhook",
+    "directory_search", "external_call", "ack", "error_ack", "nack_requeue",
+}
+# Human-readable API reasons can include exception or document text. Never publish them.
+_REVIEW_CODES = {
+    "low_quality_or_missing_fields", "court_field_requires_review", "jev_field_requires_review",
+    "rtk_identity_requires_review", "rtk_amount_requires_review", "required_field_retry_exhausted",
+    "bankruptcy_application_requires_review", "passport_requires_review", "rtk2_requires_review",
+    "rtk3_requires_review", "financial_manager_report_requires_review", "rtk3_external_data_required",
+    "missing_required_field", "claimed_amount_by_queue_not_determined", "claimed_amount_total_mismatch",
+}
+_RESULT_NUMBERS = {
+    "fields_total", "fields_filled", "field_fill_rate", "validation_errors",
+    "validation_warnings", "technical", "semantic", "overall",
+}
+
+
+# Legacy agent messages include dynamic provider URLs, field values and exceptions.
+# Only constant categories leave the processor. Unknown messages retain stage and level.
+_OPERATIONS = {
+    "Resolved LLM provider:": "provider_resolved",
+    "Set active temperature=": "agent_settings",
+    "Executing combined ": "combined_extraction",
+    "Combined ": "combined_failure",
+    "Extracting field ": "field_extraction",
+    "Field ": "field_already_populated",
+    "LLM ": "model_diagnostic",
+    "Pausing for ": "retry_wait",
+    "OpenCodeCLI": "cli_diagnostic",
+    "Failed to extract ": "field_failure",
+    "Failed to parse ": "parse_failure",
+    "Grounds ": "grounds_check",
+    "Creditor extraction ": "creditor_retry",
+    "Forced ": "fallback_failure",
+    "Fallback ": "fallback_empty",
+    "Successfully found ": "fallback_success",
+}
+
+
+def _operation(message: object, method: str) -> str:
+    if isinstance(message, str):
+        for prefix, operation in _OPERATIONS.items():
+            if message.startswith(prefix):
+                return operation
+    return {"info": "progress", "debug": "debug", "warning": "warning",
+            "error": "failure", "exception": "failure", "critical": "failure"}.get(method, "other")
 
 
 def public_log(_logger, _method, data: dict) -> dict:
@@ -52,7 +103,10 @@ def public_log(_logger, _method, data: dict) -> dict:
             result[key] = value
     if isinstance(data.get("error_code"), str):
         result["error_code"] = category(data["error_code"])
-    result.setdefault("event", "pipeline_diagnostic")
+    if "event" not in result:
+        result["event"] = "pipeline_diagnostic"
+        result["step"] = context.step
+        result["category"] = _operation(data.get("event"), _method)
     for key, value in data.items():
         if isinstance(value, (int, float)) and (key in _PUBLIC or key in {
             "attempt", "steps_total", "steps_executed", "elapsed_seconds", "total_latency_ms",
@@ -156,6 +210,15 @@ def event(name: str, status: str = "ok", *, private=None, span_id=None, **metric
             "revision": get_settings().trace_revision,
         }
         payload.update({k: v for k, v in metrics.items() if k in _PUBLIC and isinstance(v, (int, float))})
+        if name == "fields" and isinstance(metrics.get("review_required"), bool):
+            payload["human_review_required"] = metrics["review_required"]
+        if name == "pipeline_result":
+            payload.update({k: v for k, v in metrics.items() if k in _RESULT_NUMBERS and type(v) in (int, float)})
+            required = metrics.get("human_review_required") is True
+            reason = metrics.get("human_review_reason")
+            code = reason if reason in _REVIEW_CODES else "validation_message"
+            payload["human_review_required"] = required
+            payload["human_review_reason"] = code if required else None
         if name == "response" and metrics.get("failure_kind") in ("model_unavailable", "provider_error"):
             model = metrics.get("model")
             if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,140}", model):
@@ -206,7 +269,7 @@ def stage(name: str, **params):
         return
     span_id = uuid4().hex
     event(name, "started", span_id=span_id, **params)
-    token = _current.set(replace(context, parent=span_id))
+    token = _current.set(replace(context, parent=span_id, step=name if name in _STEPS else "processing"))
     started = perf_counter()
     status = "ok"
     details = None
@@ -227,4 +290,5 @@ def stage(name: str, **params):
 
 def snapshot(reason: str, fields: dict, *, review_required: bool | None = None) -> None:
     if active():
-        event("fields", private={"reason": reason, "fields": fields}, review_required=review_required)
+        event("fields", private={"reason": reason, "fields": fields},
+              review_required=review_required if reason == "committed" else None)
