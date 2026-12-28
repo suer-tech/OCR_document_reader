@@ -105,7 +105,7 @@ def test_hearing_only_when_explicit_and_valid(ruling, expected):
 
 @pytest.mark.parametrize("ruling,expected", [
     ("Финансовому управляющему предоставить письменный отзыв.", True),
-    ("Обязать должника направить возражения относительно требования кредитора.", True),
+    ("Обязать должника направить возражения относительно требования кредитора.", False),
     ("Должник обязан представить отзыв.", True),
     ("Лица, участвующие в деле, вправе представить возражения.", False),
     ("Финансовый управляющий вправе представить возражения.", False),
@@ -116,16 +116,16 @@ def test_hearing_only_when_explicit_and_valid(ruling, expected):
     pytest.param("Предложить финансовому управляющему представить отзыв.", True, id="direct"),
     ("Предложить арбитражному управляющему направить письменный отзыв на заявление.", True),
     ("Предложить должнику и финансовому управляющему представить отзыв на требование.", True),
-    pytest.param("Предложить должнику представить отзыв при наличии возражений.", None, id="conditional"),
-    ("При необходимости предложить должнику представить отзыв.", None),
-    pytest.param("Предложить представить: должнику — отзыв (при его наличии).", None, id="conditional-list"),
-    ("Предложить представить: должнику — отзыв при несогласии с требованиями.", None),
-    pytest.param("Предложить кредитору представить отзыв на возражения должника.", None, id="creditor"),
-    ("Предложить представить: кредитору — отзыв; должнику — справку.", None),
+    pytest.param("Предложить должнику представить отзыв при наличии возражений.", True, id="conditional"),
+    ("При необходимости предложить должнику представить отзыв.", True),
+    pytest.param("Предложить представить: должнику — отзыв (при его наличии).", True, id="conditional-list"),
+    ("Предложить представить: должнику — отзыв при несогласии с требованиями.", True),
+    pytest.param("Предложить кредитору представить отзыв на возражения должника.", False, id="creditor"),
+    ("Предложить представить: кредитору — отзыв; должнику — справку.", True),
     pytest.param("Предложить должнику представить отзыв на апелляционную жалобу.", False, id="appeal"),
-    ("Должнику при необходимости представить отзыв.", None),
-    ("Финансовому управляющему представить пояснения.", None),
-    ("Должнику представить возражения на отчёт управляющего.", None),
+    ("Должнику при необходимости представить отзыв.", True),
+    ("Финансовому управляющему представить пояснения.", False),
+    ("Должнику представить возражения на отчёт управляющего.", False),
     pytest.param("Обязать кредитора вручить копию должнику и представить возражения (при наличии) по требованию.",
                  False, id="copy-only"),
     pytest.param("Должнику явиться в заседание, кредитору представить возражения (при наличии) по требованию.",
@@ -136,24 +136,24 @@ def test_hearing_only_when_explicit_and_valid(ruling, expected):
                  False, id="representative"),
     pytest.param("Должнику представить документы, заявителю представить возражения (при наличии) по требованию.",
                  False, id="different-recipient"),
-    pytest.param("Должнику представить возражения (при наличии) по иному требованию.", None, id="other-claim"),
-    pytest.param("Обязать должника представить возражения (при наличии).", True, id="if-any-order"),
-    pytest.param("При необходимости должнику представить возражения (при наличии).", None, id="if-any-condition"),
-    pytest.param("Должнику представить возражения (при наличии).", True, id="if-any"),
+    pytest.param("Должнику представить возражения (при наличии) по иному требованию.", False, id="other-claim"),
+    pytest.param("Обязать должника представить возражения (при наличии).", False, id="if-any-order"),
+    pytest.param("При необходимости должнику представить возражения (при наличии).", False, id="if-any-condition"),
+    pytest.param("Должнику представить возражения (при наличии).", False, id="if-any"),
     pytest.param("Предложить арбитражному управляющему представить возражения (при наличии) по требованию.",
-                 True, id="if-any-propose"),
+                 False, id="if-any-propose"),
     pytest.param("Должник вправе представить возражения (при наличии) относительно требований кредитора.",
                  False, id="if-any-right"),
     pytest.param("Кредитору представить возражения (при наличии) на заявление должника.",
                  False, id="if-any-creditor"),
     pytest.param("Должнику представить возражения (при наличии) на отчёт управляющего.",
-                 None, id="if-any-report"),
+                 False, id="if-any-report"),
 ])
 def test_review_requires_current_duty_not_keyword(ruling, expected):
     text = HEADER + "Ранее должнику представить отзыв.\nОПРЕДЕЛИЛ:\n" + ruling
     result = guard_contract(text, {"review_required": {"value": True}})
     assert result["review_required"]["value"] is expected
-    assert ruling in result["review_required"]["reasoning"]
+    assert ruling.split(";")[0] in result["review_required"]["reasoning"]
     if expected is None:
         assert review_requirement(1.0, profile_field_issues(result, "rtk2")) == (True, "rtk2_requires_review")
 
@@ -193,7 +193,7 @@ def test_missing_application_date_is_null_and_reviewable():
     "29.07.2026 поступило заявление Акционерного общества «Банк Русский Стандарт» о включении требований.",
     "29.07.2026 зарегистрировано заявление Акционерного общества «Банк Русский Стандарт» о включении требований.",
 ])
-def test_incoming_registration_never_substitutes_for_filing_date(statement, value):
+def test_incoming_does_not_override_explicit_filing(statement, value):
     data = fields()
     data["creditor_application_date"] = {"value": value, "evidence_quote": statement}
     result = guard_contract(TEXT + statement, data)

@@ -175,10 +175,10 @@ class Rtk2Result(_Rtk2Output):
     creditor_name_reasoning: str
     creditor_name_quote: str = Field(description="Дословная цитата с наименованием кредитора текущего требования; пустая строка при отсутствии")
 
-    creditor_application_date: NullableValue[str] = Field(description="Дата подачи заявления именно этим кредитором, ДД.ММ.ГГГГ; иначе null")
+    creditor_application_date: NullableValue[str] = Field(description="Дата подачи текущего требования кредитором или, если она не указана, поступления в суд. ДД.ММ.ГГГГ или null")
     creditor_application_date_confidence: float = Field(ge=0.0, le=1.0)
     creditor_application_date_reasoning: str
-    creditor_application_date_quote: str = Field(description="Дословная цитата: дата, кредитор или его обозначение и факт подачи заявления; пустая строка при отсутствии")
+    creditor_application_date_quote: str = Field(description="Цитата с датой, кредитором или его обозначением и фактом подачи либо поступления требования в суд. При отсутствии данных пустая строка")
 
     debtor_full_name: NullableValue[str] = Field(
         description="ФИО должника в именительном падеже (например, 'Кузнецов Александр Александрович'), либо null"
@@ -207,10 +207,9 @@ class Rtk2Result(_Rtk2Output):
 
     review_required: NullableValue[bool] = Field(
         description=(
-            "True — прямая обязанность должника/управляющего подать отзыв, возражения по требованию "
-            "или заменяющие отзыв пояснения. False — обязанности нет; общие права и служебные фразы не учитываются. "
-            "Адресное «представить возражения (при наличии)» по текущему требованию означает true. "
-            "Null — смысл неоднозначен, требуется ручная проверка."
+            "True — отзыв на текущее требование разрешён, предложен или обязателен, включая общее право "
+            "участников и срок представления отзыва. False — такого указания нет, в том числе когда "
+            "названы только возражения или отзывы на возражения. Null — смысл неоднозначен, требуется ручная проверка."
         )
     )
     review_required_confidence: float = Field(ge=0.0, le=1.0)

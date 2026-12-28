@@ -141,7 +141,7 @@ async def test_receipt_only_requires_review(monkeypatch, tmp_path, probability):
     expected = "present" if probability == .61 else "absent" if probability == .29 else "uncertain"
     assert stored[DATE]["presence_check"]["status"] == expected
     question = judge.call_args.kwargs["decisions_questions"][DATE]["instructions"]
-    assert "Реквизит" in question and "обработка судом" in question and "действие подачи не датировано" in question
+    assert "только поступление в суд, данные есть" in question and "обработка судом" in question
     assert judge.call_count == 1 and agent.await_count == 1 + int(expected == "present")
     for result in (returned, sent):
         assert result["fields"][DATE]["value"] is None

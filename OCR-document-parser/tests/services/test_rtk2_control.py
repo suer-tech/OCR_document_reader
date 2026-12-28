@@ -102,13 +102,14 @@ async def test_disputed_control(monkeypatch, mode):
 def test_profile_page_boundaries(tmp_path, engine):
     path = tmp_path / "ruling.pdf"
     with pymupdf.open() as pdf:
+        pdf.new_page()
         for word in ["Header", "Deadline"]:
             pdf.new_page().insert_text((50, 80), word)
         pdf.save(path)
     config = dict(load_profile("rtk2")["models"]["ocr"], pdf_text_engine=engine)
     text, ocr, _, source = ocr_service.extract_text_at_ingest(str(path), "pdf", ocr_config=config)
     assert source == engine and not ocr
-    assert [page.strip() for page in text.split("\f")] == ["Header", "Deadline"]
+    assert [page.strip() for page in text.split("\f")] == ["", "Header", "Deadline"]
     plain = ocr_service.extract_text_at_ingest(str(path), "pdf", ocr_config={"pdf_text_engine": engine})
     assert plain[0].split() == ["Header", "Deadline"] and "\f" not in plain[0]
 
@@ -149,11 +150,17 @@ def test_name_boundary(name, source, ok):
     assert data["creditor_name"]["evidence_quote"] == quote
 
 
-@pytest.mark.parametrize("alias", [True, False], ids=["alias", "stamp"])
-def test_creditor_action(alias):
-    claim = "Рассмотрев заявление ООО «Тест» (далее — кредитор)."
-    quote = ("Кредитор 08.11.2026 предъявил требование." if alias else
-             "08.11.2026 через «Мой арбитр» (зарегистрировано судом 09.11.2026) ООО «Тест» подало заявление.")
+@pytest.mark.parametrize("quote", [
+    pytest.param("Кредитор 08.11.2026 предъявил требование.", id="alias"),
+    pytest.param("Кредитором подано заявление 08.11.2026.", id="submitted"),
+    pytest.param("08.11.2026 г. в суд поступило заявление кредитора.", id="received"),
+    pytest.param("08.11.2026 г. в суд поступило заявление заявителя.", id="applicant"),
+    pytest.param("08.11.2026 через «Мой арбитр» (зарегистрировано судом 09.11.2026) ООО «Тест» подало заявление.",
+                 id="stamp"),
+])
+def test_creditor_action(quote):
+    role = "заявитель" if "заявителя" in quote else "кредитор"
+    claim = f"Рассмотрев заявление ООО «Тест» (далее — {role})."
     data = {"creditor_name": {"value": "ООО «Тест»", "evidence_quote": claim},
             F: {"value": "08.11.2026", "evidence_quote": quote}}
     guard_contract(claim + " " + quote, data)
@@ -172,10 +179,12 @@ def test_creditor_action(alias):
                  "направить в суд обоснованный письменный отзыв на заявление. Лица вправе представить отзыв.",
                  True, id="separate"),
     pytest.param("Лица, участвующие в деле о банкротстве должника, вправе представить отзыв, "
-                 "а в случае наличия возражений, возражения обосновать.", False, id="right"),
+                 "а в случае наличия возражений, возражения обосновать.", True, id="right"),
+    pytest.param("Должнику, финансовому управляющему и иным лицам (по желанию) "
+                 "обеспечить поступление в канцелярию суда мотивированного отзыва.", True, id="others"),
     pytest.param("Должнику и финансовому управляющему (по желанию) обеспечить поступление в суд отзыва.",
-                 None, id="optional"),
-    pytest.param("Должнику сообщить о наличии (отсутствии) возражений.", None, id="report"),
+                 True, id="optional"),
+    pytest.param("Должнику сообщить о наличии (отсутствии) возражений.", False, id="report"),
 ])
 def test_review_scope(order, expected):
     info = {"value": False}
@@ -295,6 +304,114 @@ async def test_missing_control_list(monkeypatch, tmp_path, recover):
         assert data["human_review_required"] is not recover
         assert data["validation_status"] == ("ok" if recover else "errors")
         assert data["fields"].get(H, {}).get("value") == (event["date"] if recover else None)
+
+
+def test_creditor_comparison(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    from rtk2_metrics import creditor_matches
+
+    name = "Акционерное общество «Банк Русский Стандарт»"
+    assert creditor_matches(name, name) == (True, True)
+    assert creditor_matches(name, "Акционерное общество «Банк Русский стандарт»") == (False, True)
+    assert creditor_matches(name, "АО «Банк Русский Стандарт»") == (False, False)
+    assert creditor_matches(None, name) == (False, False)
+
+
+RECEIPT = ("29.08.2026 в суд поступило заявление кредитора Акционерное общество «Банк Русский Стандарт» "
+           "№ 123 45 67 от 27.08.2026, обработано судом 30.08.2026.")
+
+
+@pytest.mark.parametrize("quote", [
+    pytest.param(RECEIPT, id="application"),
+    pytest.param(RECEIPT.replace("обработано судом", "которое зарегистрировано"), id="registration"),
+    pytest.param("29.08.2026 (зарегистрировано 30.08.2026) в арбитражный суд поступило требование "
+                 "Акционерного общества «Банк Русский Стандарт» о включении в реестр.", id="claim"),
+])
+def test_receipt_evidence(quote):
+    from test_rtk2_contract import FILING, fields
+
+    data = fields()
+    data["creditor_name"]["evidence_quote"] = quote
+    data[F].update(value="29.08.2026", evidence_quote=quote)
+    text = TEXT.replace(FILING, quote)
+    if quote == RECEIPT:
+        text = text.replace(quote, quote.rstrip(".") + " Судебным приказом от 01.02.2022 взыскан долг.")
+        quote = quote.rstrip(".")
+        data[F]["evidence_quote"] = data["creditor_name"]["evidence_quote"] = quote
+    guard_contract(text, data)
+    assert data[F]["value"] == "29.08.2026" and data[F]["evidence_quote"] == quote
+    assert "поступления" in data[F]["reasoning"] and not data[F].get("validation_issue")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["29.08.2026", "11.12.2025"], ids=["receipt", "outside"])
+async def test_missing_receipt_evidence(monkeypatch, value):
+    from test_rtk2_contract import FILING, fields
+
+    from ocr_platform.services.rtk2_jev import verify_fields
+    from ocr_platform.services.rtk2_postprocessing import guard_rtk2_results
+
+    text = TEXT.replace(FILING, RECEIPT)
+    data = fields()
+    data["creditor_name"]["evidence_quote"] = RECEIPT
+    data[F].update(value=value, evidence_quote="")
+    pending = {}
+    guard_rtk2_results(text, data, pending_dates=pending)
+    assert data[F]["value"] is None and data[F]["validation_issue"]
+    if value == "11.12.2025":
+        assert F not in pending
+        return
+    assert pending == {F: {"value": value, "quote": ""}}
+    calls = decisions(monkeypatch, {F: score(.99)})
+    await verify_fields(data, pending, load_profile("rtk2")["models"]["verification"], text)
+    assert len(calls) == 1 and set(calls[0][1]["questions"]) == {F, F + "_unique"}
+    assert set(calls[0][1]["state"]["fields"]) == {F}
+    assert data[F]["value"] == value and data[F]["source"] == "rtk2_jev"
+    assert not data[F].get("validation_issue") and not data[F]["evidence_quote"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["receipt", "filing", "lower", "retry", "processing"])
+async def test_receipt_delivery(monkeypatch, tmp_path, field_judge, mode):
+    from unittest.mock import Mock
+
+    from test_required_presence import reply, setup_agent
+    from test_required_presence import score as presence_score
+    from test_rtk2_contract import FILING
+
+    from ocr_platform.services import field_review
+
+    both = mode in {"filing", "lower"}
+    text = TEXT.replace(FILING, (FILING + " " if both else "") + RECEIPT) + " Введена реализация имущества."
+    if mode == "receipt":
+        # No full stop between the ruling date, the findings and the first receipt.
+        text = text.replace("рассмотрев заявление\n01 июня 2026 года должник обратился с заявлением о банкротстве. ",
+                            "установил:\n")
+        assert "установил:\n" + RECEIPT in text
+    quoted = FILING if mode == "filing" else RECEIPT
+    date = {"filing": "28.08.2026", "processing": "30.08.2026"}.get(mode, "29.08.2026")
+    proposal = reply(creditor_name_quote=FILING if both else RECEIPT, creditor_application_date=date,
+                     creditor_application_date_quote=quoted)
+    missing = reply(creditor_application_date=None, creditor_application_date_quote="", creditor_name_quote=RECEIPT)
+    agent = setup_agent(monkeypatch, *([missing, proposal] if mode == "retry" else [proposal]))
+    presence = Mock(return_value=presence_score(F, .95))
+    monkeypatch.setattr(field_review, "request_presence", presence)
+    field_judge.score = .1
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert agent.await_count == 1 + int(mode == "retry") and presence.call_count == int(mode == "retry")
+    disputed = mode in {"lower", "processing"}
+    assert field_judge.call_count == int(disputed)
+    if disputed:
+        assert list(field_judge.call_args.kwargs["decisions_questions"]) == [F]
+        assert "При разных датах выбери подачу" in field_judge.call_args.kwargs["decisions_questions"][F]["instructions"]
+    assert stored[F]["value"] == date and stored[F]["evidence_quote"] == quoted
+    for public in (returned, sent):
+        assert public["fields"][F]["value"] == date
+        assert public["human_review_required"] == disputed
+        assert public["validation_status"] == ("errors" if disputed else "ok")
+        assert [x["field_name"] for x in public["validation_issues"]] == ([F] if disputed else [])
 
 
 @pytest.mark.asyncio
