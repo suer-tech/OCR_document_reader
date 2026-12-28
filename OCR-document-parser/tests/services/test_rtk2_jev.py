@@ -67,7 +67,7 @@ async def test_filing_verdict(monkeypatch, mode):
     assert body["state"] == {"document": TEXT.replace(FILING, quote), "fields": {F: {"value": value, "quote": quote}}}
     assert list(body["questions"]) == [F]
     instructions = body["questions"][F]["instructions"]
-    assert "Даты договоров, поступления в суд и уточнений не считай подачами" in instructions
+    assert "Только если дата подачи не указана, прими дату поступления" in instructions
     assert "Если заявлений несколько и не указано, какое рассматривается, ответь нет" in instructions
     issues = profile_field_issues(result, "rtk2")
     assert result[D]["value"] == "04.09.2026" and result["review_required"]["value"] is True
@@ -131,6 +131,41 @@ async def test_filing_verifier_limits(monkeypatch, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["confirmed", "partial", "conflict", "no_document"])
+async def test_hearing_document_context(monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from ocr_platform.services.rtk2_jev import verify_fields
+
+    value = "14.10.2026"
+    pending = {H: {"value": value, "quote": SCHEDULE}}
+    fields = {H: {"value": None, "validation_issue": "Указаны разные даты заседания."}}
+    before = deepcopy(fields)
+    calls = []
+
+    def judge(**kw):
+        calls.append(kw["decisions_state"])
+        questions = kw["decisions_questions"]
+        assert set(questions) == {H, H + "_unique"}
+        assert "общий срок возражений" in questions[H]["instructions"]
+        assert "высшего применимого приоритета" in questions[H + "_unique"]["instructions"]
+        answers = {H: score(.9)}
+        if mode != "partial":
+            answers[H + "_unique"] = score(.1 if mode == "conflict" else .9)
+        return SimpleNamespace(parsed={"answers": answers})
+
+    monkeypatch.setattr(ambiguity_jev, "call_llm_json_with_fallback", judge)
+    document = "" if mode == "no_document" else MULTI
+    await verify_fields(fields, pending, load_profile("rtk2")["models"]["verification"], document)
+    assert calls == ([{"document": MULTI, "fields": {H: {"value": value}}}] if document else [])
+    if mode == "confirmed":
+        assert fields[H]["value"] == value and fields[H]["evidence_quote"] == SCHEDULE
+        assert fields[H]["source"] == "rtk2_jev" and "validation_issue" not in fields[H]
+    else:
+        assert fields == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["both", "name_only", "rejected", "timeout", "false", "incoming"])
 async def test_creditor_before_date_and_independent_review(monkeypatch, mode):
     from types import SimpleNamespace
@@ -159,7 +194,7 @@ async def test_creditor_before_date_and_independent_review(monkeypatch, mode):
         calls.append(state["fields"])
         assert state["document"] == text and kw["user_content"] == ""
         if len(calls) == 1:
-            assert state["fields"] == {"creditor_name": {"value": name}, "review_required": {"value": review}}
+            assert state["fields"] == {"creditor_name": {"value": name}}
         else:
             assert list(state["fields"]) == [F]
             assert state["fields"][F] == {"value": "28.08.2026", "date_words": "28 августа 2026 года", "target": name}
@@ -172,7 +207,7 @@ async def test_creditor_before_date_and_independent_review(monkeypatch, mode):
     await verify_fields(result, pending, load_profile("rtk2")["models"]["verification"], text)
     assert len(calls) == (1 if mode in {"rejected", "timeout", "incoming"} else 2)
     assert result["creditor_name"]["value"] == (None if mode in {"rejected", "timeout"} else name)
-    assert result["review_required"]["value"] is (None if mode == "timeout" else review)
+    assert result["review_required"]["value"] is True
     assert result[F]["value"] == ("28.08.2026" if mode in {"both", "false"} else None)
     if mode in {"both", "false"}:
         assert result["creditor_name"]["evidence_quote"] == result[F]["evidence_quote"] == ""
@@ -189,6 +224,10 @@ ORDER = f"{PARTIES}, {OBJECTIONS} относительно требований 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order", [
+    pytest.param("Должнику, финансовому управляющему, иным лицам, указанным в п. 1 ст. 34 "
+                 "Федерального закона от 26.10.2002 № 127-ФЗ «О несостоятельности (банкротстве)» "
+                 "(по желанию), в соответствии со ст. 131 АПК РФ обеспечить поступление в канцелярию суда "
+                 "мотивированного отзыва по существу предъявленного требования.", id="others"),
     pytest.param(ORDER, id="objections-comma"),
     pytest.param(f"Должнику, кредитору {OBJECTIONS} по требованию.", id="joint-creditor"),
     pytest.param(f"{PARTIES} - представить возражения (при\nналичии) относительно требований кредитора "
@@ -206,9 +245,12 @@ async def test_addressed_review_delivery(monkeypatch, tmp_path, order):
     answer = rtk2_answer(creditor_name_quote=FILING[:-1], review_required_quote=order.split("Лист")[0])
     agent = agent_transport(monkeypatch, [answer])
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT.replace(DUTY, order))
-    assert len(agent) == 1 and not calls
-    assert returned["validation_status"] == "ok" and not returned["validation_issues"]
-    assert returned["human_review_required"] is False
+    # The fixture proposes true even for objections alone. On JEV timeout it remains disputed.
+    disputed = order in (ORDER, f"Должнику, кредитору {OBJECTIONS} по требованию.") or order.startswith(PARTIES + " - ")
+    assert len(agent) == 1 and len(calls) == (2 if disputed else 0)
+    assert returned["validation_status"] == ("errors" if disputed else "ok")
+    assert [issue["field_name"] for issue in returned["validation_issues"]] == (["review_required"] if disputed else [])
+    assert returned["human_review_required"] is disputed
     for data in (returned["fields"], sent["fields"], stored):
         assert data["review_required"]["value"] is True
         assert data[F]["value"] == "28.08.2026"
@@ -223,13 +265,9 @@ async def test_review_question(monkeypatch, accepted):
     key = "review_required"
     calls = decisions(monkeypatch, {key: score(.9 if accepted else .2)})
     result = await extract(monkeypatch, text, review_required_quote=order)
-    assert len(calls) == 1
-    body = calls[0][1]
-    assert body["state"] == {"document": text, "fields": {key: {"value": True, "quote": order}}}
-    instructions = body["questions"][key]["instructions"]
-    assert "предложить" in instructions and "адресат" in instructions and "при согласии" in instructions
+    assert not calls
     assert result[key]["value"] is True
-    assert review_requirement(1, profile_field_issues(result, "rtk2"))[0] is not accepted
+    assert not review_requirement(1, profile_field_issues(result, "rtk2"))[0]
 
 
 @pytest.mark.asyncio
@@ -291,10 +329,12 @@ async def test_delivery(monkeypatch, tmp_path, mode):
 ], ids=["string-null", "empty", "absent", "scheduled"])
 async def test_hearing_delivery(monkeypatch, tmp_path, answer, expected):
     calls = decisions(monkeypatch, {})
-    agent = agent_transport(monkeypatch, [rtk2_answer(hearing_date=answer)])
-    text = TEXT
+    duty = DUTY.replace(" до 20.11.2026", "")
+    agent = agent_transport(monkeypatch, [rtk2_answer(hearing_date=answer, hearing_date_candidates=[],
+                                                       review_required_quote=duty)])
+    text = TEXT.split("2. Требование")[0].replace(DUTY, duty)
     if expected:
-        text = TEXT.split("2. Требование")[0] + "2. " + SCHEDULE.split(" Назначить")[0]
+        text += "2. " + SCHEDULE.split(" Назначить")[0]
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
     assert len(agent) == 1 and not calls
     for data in (stored, returned["fields"], sent["fields"]):
@@ -324,15 +364,25 @@ async def test_null_hearing_does_not_mask_filing_dispute(monkeypatch, tmp_path):
 @pytest.mark.parametrize("proposed", [None, "19.11.2026", "14.10.2026"])
 async def test_unrelated_hearings(monkeypatch, tmp_path, proposed):
     calls = decisions(monkeypatch, {H: score(.1)})
-    agent = agent_transport(monkeypatch, [rtk2_answer(creditor_name_quote=FILING[:-1], hearing_date=proposed)])
-    ruling = SCHEDULE.replace("по требованию кредитора", "по отчёту управляющего")
-    text = TEXT.split("2. Требование")[0] + "2. " + ruling
+    ruling = ("Требование рассмотреть без проведения судебного заседания. "
+              "Назначить судебное заседание на 15.01.2027 по жалобе. "
+              "Назначить судебное заседание на 16.01.2027 по отчёту управляющего.")
+    answer = rtk2_answer(creditor_name_quote=FILING[:-1], hearing_date=proposed)
+    if proposed is None:
+        answer.update(review_required=False, review_required_quote=ruling)
+        text = TEXT.split("1. " + DUTY)[0] + ruling
+    else:
+        text = TEXT.split("2. Требование")[0] + "2. " + SCHEDULE.replace("по требованию кредитора", "по отчёту управляющего")
+    agent = agent_transport(monkeypatch, [answer])
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
-    assert len(agent) == 1 and len(calls) == int(proposed is not None)
-    assert returned["human_review_required"]
+    disputed = proposed is not None
+    assert len(agent) == 1 and len(calls) == int(disputed)
     for data in (returned["fields"], sent["fields"], stored):
         assert data[H]["value"] == proposed
-    assert H in {i["field_name"] for i in returned["validation_issues"]}
+    for public in (returned, sent):
+        assert public["human_review_required"] is disputed
+        assert public["validation_status"] == ("errors" if disputed else "ok")
+        assert {i["field_name"] for i in public["validation_issues"]} == ({H} if disputed else set())
 
 
 @pytest.mark.asyncio
@@ -448,14 +498,10 @@ async def test_objections_dispute(monkeypatch):
     text = TEXT.replace(DUTY, ORDER)
     calls = decisions(monkeypatch, {key: score(.1)})
     result = await extract(monkeypatch, text, review_required=False, review_required_quote=ORDER)
-    assert len(calls) == 1
-    body = calls[0][1]
-    assert body["state"] == {"document": text, "fields": {key: {"value": False, "quote": ORDER}}}
-    assert list(body["questions"]) == [key]
-    assert OBJECTIONS in body["questions"][key]["instructions"]
-    assert all(OBJECTIONS in q for q in QUESTIONS["rtk2", key])
+    assert not calls
+    assert all("Только возражения" in q for q in QUESTIONS["rtk2", key])
     assert result[key]["value"] is False
-    assert [issue.field_name for issue in profile_field_issues(result, "rtk2")] == [key]
+    assert not profile_field_issues(result, "rtk2")
 
 
 @pytest.mark.asyncio
@@ -465,7 +511,7 @@ async def test_objections_presence(monkeypatch):
     key = "review_required"
     text = TEXT.replace(DUTY, "Обстоятельства дела.\n" * 550 + ORDER)
     cfg = load_profile("rtk2")
-    assert OBJECTIONS in cfg["fields"][key]["prompt_instruction"]
+    assert "только возражения" in cfg["fields"][key]["prompt_instruction"]
     monkeypatch.setattr(extraction_agent, "get_field_instruction", lambda *a, **kw: "old instruction")
     calls = decisions(monkeypatch, {key: score(.95)})
     outputs = [rtk2_answer(creditor_name_quote=FILING[:-1], review_required=v, review_required_quote=ORDER)
@@ -475,15 +521,15 @@ async def test_objections_presence(monkeypatch):
     agent = agent_transport(monkeypatch, outputs)
     result = await document_intel_service.simple_extract_fields(text, cfg, "rtk2", "run", "doc")
     assert set(agent[1]["tools"][0]["function"]["parameters"]["properties"]) == set(patch)
-    assert len(calls) == 1
+    assert len(calls) == 2
     body = calls[0][1]
     assert body["state"] == {"document": text, "fields": {key: {"value": None}}}
-    assert OBJECTIONS in body["questions"][key]["instructions"]
+    assert "ответ false однозначен" in body["questions"][key]["instructions"]
     assert len(agent) == 2
     for request in agent:
         assert any(text in message["content"] for message in request["messages"] if message["role"] == "user")
         prompt = json.dumps(request["messages"], ensure_ascii=False)
-        assert OBJECTIONS in prompt.split("RTK2 contract", 1)[1]
+        assert "Objections alone" in prompt.split("RTK2 contract", 1)[1]
     assert result[key]["value"] is True
     assert result[key]["empty_field_retries"] == 1
     assert not profile_field_issues(result, "rtk2")

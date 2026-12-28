@@ -1,4 +1,57 @@
 {
+  "$defs": {
+    "ControlDate": {
+      "properties": {
+        "date": {
+          "description": "ДД.ММ.ГГГГ",
+          "title": "Date",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "scheduled",
+            "consideration_deadline",
+            "consideration_after",
+            "objections",
+            "response"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "recipient": {
+          "description": "Адресат поручения либо суд",
+          "title": "Recipient",
+          "type": "string"
+        },
+        "quote": {
+          "description": "Дословный фрагмент текущего требования с действием, адресатом и датой",
+          "title": "Quote",
+          "type": "string"
+        },
+        "page": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page"
+        }
+      },
+      "required": [
+        "date",
+        "kind",
+        "recipient",
+        "quote"
+      ],
+      "title": "ControlDate",
+      "type": "object"
+    }
+  },
   "description": "Результат извлечения данных из судебного Определения (профиль rtk2).",
   "properties": {
     "decision_date": {
@@ -59,7 +112,7 @@
           "type": "null"
         }
       ],
-      "description": "Дата подачи заявления именно этим кредитором, ДД.ММ.ГГГГ; иначе null",
+      "description": "Дата подачи текущего требования кредитором или, если она не указана, поступления в суд. ДД.ММ.ГГГГ или null",
       "title": "Creditor Application Date"
     },
     "creditor_application_date_confidence": {
@@ -73,7 +126,7 @@
       "type": "string"
     },
     "creditor_application_date_quote": {
-      "description": "Дословная цитата: дата, наименование кредитора и факт подачи заявления; пустая строка при отсутствии",
+      "description": "Цитата с датой, кредитором или его обозначением и фактом подачи либо поступления требования в суд. При отсутствии данных пустая строка",
       "title": "Creditor Application Date Quote",
       "type": "string"
     },
@@ -152,8 +205,15 @@
           "type": "null"
         }
       ],
-      "description": "Только явно назначенная дата заседания по текущему требованию, ДД.ММ.ГГГГ. Без заседания, без явной даты или при наличии только сроков отзыва/рассмотрения — null. Не вычислять дату.",
+      "description": "Контрольная дата текущего требования по приоритету из инструкции, ДД.ММ.ГГГГ или null",
       "title": "Hearing Date"
+    },
+    "hearing_date_candidates": {
+      "items": {
+        "$ref": "#/$defs/ControlDate"
+      },
+      "title": "Hearing Date Candidates",
+      "type": "array"
     },
     "hearing_date_confidence": {
       "maximum": 1.0,
@@ -174,7 +234,7 @@
           "type": "null"
         }
       ],
-      "description": "True — прямая обязанность должника/управляющего подать отзыв, возражения по требованию или заменяющие отзыв пояснения. False — обязанности нет; общие права и служебные фразы не учитываются. Адресное «представить возражения (при наличии)» по текущему требованию означает true. Null — смысл неоднозначен, требуется ручная проверка.",
+      "description": "True — отзыв на текущее требование разрешён, предложен или обязателен, включая общее право участников и срок представления отзыва. False — такого указания нет, в том числе когда названы только возражения или отзывы на возражения. Null — смысл неоднозначен, требуется ручная проверка.",
       "title": "Review Required"
     },
     "review_required_confidence": {
@@ -220,6 +280,7 @@
     "financial_manager_full_name_confidence",
     "financial_manager_full_name_reasoning",
     "hearing_date",
+    "hearing_date_candidates",
     "hearing_date_confidence",
     "hearing_date_reasoning",
     "review_required",

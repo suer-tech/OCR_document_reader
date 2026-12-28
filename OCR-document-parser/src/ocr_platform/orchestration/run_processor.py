@@ -232,7 +232,6 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                     if temp_resolution.profile_id == "financial_manager_report" and content_type == "docx":
                         ocr_config = {**(ocr_config or {}), "preserve_docx_table_rows": True}
 
-                import asyncio
 
                 (
                     extracted_text,
@@ -407,6 +406,9 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
 
         current_step = "process_pipeline_outputs"
         text = extracted_text
+        if (profile_id == "rtk2" and content_type == "pdf" and "\f" not in text
+                and (initial_resolution is None or text_source == "database_cache") and not ocr_was_used):
+            text = await asyncio.to_thread(ocr_service.restore_pdf_boundaries, storage_path, text)
         fields: dict = {}
         with repository.get_session() as session:
             file_rec = (

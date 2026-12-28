@@ -71,12 +71,18 @@ async def test_creditor_dependency(monkeypatch, profile, answers):
 
 
 @pytest.mark.asyncio
-async def test_filing_dependency(monkeypatch, field_judge):
+@pytest.mark.parametrize("retry", [False, True])
+async def test_filing_dependency(monkeypatch, field_judge, retry):
     setup_agent(monkeypatch, reply(creditor_name_quote="оборванная цитата"))
     field_judge.score = .95
+    if retry:
+        field_judge.side_effect = [TimeoutError(), score("creditor_name", .95)]
     fields = await simple_extract_fields(TEXT, load_profile("rtk2"), "rtk2", "run", "doc")
     assert fields["creditor_application_date"]["value"] == "28.08.2026"
-    assert [list(c.kwargs["decisions_questions"]) for c in field_judge.call_args_list] == [["creditor_name"]]
+    assert [list(c.kwargs["decisions_questions"]) for c in field_judge.call_args_list] == [
+        ["creditor_name"]
+    ] * (2 if retry else 1)
+    assert fields["creditor_name"]["field_verifications"]["creditor_name"]["accepted"]
     assert "field_verifications" not in fields["creditor_application_date"]
 
 
@@ -368,7 +374,10 @@ async def test_unconfirmed_filing(monkeypatch, field_judge):
     assert [list(c.kwargs["decisions_questions"]) for c in field_judge.call_args_list] == [
         ["creditor_name"], ["creditor_application_date"]
     ]
-    assert fields["creditor_application_date"]["field_verifications"]["creditor_application_date"]["accepted"] is False
+    assert fields["creditor_application_date"]["value"] == "28.08.2026"
+    assert fields["creditor_name"]["value"] == reply().data.creditor_name
+    for key in ("creditor_name", "creditor_application_date"):
+        assert fields[key]["field_verifications"][key]["accepted"] is False
 
 
 @pytest.mark.asyncio

@@ -5,13 +5,6 @@ import re
 from ocr_platform.services.court_regex_financial_manager_full_name import _nominative
 from ocr_platform.services.rtk2_contract import guard_contract
 
-_NO_HEARING = re.compile(r"без\s+проведения\s+судебного\s+заседания", re.IGNORECASE)
-_SCHEDULED_HEARING = re.compile(
-    r"(?:назначить.{0,80}судебное\s+заседание|"
-    r"судебное\s+заседание.{0,80}(?:назначено|состоится)|"
-    r"рассмотрение.{0,80}назначить\s+на)",
-    re.IGNORECASE | re.DOTALL,
-)
 _SHORT_NAME = re.compile(r"[А-ЯЁ][А-ЯЁа-яё-]+\s+[А-ЯЁ]\.(?:\s*[А-ЯЁ]\.)?", re.IGNORECASE)
 _FULL_NAME = re.compile(r"[А-ЯЁа-яё-]{2,}(?:\s+[А-ЯЁа-яё-]{2,}){2}\b")
 _ROLE = r"(?:финансов|арбитражн)ым\s+управляющим"
@@ -78,24 +71,7 @@ def _guard_manager(text: str, manager: dict) -> None:
 
 
 def guard_rtk2_results(text: str, fields: dict[str, dict], *, pending_dates: dict | None = None) -> dict[str, dict]:
-    """Check scheduled hearings and abbreviated manager names against the ruling."""
-    hearing = fields.get("hearing_date")
-    if (
-        hearing
-        and hearing.get("value") is not None
-        and _NO_HEARING.search(text)
-        and not _SCHEDULED_HEARING.search(text)
-    ):
-        hearing.update(
-            value=None,
-            confidence=1.0,
-            reasoning=(
-                "Документ прямо предусматривает рассмотрение без судебного заседания; "
-                "дата заседания не назначена."
-            ),
-            source="rtk2_no_hearing_guard",
-        )
-
+    """Check control dates and abbreviated manager names against the ruling."""
     manager = fields.get("financial_manager_full_name")
     if manager and isinstance(manager.get("value"), str):
         _guard_manager(text, manager)
