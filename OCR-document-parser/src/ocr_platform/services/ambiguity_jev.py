@@ -17,7 +17,7 @@ from ocr_platform.services.llm_gateway import (
 
 logger = get_logger(__name__)
 MAX_QUOTE = 1600
-RTK2_DOCUMENT_FIELDS = frozenset({"creditor_name", "creditor_application_date", "review_required"})
+RTK2_DOCUMENT_FIELDS = frozenset({"creditor_name", "creditor_application_date", "review_required", "hearing_date"})
 DOCUMENT_FIELDS = {("rtk2", name) for name in RTK2_DOCUMENT_FIELDS} | {
     ("procedure_completion", "document_is_completion_act"),
 }

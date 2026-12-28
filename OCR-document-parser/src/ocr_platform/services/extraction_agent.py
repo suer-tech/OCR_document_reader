@@ -8,7 +8,7 @@ import os
 import json
 from pathlib import Path
 from copy import deepcopy
-from typing import Any, Dict, Literal
+from typing import Any, ClassVar, Dict, Literal
 
 from pydantic_ai.exceptions import UsageLimitExceeded
 from ocr_platform.services import field_review
@@ -143,6 +143,24 @@ class _Rtk2Output(BaseModel):
     """Full response or a field-only retry of the same extraction."""
 
 
+class ControlDate(BaseModel):
+    date: str = Field(description="ДД.ММ.ГГГГ")
+    kind: Literal["scheduled", "consideration_deadline", "consideration_after", "objections", "response"]
+    recipient: str = Field(description="Адресат поручения либо суд")
+    quote: str = Field(description="Дословный фрагмент текущего требования с действием, адресатом и датой")
+    page: int | None = Field(default=None, ge=1)
+
+
+class _IndividualControlDate(_Rtk2Output):
+    # The local selector resolves the date from the required list. A null scalar is
+    # legitimate for both an empty list and a tie, not a failed model response.
+    local_only_fields: ClassVar = frozenset({"hearing_date", "hearing_date_candidates"})
+    hearing_date: NullableValue[str]
+    hearing_date_candidates: list[ControlDate]
+    hearing_date_confidence: float = Field(ge=0.0, le=1.0)
+    hearing_date_reasoning: str
+
+
 class Rtk2Result(_Rtk2Output):
     """Результат извлечения данных из судебного Определения (профиль rtk2)."""
 
@@ -160,7 +178,7 @@ class Rtk2Result(_Rtk2Output):
     creditor_application_date: NullableValue[str] = Field(description="Дата подачи заявления именно этим кредитором, ДД.ММ.ГГГГ; иначе null")
     creditor_application_date_confidence: float = Field(ge=0.0, le=1.0)
     creditor_application_date_reasoning: str
-    creditor_application_date_quote: str = Field(description="Дословная цитата: дата, наименование кредитора и факт подачи заявления; пустая строка при отсутствии")
+    creditor_application_date_quote: str = Field(description="Дословная цитата: дата, кредитор или его обозначение и факт подачи заявления; пустая строка при отсутствии")
 
     debtor_full_name: NullableValue[str] = Field(
         description="ФИО должника в именительном падеже (например, 'Кузнецов Александр Александрович'), либо null"
@@ -181,11 +199,9 @@ class Rtk2Result(_Rtk2Output):
     financial_manager_full_name_reasoning: str
 
     hearing_date: NullableValue[str] = Field(
-        description=(
-            "Только явно назначенная дата заседания по текущему требованию, ДД.ММ.ГГГГ. "
-            "Без заседания, без явной даты или при наличии только сроков отзыва/рассмотрения — null. Не вычислять дату."
-        )
+        description="Контрольная дата текущего требования по приоритету из инструкции, ДД.ММ.ГГГГ или null"
     )
+    hearing_date_candidates: list[ControlDate]
     hearing_date_confidence: float = Field(ge=0.0, le=1.0)
     hearing_date_reasoning: str
 
@@ -207,7 +223,7 @@ class Rtk2Result(_Rtk2Output):
 
 
 def _rtk2_retry_type(fields):
-    keys = {key + suffix for key in fields for suffix in ("", "_confidence", "_reasoning", "_quote")}
+    keys = {key + suffix for key in fields for suffix in ("", "_confidence", "_reasoning", "_quote", "_candidates")}
     return create_model(
         "Rtk2Retry", __base__=_Rtk2Output,
         **{key: (info.annotation, info) for key, info in Rtk2Result.model_fields.items() if key in keys},
@@ -1488,13 +1504,14 @@ async def run_agent_extraction(
             locked = {key: result.pop(key) for key in review.presence
                       if key in result and result[key].get("value") is None} if review else {}
             document = result.get("_raw_text") or text
+            if review:
+                review.text = document
             filing = result.pop("creditor_application_date", None) if review else None
             guarded = guard_rtk2_results(document, result, pending_dates=pending_dates)
             if filing is not None:
                 from ocr_platform.services.rtk2_contract import guard_filing
                 from ocr_platform.services.split_terms import repair_dates, repair_terms
 
-                review.text = document
                 if "creditor_name" in pending_dates and "creditor_name" in review.proposals:
                     info = guarded["creditor_name"]
                     review.reject("creditor_name", *review.proposals["creditor_name"], info["validation_issue"])
@@ -1504,15 +1521,28 @@ async def run_agent_extraction(
                 guarded["creditor_application_date"] = filing
                 guard_filing(repair_dates(repair_terms(document)), guarded, pending_dates)
             guarded.update(locked)
+            from ocr_platform.services.rtk2_contract import check_chronology, date_value
+
+            if review:
+                for key, pending in pending_dates.items():
+                    if key in review.proposals and not review.proposals[key][1]:
+                        review.remember(key, review.proposals[key][0], pending.get("quote", ""))
+            # A duplicate of the same control date may have supplied better evidence.
+            hearing = guarded.get("hearing_date", {})
+            if (review and "hearing_date" in review.proposals
+                    and review.proposals["hearing_date"][0] == hearing.get("value") and hearing.get("evidence_quote")):
+                review.remember("hearing_date", hearing["value"], hearing["evidence_quote"])
+            decision = guarded.get("decision_date", {})
+            if review and "decision_date" in review.proposals:
+                review.check_guard({"decision_date": decision})
+                await review.unconfirmed("decision_date")
+            decision_ok = not review or review.verdicts.get("decision_date", {}).get("accepted", True)
+            check_chronology(guarded, date_value(str(decision.get("value"))) if decision_ok else None)
             verification = (profile_config or {}).get("models", {}).get("verification")
             if verification and not (recovery and recovery.error):
                 await verify_fields(guarded, {} if review else pending_dates, verification, result.get("_raw_text") or text)
             result = guarded
         if review and profile_id in {"rtk", "rtk2"}:
-            if profile_id == "rtk2":
-                for key, pending in pending_dates.items():
-                    if key in review.proposals and not review.proposals[key][1]:
-                        review.remember(key, review.proposals[key][0], pending.get("quote", ""))
             review.check_guard(result)
         if (profile_id in {"rtk", "rtk2"} and "case_number" in fields_config
                 and not (recovery and recovery.error)):
@@ -2031,9 +2061,12 @@ async def _run_agent_extraction_impl(
             )
             combined_prompt_parts = []
             for f in present_rtk2_fields:
-                # The older remote manager instruction explicitly discards initials.
+                # Use the local contract for fields with outdated remote instructions.
                 f_instruction = fields_config[f].get("prompt_instruction", "")
-                if f != "financial_manager_full_name":
+                if f not in {
+                    "financial_manager_full_name", "hearing_date", "creditor_name",
+                    "creditor_application_date", "review_required",
+                }:
                     f_instruction = get_field_instruction("rtk2", f, default=f_instruction)
                 combined_prompt_parts.append(f"--- FIELD: {f} ---\n{f_instruction}")
             combined_instructions = "\n\n".join(combined_prompt_parts)
@@ -2117,6 +2150,11 @@ async def _run_agent_extraction_impl(
                         "source": "rtk2_combined",
                         "evidence_quote": getattr(combined_rtk2_data, f"{field_name}_quote", ""),
                     }
+
+                if "hearing_date" in present_rtk2_fields:
+                    from ocr_platform.services.rtk2_contract import select_control_date
+
+                    select_control_date(results["hearing_date"], getattr(combined_rtk2_data, "hearing_date_candidates", ()))
 
                 if not _vision_fallback_used and combined_rtk2_data.has_text_distortions and storage_path:
                     logger.info(
@@ -2572,6 +2610,8 @@ async def _run_agent_extraction_impl(
             # Keep these field instructions aligned with local validation on fallback too.
             if (profile_id, field_name) not in {
                 ("rtk", "claims_amount"), ("rtk", "grounds"), ("rtk2", "financial_manager_full_name"),
+                ("rtk2", "hearing_date"), ("rtk2", "creditor_name"),
+                ("rtk2", "creditor_application_date"), ("rtk2", "review_required"),
             }:
                 prompt_instruction = get_field_instruction(profile_id or "", field_name, default=prompt_instruction)
             if profile_id == "rtk3" and field_name == "claims":
@@ -2612,6 +2652,20 @@ async def _run_agent_extraction_impl(
             )
 
             try:
+                if profile_id == "rtk2" and field_name == "hearing_date":
+                    # GenericFieldResult cannot distinguish no date from a conflict at the top priority.
+                    from ocr_platform.services.rtk2_contract import select_control_date
+
+                    response = await agent_generic.run(
+                        base_prompt, result_type=_IndividualControlDate,
+                        deps=field_input_text, model_settings=_active_model_settings(),
+                    )
+                    data = response.data
+                    info = {"value": data.hearing_date, "confidence": data.hearing_date_confidence,
+                            "reasoning": data.hearing_date_reasoning, "source": "rtk2_individual"}
+                    select_control_date(info, data.hearing_date_candidates)
+                    results[field_name] = info
+                    continue
                 if profile_id == "rtk" and field_name == "creditor_inn":
                     # When combined extraction failed, verification can still
                     # read labelled requisites after recovering the header.

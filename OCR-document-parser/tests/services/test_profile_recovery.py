@@ -294,7 +294,7 @@ def rtk2_answer(**changes):
     for name, info in fields().items():
         result.update({name: info["value"], name + "_confidence": .95, name + "_reasoning": "Из текста"})
     # Default recovery fixture agrees with the hearing and act date in TEXT.
-    return {**result, "decision_date": "04.09.2026", "hearing_date": None, **changes}
+    return {**result, "decision_date": "04.09.2026", "hearing_date": None, "hearing_date_candidates": [], **changes}
 
 
 def agent_transport(monkeypatch, responses):
@@ -334,7 +334,8 @@ async def test_rtk2_json_content(monkeypatch, mode):
     config = deepcopy(load_profile("rtk2"))
     if mode == "auto":
         config["models"]["llm_extraction"]["model"] = "anthropic/claude-sonnet-5.5"
-    good = content_response(json.dumps(rtk2_answer()))
+    event = dict(date="22.12.2026", kind="consideration_deadline", recipient="суд", quote=TEXT.split("2. ")[-1])
+    good = content_response(json.dumps(rtk2_answer(hearing_date_candidates=[event])))
     first = {
         "empty": content_response(""), "broken": content_response('{"private":'),
         "schema": content_response(json.dumps(rtk2_answer(decision_date_confidence=2))),
@@ -369,7 +370,7 @@ async def test_rtk2_json_content(monkeypatch, mode):
     else:
         assert not review
         assert fields["creditor_application_date"]["value"] == "28.08.2026"
-        assert fields["hearing_date"]["value"] is None
+        assert fields["hearing_date"]["value"] == event["date"]
         assert fields["review_required"]["value"] is True
 
 
@@ -516,7 +517,7 @@ async def test_rtk2_business_fields(monkeypatch, only):
 
     initial = rtk2_answer()
     for name in Rtk2Result.model_fields:
-        if not name.endswith(("_confidence", "_quote", "_reasoning")) and name != "has_text_distortions":
+        if not name.endswith(("_confidence", "_quote", "_reasoning", "_candidates")) and name != "has_text_distortions":
             initial[name] = None
     initial[only] = False if only == "review_required" else "А01-111/2026"
     calls = agent_transport(monkeypatch, [initial, rtk2_answer()])

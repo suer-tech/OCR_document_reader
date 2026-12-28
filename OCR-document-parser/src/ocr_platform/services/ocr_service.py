@@ -65,7 +65,12 @@ def _damaged_fragment(text: str) -> bool:
     )
 
 
-def extract_text_from_pdf(file_path: str, *, skip_page_numbers: bool = False) -> str:
+def _join_pdf_pages(parts: list[str], separator: str) -> str:
+    # Preserve blank leading pages when the profile uses physical page numbers.
+    return separator.join(parts).strip(" \r\n\t" if separator == "\f" else None)
+
+
+def extract_text_from_pdf(file_path: str, *, skip_page_numbers: bool = False, page_separator: str = "\n") -> str:
     """
     Пытается извлечь текст из PDF без OCR.
     Для MVP: простое конкатенирование текста со всех страниц.
@@ -92,7 +97,7 @@ def extract_text_from_pdf(file_path: str, *, skip_page_numbers: bool = False) ->
                 if damaged_pdf_layer(page_text):
                     return ""
                 text_parts.append(page_text)
-        return "\n".join(text_parts).strip()
+            return _join_pdf_pages(text_parts, page_separator)
     except Exception as exc:
         logger.warning(
             "pdf_text_extraction_failed",
@@ -127,7 +132,7 @@ def _restore_pdf_header(page: pymupdf.Page, text: str, title: str) -> str:
     return header + body if body + header == text else text
 
 
-def extract_text_with_pymupdf(file_path: str, *, header_title: str | None = None) -> str:
+def extract_text_with_pymupdf(file_path: str, *, header_title: str | None = None, page_separator: str = "\n") -> str:
     """
     Извлечение текста через PyMuPDF (fitz).
     Может находить текст в PDF, где pdfplumber не справляется.
@@ -147,7 +152,7 @@ def extract_text_with_pymupdf(file_path: str, *, header_title: str | None = None
                 if header_title and page.number == 0:
                     page_text = _restore_pdf_header(page, page_text, header_title)
                 text_parts.append(page_text)
-        return "\n".join(text_parts).strip()
+            return _join_pdf_pages(text_parts, page_separator)
     except Exception as exc:
         logger.warning(
             "pymupdf_text_extraction_failed",
@@ -156,6 +161,15 @@ def extract_text_with_pymupdf(file_path: str, *, header_title: str | None = None
             error=str(exc),
         )
         return ""
+
+
+def restore_pdf_boundaries(file_path: str, text: str) -> str:
+    """Recover physical pages after auto-detection or reuse of a plain cached text."""
+    for reader in (extract_text_from_pdf, extract_text_with_pymupdf):
+        paged = reader(file_path, page_separator="\f")
+        if paged and paged.replace("\f", "\n").strip() == text.strip():
+            return paged
+    return text
 
 
 def _tesseract_start(kind: str, reason: str, pages: int) -> None:
@@ -320,7 +334,9 @@ def extract_text_at_ingest(
                     reason=readers[index - 1][0] + "_empty",
                     document_id=document_id, pipeline_run_id=pipeline_run_id,
                 )
-            if reader_source == "pdfplumber" and (ocr_config or {}).get("skip_page_numbers"):
+            if (ocr_config or {}).get("preserve_pdf_pages"):
+                text = reader(file_path, page_separator="\f")
+            elif reader_source == "pdfplumber" and (ocr_config or {}).get("skip_page_numbers"):
                 text = reader(file_path, skip_page_numbers=True)
             elif reader_source == "pymupdf" and (ocr_config or {}).get("pdf_header_title"):
                 text = reader(file_path, header_title=ocr_config["pdf_header_title"])

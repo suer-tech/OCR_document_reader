@@ -26,7 +26,7 @@ def reply(**changes):
         data.update({key: info["value"], key + "_confidence": .95, key + "_reasoning": "Из текста"})
     data.update(creditor_name_quote=FILING, creditor_application_date_quote=FILING,
                 review_required_quote=DUTY, has_text_distortions=False, decision_date="04.09.2026",
-                hearing_date=None)
+                hearing_date=None, hearing_date_candidates=[])
     data.update(changes)
     return SimpleNamespace(data=extraction_agent.Rtk2Result.model_validate(data))
 
@@ -109,9 +109,29 @@ async def test_presence_worker(monkeypatch, tmp_path, missing):
 
 
 @pytest.mark.asyncio
+async def test_processing_date_requires_review(monkeypatch, tmp_path, field_judge):
+    stamp = ("Акционерное общество «Банк Русский Стандарт» подало заявление "
+             "№ 123 от 27.08.2026, обработано судом 29.08.2026.")
+    text = TEXT.replace(FILING, stamp) + " Введена реализация имущества."
+    proposal = "29.08.2026"
+    setup_agent(monkeypatch, reply(creditor_application_date=proposal,
+                                   creditor_application_date_quote=stamp, creditor_name_quote=stamp))
+    field_judge.score = .1
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    field_judge.assert_called_once()
+    assert field_judge.call_args.kwargs["decisions_state"]["fields"] == {DATE: {"value": proposal, "quote": stamp}}
+    assert stored[DATE]["value"] == proposal and not stored[DATE]["field_verifications"][DATE]["accepted"]
+    for result in (returned, sent):
+        assert result["fields"][DATE]["value"] == proposal
+        assert result["human_review_required"] and result["validation_status"] == "errors"
+        assert [issue["field_name"] for issue in result["validation_issues"]] == [DATE]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("probability", [.51, .55, .61, .48, .47, .29])
 async def test_receipt_only_requires_review(monkeypatch, tmp_path, probability):
-    receipt = "28.08.2026 в суд поступило заявление кредитора Акционерное общество «Банк Русский Стандарт»."
+    receipt = ("28.08.2026 в суд поступило заявление кредитора Акционерное общество «Банк Русский Стандарт» "
+               "№ 123 от 27.08.2026, обработано судом 29.08.2026.")
     text = TEXT.replace(FILING, receipt) + " Введена реализация имущества."
     missing = reply(creditor_application_date=None, creditor_application_date_quote="", creditor_name_quote=receipt)
     agent = setup_agent(monkeypatch, missing, missing)
@@ -120,6 +140,8 @@ async def test_receipt_only_requires_review(monkeypatch, tmp_path, probability):
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
     expected = "present" if probability == .61 else "absent" if probability == .29 else "uncertain"
     assert stored[DATE]["presence_check"]["status"] == expected
+    question = judge.call_args.kwargs["decisions_questions"][DATE]["instructions"]
+    assert "Реквизит" in question and "обработка судом" in question and "действие подачи не датировано" in question
     assert judge.call_count == 1 and agent.await_count == 1 + int(expected == "present")
     for result in (returned, sent):
         assert result["fields"][DATE]["value"] is None

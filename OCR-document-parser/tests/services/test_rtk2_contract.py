@@ -273,7 +273,7 @@ async def test_combined_extraction_requests_new_fields_and_guards_stale_remote_p
             continue
         data.update({name: value["value"], name + "_confidence": .95, name + "_reasoning": "Из текста"})
     data.update(creditor_name_quote=FILING, creditor_application_date_quote=FILING,
-                review_required_quote=DUTY, has_text_distortions=False)
+                review_required_quote=DUTY, has_text_distortions=False, hearing_date_candidates=[])
     validated = extraction_agent.Rtk2Result.model_validate(data)
     run = AsyncMock(return_value=SimpleNamespace(data=validated))
     monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", run)
@@ -287,7 +287,9 @@ async def test_combined_extraction_requests_new_fields_and_guards_stale_remote_p
     assert "NEVER calculate" in run.call_args.args[0]
     assert "<field>_confidence" in run.call_args.args[0]
     prompt = run.call_args.args[0]
-    assert profile["fields"]["financial_manager_full_name"]["prompt_instruction"] in prompt
+    for key in ("financial_manager_full_name", "creditor_name", "creditor_application_date",
+                "hearing_date", "review_required"):
+        assert profile["fields"][key]["prompt_instruction"] in prompt
     assert "Полное ФИО имеет приоритет" in prompt
     assert "верни фамилию и инициалы в самом поле" in prompt
     assert "Never expand initials" in prompt.split("RTK2 contract", 1)[1]
@@ -304,8 +306,10 @@ async def test_individual_manager_fallback(monkeypatch, answer, expected):
     requested = {name: profile["fields"][name] for name in (key, "hearing_date")}
     combined = AsyncMock(side_effect=RuntimeError("combined failed"))
     generic = AsyncMock(side_effect=[
-        SimpleNamespace(data=SimpleNamespace(value=value, confidence=.95, reasoning="Из текста"))
-        for value in (answer, None)
+        SimpleNamespace(data=SimpleNamespace(value=answer, confidence=.95, reasoning="Из текста")),
+        SimpleNamespace(data=extraction_agent._rtk2_retry_type(["hearing_date"])(
+            hearing_date=None, hearing_date_confidence=.95, hearing_date_reasoning="Нет дат",
+            hearing_date_candidates=[])),
     ])
     monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", combined)
     monkeypatch.setattr(extraction_agent.agent_generic, "run", generic)
@@ -316,9 +320,9 @@ async def test_individual_manager_fallback(monkeypatch, answer, expected):
     assert combined.await_count == 1 and generic.await_count == 2
     manager_prompt, hearing_prompt = [call.args[0] for call in generic.await_args_list]
     assert "верни фамилию и инициалы в самом поле" in manager_prompt and "old instruction" not in manager_prompt
-    assert "old instruction" in hearing_prompt
+    assert "old instruction" not in hearing_prompt and "hearing_date_candidates" in hearing_prompt
     assert result[key]["value"] == expected and result[key]["source"] == "llm"
-    assert result["hearing_date"]["value"] is None
+    assert result["hearing_date"]["value"] is None and not result["hearing_date"].get("validation_issue")
 
 
 @pytest.mark.asyncio
@@ -327,8 +331,10 @@ async def test_individual_hearing_fallback(monkeypatch):
     requested = {name: profile["fields"][name] for name in ("procedure_type", "hearing_date")}
     combined = AsyncMock(side_effect=RuntimeError("combined failed"))
     generic = AsyncMock(side_effect=[
-        SimpleNamespace(data=SimpleNamespace(value=value, confidence=.95, reasoning="Из текста"))
-        for value in ("реализация имущества", "null")
+        SimpleNamespace(data=SimpleNamespace(value="реализация имущества", confidence=.95, reasoning="Из текста")),
+        SimpleNamespace(data=extraction_agent._rtk2_retry_type(["hearing_date"])(
+            hearing_date="null", hearing_date_confidence=.95, hearing_date_reasoning="Нет дат",
+            hearing_date_candidates=[])),
     ])
     monkeypatch.setattr(extraction_agent.agent_rtk2_combined, "run", combined)
     monkeypatch.setattr(extraction_agent.agent_generic, "run", generic)
@@ -338,7 +344,7 @@ async def test_individual_hearing_fallback(monkeypatch):
     # Inspect before the hearing guard can overwrite the placeholder and conceal the defect.
     result = await extraction_agent._run_agent_extraction_impl(TEXT, requested, "rtk2", profile)
     assert combined.await_count == 3 and generic.await_count == 2
-    assert result["hearing_date"]["value"] is None and result["hearing_date"]["source"] == "llm"
+    assert result["hearing_date"]["value"] is None and result["hearing_date"]["source"] == "rtk2_individual"
     assert result["procedure_type"]["value"] == "реализация имущества"
 
 
@@ -346,6 +352,7 @@ def test_hearing_retry_schema_normalizes_placeholder():
     retry = extraction_agent._rtk2_retry_type(["hearing_date"])
     result = retry.model_validate({
         "hearing_date": "null", "hearing_date_confidence": .95,
+        "hearing_date_candidates": [],
         "hearing_date_reasoning": "Без проведения судебного заседания.",
     })
     assert result.hearing_date is None
@@ -363,6 +370,8 @@ def test_current_schema_requests_only_model_fields():
     for name in ("decision_date", "debtor_full_name", "procedure_type", "financial_manager_full_name", "hearing_date"):
         instruction = profile["fields"][name]["prompt_instruction"]
         keys = {name, name + "_confidence", name + "_reasoning"}
+        if name == "hearing_date":
+            keys.add("hearing_date_candidates")
         assert keys <= set(schema["required"])
         assert keys == set(extraction_agent._rtk2_retry_type([name]).model_fields)
         assert "GenericFieldResult" not in instruction and all(key in instruction for key in keys)
@@ -385,7 +394,7 @@ async def test_worker_storage_webhook_and_get_share_rtk2_contract(monkeypatch, t
     assert stored == {**original, "processing_started_at": sent["fields"]["processing_started_at"]["value"]}
 
 
-async def worker_result(monkeypatch, tmp_path, text, profile_id="rtk2"):
+async def worker_result(monkeypatch, tmp_path, text, profile_id="rtk2", *, auto_pdf=False, cached_pdf=False):
     from fastapi.testclient import TestClient
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -407,10 +416,13 @@ async def worker_result(monkeypatch, tmp_path, text, profile_id="rtk2"):
     path = tmp_path / "ruling.txt"
     path.write_text(text, encoding="utf-8")
     with sessions() as session:
-        session.add(models.Document(id="doc-rtk2", source_type="external", document_type=profile_id))
-        session.add(models.DocumentFile(document_id="doc-rtk2", storage_path=str(path), file_type="text"))
+        session.add(models.Document(id="doc-rtk2", source_type="external", document_type=None if auto_pdf else profile_id))
+        session.add(models.DocumentFile(document_id="doc-rtk2", storage_path=str(path),
+                                        file_type="pdf" if auto_pdf or cached_pdf else "text"))
         session.add(models.PipelineRun(id="run-rtk2", document_id="doc-rtk2", profile_id=profile_id, status="queued",
                                       webhook_url="https://callback.invalid"))
+        if cached_pdf:
+            session.add(models.TextVersion(document_id="doc-rtk2", pipeline_run_id="run-rtk2", text=text))
         session.commit()
     try:
         await worker._process_pipeline_run_impl("run-rtk2")
