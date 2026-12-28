@@ -527,6 +527,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
         with timeline.stage("quality_scoring"), tracer.span(
             "quality_scoring", metadata={"profile_id": profile_id}
         ) as quality_span:
+            metric_names = quality_service.metric_names(profile_id, fields, profile_config.get("fields", {}))
             if profile_id == "rtk3" and validation_service.is_v2(fields):
                 technical, semantic, overall = quality_service.compute_rtk3_quality_scores(
                     text, fields, profile_config["fields"],
@@ -539,11 +540,9 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
 
                     key = "required_value_fields" if quality_config.get("score_required_values") else "required_fields"
                     quality_options[key] = required_names(profile_config["fields"])
-                scored_fields = ({name: info for name, info in fields.items() if name != "kad_publication_date"}
-                                 if profile_id == "rtk3" else fields)
-                if profile_id == "passport_registration":
-                    scored_fields = {name: fields.get(name, {}) for name in profile_config["fields"]}
-                technical, semantic, overall = quality_service.compute_quality_scores(text, scored_fields, **quality_options)
+                technical, semantic, overall = quality_service.compute_quality_scores(
+                    text, fields, field_names=metric_names, **quality_options,
+                )
             timeline.event("quality_result", private={"technical": technical, "semantic": semantic, "overall": overall})
             if quality_span is not None:
                 quality_span.update(
@@ -591,13 +590,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
         observe_pipeline_latency(profile_id, elapsed)
         inc_ingest_status(status="done", profile_id=profile_id)
 
-        total_fields = len(fields)
-        filled_fields = sum(
-            1
-            for item in fields.values()
-            if isinstance(item, dict) and item.get("value")
-        )
-        field_fill_rate = (filled_fields / total_fields) if total_fields > 0 else 0.0
+        total_fields, filled_fields, field_fill_rate = quality_service.field_fill(fields, metric_names)
         validation_issue_count = len(validation_issues)
         validation_error_count = sum(
             1 for issue in validation_issues if issue.severity == "error"
@@ -606,6 +599,13 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
             1 for issue in validation_issues if issue.severity == "warning"
         )
 
+        timeline.event(
+            "pipeline_result", validation_status, human_review_required=human_review_required,
+            human_review_reason=human_review_reason,
+            fields_total=total_fields, fields_filled=filled_fields, field_fill_rate=field_fill_rate,
+            validation_errors=validation_error_count, validation_warnings=validation_warning_count,
+            technical=technical, semantic=semantic, overall=overall,
+        )
         observe_quality_score(
             profile_id=profile_id, score_type="technical", value=technical
         )
@@ -660,7 +660,7 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
                 mlflow_log_metric("detection_confidence", resolution.confidence)
                 mlflow_log_metric("field_fill_rate", field_fill_rate)
                 mlflow_log_metric(
-                    "human_review_required", 1.0 if overall < 0.75 else 0.0
+                    "human_review_required", float(human_review_required)
                 )
                 mlflow_log_metric(
                     "llm_used_for_doc_type",
@@ -688,7 +688,8 @@ async def _process_pipeline_run_impl(pipeline_run_id: str) -> None:
         tracer.score(name="technical_quality", value=technical)
         tracer.score(name="semantic_quality", value=semantic)
         tracer.score(name="field_fill_rate", value=field_fill_rate)
-        tracer.score(name="validation_errors", value=validation_issue_count)
+        tracer.score(name="validation_errors", value=validation_error_count)
+        tracer.score(name="human_review_required", value=int(human_review_required))
         tracer.score(name="pipeline_success", value=1)
 
         logger.info(

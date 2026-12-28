@@ -160,7 +160,7 @@ def test_profile_counts_only_declared_fields(profile, alerts):
     if profile == "bankruptcy_application":
         fields["passport_number"] = {"passport_kind": "foreign", "value": "PRIVATE"}
     summary = diag.result_summary(fields, True)
-    assert summary["count"] == len(config["fields"])
+    assert summary["count"] == len(set(config["fields"]) - {"kad_publication_date"})
     assert summary["after"] == int(profile == "bankruptcy_application")
     assert "PRIVATE" not in json.dumps(summary)
     if profile == "bankruptcy_application":
@@ -201,6 +201,6 @@ async def test_failed_result_commit_does_not_publish_summary(incident_db, tmp_pa
     trace_store.deliver(tmp_path / "events")
     report, = trace_report.find(incident_db)
     assert any(e["status"] == "exhausted" for e in report["events"])
-    assert not any(e["status"] == "result_summary" for e in report["events"])
+    assert not any(e["status"] == "result_summary" or e["step"] == "pipeline_result" for e in report["events"])
     callback.assert_awaited_once()
     assert callback.await_args.args[1]["event"] == "pipeline_failed"

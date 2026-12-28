@@ -1,13 +1,37 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Dict, Tuple
 
 from ocr_platform.services.field_retries import empty_value, required_names
+
+# Processing metadata and the fixed RTK3 placeholder never represent extracted values.
+SERVICE_KEYS = {"processing_started_at", "kad_publication_date", "_raw_text"}
+
+
+def metric_names(profile_id: str | None, fields: dict, configured: Iterable[str]) -> set[str]:
+    """The six-field RTK3 response predates evidence v2 and its additional fields."""
+    names = set(configured) - SERVICE_KEYS
+    if profile_id == "rtk3" and any(
+        isinstance(info, dict) and info.get("source") == "rtk3_combined" for info in fields.values()
+    ):
+        names &= {"inclusion_date", "creditor", "total_claimed_amount", "claims", "grounds", "secured_by_pledge"}
+    return names
+
+
+def field_fill(fields: dict, names: Iterable[str]) -> tuple[int, int, float]:
+    """The denominator includes declared but missing fields, even in a partial result."""
+    keys = set(names) - SERVICE_KEYS
+    # Historical structured versions can also contain unwrapped scalar values.
+    values = (fields.get(name) for name in keys)
+    filled = sum(not empty_value(info.get("value") if isinstance(info, dict) else info) for info in values)
+    return len(keys), filled, filled / len(keys) if keys else 0.0
 
 
 def compute_quality_scores(
     text: str, fields: Dict[str, dict], *,
     required_fields: set[str] | None = None, required_value_fields: set[str] | None = None,
+    field_names: Iterable[str] | None = None,
 ) -> Tuple[float, float, float]:
     """
     Простейшая эвристика качества для MVP:
@@ -38,17 +62,7 @@ def compute_quality_scores(
         semantic = sum(scores) / len(required_fields)
         return technical, semantic, (technical + semantic) / 2.0
 
-    total_fields = len(fields)
-    filled_fields = sum(
-        1
-        for name, f in fields.items()
-        if isinstance(f, dict) and (
-            f.get("value")
-            or (name in {"early_report_required", "review_required"} and f.get("value") is False)
-        )
-    )
-    semantic = (filled_fields / total_fields) if total_fields > 0 else 0.0
-
+    _, _, semantic = field_fill(fields, fields if field_names is None else field_names)
     overall = (technical + semantic) / 2.0
     return technical, semantic, overall
 
