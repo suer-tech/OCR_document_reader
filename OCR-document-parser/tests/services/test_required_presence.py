@@ -71,6 +71,23 @@ def setup_agent(monkeypatch, *responses):
 
 
 @pytest.mark.asyncio
+async def test_optional_procedure_worker(monkeypatch, tmp_path, missing):
+    agent = setup_agent(monkeypatch, reply(procedure_type=missing))
+    judge = Mock()
+    monkeypatch.setattr(field_review, "request_presence", judge)
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, TEXT)
+    agent.assert_awaited_once()
+    judge.assert_not_called()
+    assert stored[PROC]["value"] is None
+    assert not stored[PROC].get("empty_field_retries")
+    for result in (returned, sent):
+        assert result["fields"][PROC]["value"] is None
+        assert result["validation_status"] == "ok"
+        assert not result["validation_issues"]
+        assert result["human_review_required"] is False
+
+
+@pytest.mark.asyncio
 async def test_presence_worker(monkeypatch, tmp_path, missing):
     text = TEXT.replace("28.08.2026 ", "") + " Введена реализация имущества."
     agent = setup_agent(monkeypatch, reply(creditor_application_date=missing, procedure_type=missing,
@@ -83,22 +100,19 @@ async def test_presence_worker(monkeypatch, tmp_path, missing):
     judge = Mock(side_effect=assess)
     monkeypatch.setattr(field_review, "request_presence", judge)
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
-    assert judge.call_count == 2
-    for request in judge.call_args_list:
-        kw = request.kwargs
-        name, = kw["decisions_questions"]
-        assert kw["single_attempt"] is True
-        assert kw["decisions_state"] == {"document": text, "fields": {name: {"value": None}}}
-        assert list(kw["decisions_questions"]) == [name]
-    assert agent.await_count == 2
-    retry = agent.await_args.args[0]
-    assert "--- FIELD: procedure_type ---" in retry and "--- FIELD: creditor_application_date ---" not in retry
+    judge.assert_called_once()
+    kw = judge.call_args.kwargs
+    assert kw["single_attempt"] is True
+    assert kw["decisions_state"] == {"document": text, "fields": {DATE: {"value": None}}}
+    assert list(kw["decisions_questions"]) == [DATE]
+    agent.assert_awaited_once()
     assert stored[DATE]["presence_check"]["status"] == "absent"
     assert not stored[DATE].get("empty_field_retries")
-    assert stored[PROC]["empty_field_retries"] == 1
+    assert not stored[PROC].get("presence_check")
+    assert not stored[PROC].get("empty_field_retries")
     for result in (returned, sent):
         assert result["fields"][DATE]["value"] is None
-        assert result["fields"][PROC]["value"] == "реализация имущества"
+        assert result["fields"][PROC]["value"] is None
         assert result["fields"]["debtor_full_name"]["value"] == "Иванов Иван Иванович"
         assert result["validation_status"] == "errors"
         assert result["human_review_required"] is True

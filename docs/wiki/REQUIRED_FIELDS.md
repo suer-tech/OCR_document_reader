@@ -1,6 +1,6 @@
 # Обязательные поля по профилям
 
-Всего 68 обязательных полей в девяти профилях, с учётом повторяющихся имён.
+Всего 67 обязательных полей в девяти профилях, с учётом повторяющихся имён.
 
 Источник списка — `OCR-document-parser/src/ocr_platform/config/pipelines/profiles/*.yaml`, ключ `fields.<имя>.required: true`. [Правило проверки пустого ответа](JEV_REQUIRED_NULL.md).
 
@@ -86,14 +86,13 @@
 - `grounds` — Основания
 - `case_number` — Номер дела
 
-## `rtk2` (7)
+## `rtk2` (6)
 
 - `case_number` — Номер дела
 - `creditor_name` — Кредитор текущего требования
 - `creditor_application_date` — Дата подачи заявления кредитором
 - `decision_date` — Дата определения
 - `debtor_full_name` — ФИО должника
-- `procedure_type` — Тип процедуры банкротства
 - `review_required` — Требуется отзыв
 
 ## `rtk3` (8)

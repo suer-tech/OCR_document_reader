@@ -10,7 +10,7 @@ from ocr_platform.services.court_decision_legacy_rules import CASE_NUMBER_RE, MO
 from ocr_platform.services.rtk3_requisites import tax_identity, tax_name_matches
 
 REQUIRED_FIELDS = (
-    "case_number", "decision_date", "debtor_full_name", "procedure_type",
+    "case_number", "decision_date", "debtor_full_name",
     "creditor_name", "creditor_application_date", "review_required",
 )
 _NUMERIC_DATE = r"\d{1,2}(?P<sep>[./-])\d{1,2}(?P=sep)\d{4}"
