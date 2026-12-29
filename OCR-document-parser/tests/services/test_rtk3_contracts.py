@@ -30,13 +30,16 @@ def sample():
     return data
 
 
-async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=None, review_decision=None, **replies):
+async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=None, review_decision=None,
+                  request_log=None, **replies):
     calls = []
     scores = None if callable(decisions) else iter(decisions)
     order = order or data["claims"][0]["decision_quote"]
 
     def gateway(**kwargs):
         kind = kwargs["request_type"]
+        if request_log is not None:
+            request_log.append(kind)
         if kind == "rtk3_components":
             properties = kwargs["response_schema"]["json_schema"]["schema"]["properties"]
             assert {"amount_allocation", "amount_allocation_quote"} <= properties.keys()
@@ -586,6 +589,117 @@ async def test_composite_contract_individual_amounts(monkeypatch, first_number):
     net = [Decimal(r["principal_debt"]) + Decimal(r["financial_sanctions"]) for r in summary["value"]]
     assert [r["claimed_amount"] for r in summary["value"]] == [format(value, ".2f") for value in net]
     assert fields["total_claimed_amount"]["value"] == format(sum(net), ".2f")
+
+
+async def mixed_duty_fields(monkeypatch):
+    creditor = "ООО «Пример»"
+    separate = (f"Выделить в отдельное производство обеспеченное залогом требование {creditor} "
+                "по договору №303 от 05.06.2022.")
+    order = f"Включить в третью очередь реестра требование {creditor} в размере _____ руб., в том числе:"
+    rows = []
+    for name, marker, number, date, total, parts in (
+        ("договору на предоставление кредитной линии путем подписания эмиссионного контракт",
+         "№", "0101 P 223344", "01.02.2020", "115 руб.", [
+             ("principal", "100", "– просроченный основной долг"),
+             ("interest", "10", "– просроченные проценты"),
+             ("sanction", "1,25", "– неустойка за просроченный основной долг"),
+             ("sanction", "0,75", "– неустойка за просроченные проценты"),
+             ("contract_cost", "3", "– госпошлина"),
+         ]),
+        ("договору", "№ №", "202", "03.04.2021", "219 руб.", [
+            ("principal", "200", "– просроченный основной долг"),
+            ("interest", "9,75", "– просроченные проценты"),
+            ("interest", "5,25", "– просроченные проценты на просроченный основной долг"),
+            ("sanction", "1,50", "– неустойка за просроченный основной долг"),
+            ("sanction", "2,50", "– неустойка за просроченные проценты"),
+            ("contract_cost", "6", "расходов по оплате государственной пошлины"),
+        ]),
+    ):
+        ref = f"по {name} {marker}{number} от {date}"
+        heading = f"{ref} в размере {total}"
+        components = [{"kind": kind, "amount": f"{amount} руб.", "quote": f"{amount} руб. {label}"}
+                      for kind, amount, label in parts]
+        quotes = [item["quote"] for item in components]
+        if number == "202":
+            quotes[-1] = f"а также {quotes[-1]}, уплаченной платежным поручением №82 от 07.08.2023."
+        else:
+            quotes[-1] += ";"
+        breakdown = f"- {heading}, из которых " + ", ".join(quotes)
+        order += "\n" + breakdown
+        row = claim(order, total)
+        row.update(contract={"name": name, "number": number, "date": date, "quote": ref},
+                   breakdown_quote=breakdown, total_scope="with_duty", components=components,
+                   complete_categories=["principal_debt", "financial_sanctions", "pau_only_amount"],
+                   included_total={"value": total, "quote": heading}, salary_quote=breakdown)
+        rows.append(row)
+    data = {"claims_complete": True, "claims": rows, "document_included_total": None,
+            "amount_allocation": "individual", "amount_allocation_quote": order, "uncertainty": "",
+            "creditor": {"value": creditor, "quote": creditor}}
+    text = (separate + "\n" + order + "\nТребования в части неустойки и государственной пошлины "
+            "учитываются отдельно после погашения основной суммы задолженности и процентов.")
+    allocations, requests, questions = [], [], []
+    reconcile, build = contracts.reconcile, service.build_fields
+
+    def observe_build(document, *args, **kwargs):
+        assert document.claims_complete
+        assert [c.contract.model_dump() for c in document.claims] == [r["contract"] for r in rows]
+        return build(document, *args, **kwargs)
+
+    monkeypatch.setattr(service, "build_fields", observe_build)
+
+    async def observe(*args, **kwargs):
+        result = await reconcile(*args, **kwargs)
+        allocations.append(result)
+        return result
+
+    def decision(**kwargs):
+        key, = kwargs["decisions_questions"]
+        questions.append(key)
+        assert key in ("pledge_resolution", "included_total"), kwargs["decisions_state"]["fields"]
+        score = .33 if key == "pledge_resolution" else .91
+        return SimpleNamespace(parsed={"answers": {key: {"type": "noul", "noul": score}}})
+
+    def scores(state):
+        return (.29 if state["contract"]["number"] == "303" else .96,)
+
+    monkeypatch.setattr(contracts, "reconcile", observe)
+    result, calls = await extract(monkeypatch, data, scores, order=text, review_calls=[],
+                                  review_decision=decision, request_log=requests)
+    allocation, = allocations
+    assert allocation.individual == {0, 1}
+    assert not allocation.missing and not allocation.proposals and not allocation.covered_without_row
+    assert not allocation.issues
+    assert all(keys == ["included"] for keys, _ in calls)
+    assert requests.count("rtk3_components") == 1
+    assert not {"rtk3_principal_retry", "rtk3_money_clarification", "rtk3_evidence_clarification"}.intersection(requests)
+    assert questions.count("pledge_resolution") == 2
+    return result
+
+
+def assert_mixed_money(fields):
+    first, second = fields["claims"]["value"]
+    keys = ("principal_debt", "financial_sanctions", "pau_only_amount", "claimed_amount", "total_amount")
+    assert tuple(first[k] for k in keys) == ("113.00", "2.00", "0.00", "115.00", "115.00")
+    actual = tuple(second[k] for k in keys), fields["total_claimed_amount"]["value"]
+    assert actual == (("215.00", "4.00", "6.00", "219.00", "225.00"), "334.00"), actual
+
+
+async def test_mixed_contract_cost_and_additional_duty(monkeypatch):
+    fields = await mixed_duty_fields(monkeypatch)
+    summary = fields["claims"]
+    assert fields["creditor"]["value"] == "ООО «Пример»"
+    assert [row["contract_number"] for row in summary["value"]] == ["0101 P 223344", "202"]
+    assert fields["secured_by_pledge"]["value"] is None
+    issues = profile_field_issues(fields, "rtk3")
+    for index in (0, 1):
+        path = f"claims/{index}/pledge_resolution"
+        assert not summary["field_verifications"][path]["accepted"]
+        pledge = [issue for issue in issues if issue.field_name == path]
+        assert pledge and review_requirement(1.0, pledge)[0]
+    assert not any("пропущенная строка" in issue.message for issue in issues)
+    assert_mixed_money(fields)
+    assert not any(path.endswith("/included_total") for path in summary["field_verifications"])
+    assert not any("Компоненты не совпадают" in issue.message for issue in issues)
 
 
 async def test_individual_amounts_with_payment_orders(monkeypatch):

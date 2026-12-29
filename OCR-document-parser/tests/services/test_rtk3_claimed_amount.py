@@ -134,12 +134,38 @@ async def test_legacy_extraction_keeps_claimed_amount_with_cached_prompts_and_fa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("total,claims,reason", [REVIEW_CASES[i] for i in (2, 3, 4, 6, 7)])
 async def test_pipeline_storage_webhook_and_http_agree(monkeypatch, tmp_path, total, claims, reason):
+    original = fields(total, copy.deepcopy(claims))
+    for payload in await pipeline_results(monkeypatch, tmp_path, original):
+        assert payload["human_review_required"] is (reason is not None)
+        assert payload["human_review_reason"] == reason
+        assert payload["validation_status"] == ("errors" if reason else "ok")
+        assert [issue["code"] for issue in payload["validation_issues"]] == ([reason] if reason else [])
+
+
+@pytest.mark.asyncio
+async def test_mixed_duty_v2_storage_webhook_and_http_agree(monkeypatch, tmp_path):
+    from test_rtk3_contracts import assert_mixed_money, mixed_duty_fields
+
+    original = await mixed_duty_fields(monkeypatch)
+    webhook, http = await pipeline_results(monkeypatch, tmp_path, original)
+    assert webhook["validation_issues"] == http["validation_issues"]
+    assert webhook["human_review_reason"] == http["human_review_reason"]
+    for payload in (webhook, http):
+        assert payload["human_review_required"] is True
+        assert payload["validation_status"] == "errors"
+        paths = {issue["field_name"] for issue in payload["validation_issues"]}
+        assert {"claims/0/pledge_resolution", "claims/1/pledge_resolution"} <= paths
+    assert_mixed_money(http["fields"])
+
+
+async def pipeline_results(monkeypatch, tmp_path, original):
     from fastapi.testclient import TestClient
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import StaticPool
-    from ocr_platform.storage import models, repository
+
     from ocr_platform.orchestration import run_processor as processor
+    from ocr_platform.storage import models, repository
 
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     models.Base.metadata.create_all(engine)
@@ -150,7 +176,6 @@ async def test_pipeline_storage_webhook_and_http_agree(monkeypatch, tmp_path, to
     monkeypatch.setattr(processor, "mlflow_run", lambda *a, **kw: nullcontext())
     for name in ("mlflow_set_tag", "mlflow_log_metric", "mlflow_log_param", "mlflow_log_text"):
         monkeypatch.setattr(processor, name, MagicMock())
-    original = fields(total, copy.deepcopy(claims))
     monkeypatch.setattr(processor.document_intel_service, "simple_extract_fields",
                         AsyncMock(return_value=copy.deepcopy(original)))
     webhook = AsyncMock()
@@ -173,15 +198,12 @@ async def test_pipeline_storage_webhook_and_http_agree(monkeypatch, tmp_path, to
         assert response.status_code == 200
         http_result = response.json()
         for payload in (webhook_result, http_result):
-            assert payload["human_review_required"] is (reason is not None)
-            assert payload["human_review_reason"] == reason
-            assert payload["validation_status"] == ("errors" if reason else "ok")
-            assert [issue["code"] for issue in payload["validation_issues"]] == ([reason] if reason else [])
             for name, info in original.items():
                 assert payload["fields"][name]["value"] == info["value"]
         with sessions() as session:
             stored = session.query(models.StructuredVersion).one().data
             assert {name: stored[name] for name in original} == original
             assert session.get(models.PipelineRun, "run").status == "done"
+        return webhook_result, http_result
     finally:
         engine.dispose()

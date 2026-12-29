@@ -939,6 +939,21 @@ def included_contract_cost(item: Component, breakdown: str) -> bool:
 
 
 
+def _additional_itemized_duty(breakdown: str, item: Component, debt: list[Decimal], total: Decimal) -> bool:
+    """The printed debt list must close before the separately paid fee."""
+    from ocr_platform.services.rtk3_regex_candidates import _ADDITIONAL_DUTY
+
+    source = compact(breakdown)
+    fee = _ADDITIONAL_DUTY.search(source)
+    if not fee or not re.match(r",\s*уплаченн\w*\s+плат[её]жным\s+поручением\s*№\s*\d", source[fee.end():]):
+        return False
+    # Bind the narrow component quote to this occurrence, not an earlier
+    # expense of the same value. Compare in source order, not model order.
+    printed = [rtk3_money(m[0]) for m in AMOUNTS.finditer(source, 0, fee.start())]
+    return (compact(item.quote) in fee[0] and amount_supported(item.amount, fee[0])
+            and printed == [total, *debt] and sum(debt) == total)
+
+
 def joint_contract_numbers(claims: list[ClaimEvidence], act: AwardSource) -> list[str]:
     """Bind bare № references to a single list, never to another order or a case number."""
     from ocr_platform.services.rtk3_regex_candidates import BASIS_DATE, BASIS_DATE_LITERAL, BASIS_LIST_SEPARATOR
@@ -1344,6 +1359,8 @@ def build_fields(
         invalid_categories = set()
         unsupported_amounts = {}
         has_debt_item = False
+        entries = []
+        disputed_component = False
         for component_index, component in enumerate(claim.components):
             # The model may call an old order's fee 'duty'; its explicitly
             # quoted origin determines the accounting category, not the label.
@@ -1410,6 +1427,7 @@ def build_fields(
                 target.append("Не подтверждено происхождение ранее присуждённых судебных расходов.")
             if component_errors and dispute(f"components/{component_index}/{category}", component.amount,
                                              component.quote, " ".join(component_errors)):
+                disputed_component = True
                 if amount is None:
                     unsupported_amounts.setdefault(category, []).append(component.amount)
                     invalid_categories.add(category)
@@ -1423,12 +1441,29 @@ def build_fields(
                 continue
             if origin is not None:
                 seen_amounts.add(origin)
-            amounts[component.kind] += amount
-            supported_kinds.add(component.kind)
-        principal = amounts["principal"] + amounts["interest"] + amounts["prior_cost"] + amounts["contract_cost"]
+            entries.append((origin, component, amount))
         explicit = rtk3_money(stated.value)
         invalid_total = bool(stated.value and (explicit is None or not quoted(stated.quote, claim.decision_quote)
                                                or total_position is None))
+        # Only normalize a fully verified individual list. A disputed component
+        # may be retained for review, but cannot establish a different scope.
+        if (not recover_from_source and complete and breakdown and not errors and not invalid_total
+                and claim.total_scope == "with_duty" and total_position is not None
+                and quoted(breakdown, claim.decision_quote) and quoted(stated.quote, breakdown)
+                and not disputed_component and len(entries) == len(claim.components) > 1
+                and all(part.kind != "duty" and quoted(part.quote, breakdown) for _, part, _ in entries)):
+            entries.sort(key=lambda entry: entry[0])
+            origin, last, amount = entries[-1]
+            debt = [value for _, _, value in entries[:-1]]
+            if (last.kind == "contract_cost" and not previous_cost(last.quote)
+                    and _additional_itemized_duty(breakdown, last, debt, explicit)):
+                entries[-1] = (origin, last.model_copy(update={"kind": "duty"}), amount)
+                claim = claim.model_copy(update={"total_scope": "without_duty"})
+                ledger_reasons.append("Пошлина сверх подтверждённого итога задолженности: " + last.quote)
+        for _, component, amount in entries:
+            amounts[component.kind] += amount
+            supported_kinds.add(component.kind)
+        principal = amounts["principal"] + amounts["interest"] + amounts["prior_cost"] + amounts["contract_cost"]
         # A single-component award may use one printed amount for its own
         # component and total, but a second row must have independent evidence.
         if total_position is not None and not invalid_total:
