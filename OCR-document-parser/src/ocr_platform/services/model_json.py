@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from ocr_platform.observability import timeline
+from ocr_platform.observability import schema_checks, timeline
 from ocr_platform.services.field_retries import empty_value
 
 FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -214,6 +214,7 @@ def validate_fields_reply(data: dict, schema, *, partial=False, allow_absent=Fal
         try:
             data = schema.model_validate(data).model_dump(exclude_unset=True)
         except ValidationError as exc:
+            schema_checks.rejected(exc)
             raise LlmResponseFailure("invalid_schema") from exc
     valid = {}
     for name in data.keys() & schema.model_fields.keys():
@@ -221,11 +222,14 @@ def validate_fields_reply(data: dict, schema, *, partial=False, allow_absent=Fal
             try:
                 adapter = TypeAdapter(schema.model_fields[name].rebuild_annotation())
                 valid[name] = adapter.dump_python(adapter.validate_python(data[name]), exclude_unset=True)
-            except ValidationError:
+            except ValidationError as exc:
+                schema_checks.rejected(exc, name)
                 continue
         else:
             valid[name] = data[name]
     if not valid:
+        if not data.keys() & schema.model_fields.keys():
+            schema_checks.issue(None, "unknown_field")
         raise LlmResponseFailure("invalid_schema")
     if allow_absent:
         return
@@ -347,10 +351,13 @@ def _agent_result(text: str, model: str, result_type) -> str:
     if not isinstance(text, str) or not text.strip():
         raise LlmResponseFailure("empty_content")
     parsed = parse_model_json(text, model)
-    try:
-        value = TypeAdapter(result_type).validate_python(parsed)
-    except ValidationError as exc:
-        raise LlmResponseFailure("invalid_schema") from exc
+    adapter = TypeAdapter(result_type)
+    with schema_checks.observe("agent", model, adapter.json_schema):
+        try:
+            value = adapter.validate_python(parsed)
+        except ValidationError as exc:
+            schema_checks.rejected(exc)
+            raise LlmResponseFailure("invalid_schema") from exc
     # Metadata alone cannot turn a completely empty extraction into a finding.
     data = value.model_dump() if hasattr(value, "model_dump") else dict(parsed)
     if "commitments_count" in data and "amounts" in data:

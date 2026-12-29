@@ -240,6 +240,7 @@ async def recover_case(
                 "Ответ строго в JSON по схеме " + schema
             ),
             user_content=text, failure_details=failure, check_case=check_case,
+            validation_schema=CaseReply.model_json_schema,
         )
         reply = CaseReply.model_validate(result.parsed) if result else None
     except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):

@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 from ocr_platform.services import field_review, rtk3_contracts
 from ocr_platform.services.split_terms import align_value, literal_pattern, repair_terms
-from ocr_platform.observability import timeline
+from ocr_platform.observability import schema_checks, timeline
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.agent_tools import dadata_party_suggestions
 from ocr_platform.services import rtk3_ambiguity, rtk3_requisites as req
@@ -206,6 +206,8 @@ def _by_key(data: dict, requested: dict) -> dict:
     duplicates = set()
     for answer in answers:
         if not isinstance(answer, dict) or set(answer) != {"key", "value"}:
+            if isinstance(answer, dict) and isinstance(answer.get("key"), str) and answer["key"] in requested:
+                schema_checks.issue(answer["key"], "missing" if "value" not in answer else "extra_forbidden")
             continue
         key = answer["key"]
         if not isinstance(key, str) or key not in requested or key in duplicates:
@@ -298,6 +300,7 @@ async def _gemini(
                     document_retry or evidence_questions or money_questions or creditor_subject or principal_retry is not None
                 ),
             ),
+            validation_schema=model.model_json_schema,
             response_schema={"type": "json_schema", "json_schema": {
                 "name": "rtk3_missing_fields", "strict": True, "schema": schema,
             }},

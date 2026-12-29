@@ -14,8 +14,9 @@ from typing import Any, ParamSpec
 import httpx
 from langfuse import observe
 from langfuse._client.get_client import get_client as _get_langfuse_client
+from pydantic import ValidationError
 
-from ocr_platform.observability import timeline, trace_http
+from ocr_platform.observability import schema_checks, timeline, trace_http
 from ocr_platform.services.model_json import (
     FALLBACK_MODEL, chat_response_text as _chat_response_text, current_recovery, describe_error, failure_info, parse_model_json,
     refusal_signal, refused_envelope, unique_object,
@@ -181,6 +182,24 @@ def _observe_generation(
     return dispatch
 
 
+def _validate_structured_reply(parsed, model_name, validate_reply, check_case):
+    if validate_reply is not None:
+        try:
+            validate_reply(parsed, model_name == FALLBACK_MODEL)
+        except ValidationError as error:
+            schema_checks.rejected(error)
+            raise
+    if check_case is None:
+        return
+    try:
+        check_case(parsed)
+    except ValidationError as error:
+        schema_checks.rejected(error)
+        raise LlmResponseFailure("invalid_schema") from error
+    except (ValueError, KeyError, TypeError) as error:
+        raise LlmResponseFailure("invalid_schema") from error
+
+
 @_observe_generation
 def call_llm_json_with_fallback(
     *,
@@ -202,6 +221,7 @@ def call_llm_json_with_fallback(
     mlflow_tags: dict[str, str] | None = None,
     mlflow_params: dict[str, Any] | None = None,
     validate_reply: Callable[[dict, bool], None] | None = None,
+    validation_schema: Callable[[], dict[str, Any]] | None = None,
     check_case: Callable[[dict], None] | None = None,
     decisions_questions: dict[str, dict[str, Any]] | None = None,
     decisions_state: str | dict[str, Any] | None = None,
@@ -371,13 +391,9 @@ def call_llm_json_with_fallback(
                     response_text = _chat_response_text(data)
                     parsed = (parse_model_json(response_text, model_name)
                               if completion or recovery or targeted else json.loads(response_text))
-                    if recovery:
-                        validate_reply(parsed, model_name == FALLBACK_MODEL)
-                    if check_case is not None:
-                        try:
-                            check_case(parsed)
-                        except (ValueError, KeyError, TypeError) as error:
-                            raise LlmResponseFailure("invalid_schema") from error
+                    if recovery or check_case is not None:
+                        with schema_checks.observe("gateway", model_name, validation_schema or response_schema):
+                            _validate_structured_reply(parsed, model_name, validate_reply if recovery else None, check_case)
                 usage = _extract_token_usage(data)
 
                 attempt_latency_ms = round((perf_counter() - attempt_started) * 1000, 2)

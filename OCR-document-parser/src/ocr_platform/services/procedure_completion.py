@@ -696,6 +696,7 @@ async def _retry_case(text, config, data, fields, document_id, pipeline_run_id):
         pipeline_run_id=pipeline_run_id, models=[CASE_MODEL], timeout_seconds=config["timeout_seconds"],
         system_prompt=prompt, user_content=text,
         temperature=0, response_schema={"type": "json_object"},
+        validation_schema=schema.model_json_schema,
         check_case=check_case,
     )
     if failure.get("terminal"):

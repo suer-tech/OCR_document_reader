@@ -17,6 +17,7 @@ from admin_ops.github import PublicationError, create_draft_pr
 from admin_ops.hr_daily_summary import HrDailySummaries
 from admin_ops.hr_incidents import HrIncidentMonitor
 from admin_ops.quality_monitor import notify
+from admin_ops.schema_series import monitor_series
 from admin_ops.read_tools import ReadTools
 from admin_ops.release import (
     ReleaseError,
@@ -574,6 +575,7 @@ class AdminBot:
         offset = get_offset(self.settings.state_path)
         alert_task = asyncio.create_task(self.monitor_alerts())
         tesseract_task = asyncio.create_task(monitor_tesseract(self))
+        series_task = asyncio.create_task(monitor_series(self))
         deployment_task = asyncio.create_task(self.monitor_deployments())
         summary_task = asyncio.create_task(DailySummaries(self.settings, self.send).run())
         hr_monitor_task = asyncio.create_task(HrIncidentMonitor(self.settings, self.send).run())
@@ -602,11 +604,12 @@ class AdminBot:
         finally:
             alert_task.cancel()
             tesseract_task.cancel()
+            series_task.cancel()
             deployment_task.cancel()
             summary_task.cancel()
             hr_monitor_task.cancel()
             hr_summary_task.cancel()
-            await asyncio.gather(alert_task, tesseract_task, deployment_task, summary_task, hr_monitor_task, hr_summary_task,
+            await asyncio.gather(alert_task, tesseract_task, series_task, deployment_task, summary_task, hr_monitor_task, hr_summary_task,
                                  return_exceptions=True)
             await self.aclose()
 

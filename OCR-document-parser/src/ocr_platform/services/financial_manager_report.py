@@ -19,6 +19,7 @@ from ocr_platform.services.split_terms import contains_literal, literal_pattern,
 from ocr_platform.services.ocr_service import damaged_pdf_layer
 from ocr_platform.api.schemas import ValidationIssue
 from ocr_platform.config.financial_manager_report_profile import PROFILE_ID, extraction_config
+from ocr_platform.observability import schema_checks
 from ocr_platform.observability.logging import get_logger
 from ocr_platform.services.financial_manager_report_prompts import (
     EXTRACT_REPORT, RETRY_MONEY, RETRY_REQUIRED, TRANSCRIBE_PAGES,
@@ -94,7 +95,8 @@ def _parse_report_fields(schema: type[BaseModel], payload: dict) -> dict:
         if name in payload:
             try:
                 fields[name] = TypeAdapter(spec.rebuild_annotation()).validate_python(payload[name])
-            except ValidationError:
+            except ValidationError as exc:
+                schema_checks.rejected(exc, name)
                 continue
     return fields
 
@@ -121,6 +123,9 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
     )
     def validate_response(data, fallback):
         if "pages" in schema.model_fields:
+            # A useful page can end validation early. Inspect supplied fields
+            # independently while the telemetry context is still active.
+            _parse_report_fields(schema, data)
             # One bad record must not invalidate readable siblings. Use the same
             # page identity and duplicate checks as the downstream merge.
             # A field retry sees the whole scan for context, but only missing
@@ -168,6 +173,7 @@ async def _ask(schema, prompt, pages, config, *, task, document_id, pipeline_run
         system_prompt=system_prompt, user_content=user_content, image_parts=images or None,
         # A malformed case reply must not block independent page/field retries.
         validate_reply=None if case_retry else validate_response, failure_details=failure,
+        validation_schema=schema.model_json_schema,
         check_case=check_case if case_retry else None,
         response_schema={"type": "json_object"},
     )
