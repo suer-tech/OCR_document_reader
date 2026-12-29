@@ -5,12 +5,18 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from test_rtk3_joint_total import DEBT, JOINT, REFS, answer, joint_answer
+from test_rtk3_review_regressions import claim
+
 from ocr_platform.orchestration.router import load_profile
 from ocr_platform.services import rtk3_contracts as contracts
 from ocr_platform.services import rtk3_regex_jev as service
 from ocr_platform.services.rtk3_gemini_prompts import CLAIM_RULES
 from ocr_platform.services.rtk3_validation import rtk3_issues
-from test_rtk3_joint_total import DEBT, JOINT, REFS, answer, joint_answer
+from ocr_platform.services.validation_service import (
+    profile_field_issues,
+    review_requirement,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -23,10 +29,10 @@ def sample():
     return data
 
 
-async def extract(monkeypatch, data, decisions=(), **replies):
+async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=None, **replies):
     calls = []
     scores = iter(decisions)
-    order = data["claims"][0]["decision_quote"]
+    order = order or data["claims"][0]["decision_quote"]
 
     def gateway(**kwargs):
         kind = kwargs["request_type"]
@@ -65,8 +71,24 @@ async def extract(monkeypatch, data, decisions=(), **replies):
 
     monkeypatch.setattr(service, "call_llm_json_with_fallback", gateway)
     monkeypatch.setattr(service, "dadata_party_suggestions", lambda *_: [])
-    output = await service.extract_fields("ОПРЕДЕЛИЛ:\n" + order + " Определение может быть обжаловано.", load_profile("rtk3"))
-    return output, calls
+    text = "ОПРЕДЕЛИЛ:\n" + order + " Определение может быть обжаловано."
+    profile = load_profile("rtk3")
+    if review_calls is None:
+        return await service.extract_fields(text, profile), calls
+
+    def decision(**kwargs):
+        review_calls.append(kwargs["decisions_state"]["fields"])
+        return SimpleNamespace(parsed={"answers": {"pau_only_amount": {"type": "noul", "noul": .94}}})
+
+    monkeypatch.setattr(service.field_review, "request_decision", decision)
+    monkeypatch.setattr(service.field_review, "request_presence", lambda **kw: SimpleNamespace(parsed={
+        "answers": {k: {"type": "noul", "noul": .01} for k in kw["decisions_questions"]}}))
+    review = service.field_review.Review(text, profile, "rtk3", "run", "doc")
+    token = service.field_review.current.set(review)
+    try:
+        return await review.finish(await service.extract_fields(text, profile)), calls
+    finally:
+        service.field_review.current.reset(token)
 
 
 @pytest.mark.parametrize("direction", ["match", "regex", "model", "absent_date", "full_heading"])
@@ -252,7 +274,7 @@ async def test_targeted_distribution(monkeypatch, mode):
         scores.insert(0, (.95, .1))
     fields, calls = await extract(monkeypatch, data, scores, timeout=mode == "amount_timeout",
                                   amounts=[patch, patch | {"number": "Т-123"}])
-    assert calls[int(mode == "outside")][0] == ["common", "individual"]
+    assert calls[int(mode == "outside")] == (["common", "individual"], {"numbers": ["456"]})
     if mode == "disagreement":
         assert len(calls) == 1
         assert [r["claimed_amount"] for r in fields["claims"]["value"]] == ["100.00", None]
@@ -385,6 +407,7 @@ async def test_contract_request_limits(monkeypatch, mode):
 @pytest.mark.parametrize("deadline", [100, 102, "refusal", "refusal_no_details"])
 async def test_expired_clarification_does_not_start_backup(monkeypatch, deadline):
     import httpx
+
     from ocr_platform.services import llm_gateway
 
     calls = []
@@ -419,8 +442,9 @@ async def test_expired_clarification_does_not_start_backup(monkeypatch, deadline
 
 async def test_amount_allocation_alone_does_not_suppress_fallback(monkeypatch):
     import httpx
-    from ocr_platform.services import document_intel_service, llm_gateway
     from test_profile_recovery import BACKUP
+
+    from ocr_platform.services import document_intel_service, llm_gateway
 
     calls = []
     empty = {"claims": [], "claims_complete": False, "amount_allocation": "unknown",
@@ -447,6 +471,7 @@ async def test_amount_allocation_alone_does_not_suppress_fallback(monkeypatch):
 
 async def test_contract_clarifications_keep_document_out_of_mlflow(monkeypatch):
     from contextlib import nullcontext
+
     from ocr_platform.services import llm_gateway
 
     logged = []
@@ -463,6 +488,69 @@ async def test_contract_clarifications_keep_document_out_of_mlflow(monkeypatch):
             attempts=[{"model": "test", "status": "ok", "response": "private-marker"}],
             token_usage=None, avg_total_tokens=None, tags={"x": "private-marker"}, params={"y": "private-marker"})
         assert ("request_type", kind) in logged and "private-marker" not in repr(logged)
+
+
+async def test_individual_amounts_with_payment_orders(monkeypatch):
+    rows, patches = [], []
+    for ref, debt, penalty, fee, payment, pledge in (
+        (REFS[0], 100, 10, 3, 81, "unknown"), (REFS[1], 200, 20, 5, 82, "no"),
+    ):
+        _, number, _, date = ref.split()
+        total = f"{debt + penalty} руб."
+        principal = f"{debt} руб. основного долга"
+        sanction = f"{penalty} руб. неустойки"
+        duty = f"{fee} руб. государственной пошлины, уплаченной платежным поручением № {payment}"
+        if pledge == "unknown":
+            duty += " при подаче заявления"
+        breakdown = (f"по кредитному договору {ref} в размере {total}, из которых: "
+                     f"{principal}, {sanction}, а также {duty}")
+        order = f"Включить в третью очередь реестра требование ООО «Пример» {breakdown}."
+        row = claim(order, total)
+        row.update(contract={"name": "кредитному договору", "number": number, "date": date, "quote": ref},
+                   breakdown_quote=breakdown, pledge_resolution=pledge,
+                   pledge_quote="" if pledge == "unknown" else order, components=[
+                       {"kind": "principal", "amount": f"{debt} руб.", "quote": principal},
+                       {"kind": "sanction", "amount": f"{penalty} руб.", "quote": sanction},
+                       {"kind": "duty", "amount": f"{fee} руб.", "quote": duty},
+                   ])
+        rows.append(row)
+        patches.append({"number": number, "quote": f"{ref} в размере {total}", "components_complete": True,
+                        "components": row["components"], "included_total": row["included_total"],
+                        "total_scope": "without_duty"})
+    text = "\n".join(row["decision_quote"] for row in rows)
+    data = {"claims_complete": True, "claims": rows, "amount_allocation": "individual",
+            "amount_allocation_quote": text, "uncertainty": "",
+            "creditor": {"value": "ООО «Пример»", "quote": "ООО «Пример»"}}
+    allocations, reviews = [], []
+    reconcile = contracts.reconcile
+
+    async def observe(*args, **kwargs):
+        result = await reconcile(*args, **kwargs)
+        allocations.append(result)
+        return result
+
+    monkeypatch.setattr(contracts, "reconcile", observe)
+    fields, calls = await extract(monkeypatch, data, [(.1, .9)], order=text, review_calls=reviews, amounts=patches)
+    allocation, = allocations
+    summary = fields["claims"]
+    first, second = summary["value"]
+    keys = ("contract_number", "principal_debt", "financial_sanctions", "pau_only_amount", "claimed_amount", "total_amount")
+    assert tuple(first[k] for k in keys) == ("Т-123", "100.00", "10.00", "3.00", "110.00", "113.00")
+    assert tuple(second[k] for k in keys) == ("456", "200.00", "20.00", "5.00", "220.00", "225.00")
+    assert fields["total_claimed_amount"]["value"] == "330.00"
+    assert fields["creditor"]["value"] == "ООО «Пример»"
+    assert first["priority_queue"] == second["priority_queue"] == "3 очередь"
+    assert first["pledge_resolution"] is None and second["pledge_resolution"] == "no"
+    assert fields["secured_by_pledge"]["value"] is None
+    issues = profile_field_issues(fields, "rtk3")
+    pledge = [i for i in issues if i.field_name == "claims/0/pledge_resolution"]
+    assert pledge and review_requirement(1.0, pledge)[0] and review_requirement(1.0, issues)[0]
+    assert [r["pau_only_amount"]["row"] for r in reviews] == ["claims/1/components/2"]
+    requests = [(questions, state["numbers"]) for questions, state in calls]
+    assert allocation.individual == {0, 1}, (requests, allocation.issues, summary.get("validation_issue"))
+    assert not calls and not allocation.issues
+    assert "недостающими суммами" not in summary.get("validation_issue", "")
+    assert "привязка индивидуальных сумм" not in summary.get("validation_issue", "")
 
 
 async def test_direct_items_without_subtotals(monkeypatch):
