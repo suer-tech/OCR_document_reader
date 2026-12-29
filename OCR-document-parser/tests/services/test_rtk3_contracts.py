@@ -1,6 +1,7 @@
 """Contract reconciliation at the real extraction boundary with offline provider replies."""
 import json
 import re
+from decimal import Decimal
 from threading import Event
 from types import SimpleNamespace
 
@@ -29,9 +30,9 @@ def sample():
     return data
 
 
-async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=None, **replies):
+async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=None, review_decision=None, **replies):
     calls = []
-    scores = iter(decisions)
+    scores = None if callable(decisions) else iter(decisions)
     order = order or data["claims"][0]["decision_quote"]
 
     def gateway(**kwargs):
@@ -47,7 +48,7 @@ async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=N
             schema = json.dumps(kwargs["response_schema"], ensure_ascii=False)
             assert "Т-123" not in schema and DEBT not in schema and "01.01.2020" not in schema
             calls.append((list(questions), state["fields"]))
-            values = next(scores, "unexpected")
+            values = decisions(state["fields"]) if scores is None else next(scores, "unexpected")
             assert values != "unexpected", calls
             if values is None:
                 raise TimeoutError
@@ -78,6 +79,8 @@ async def extract(monkeypatch, data, decisions=(), *, order=None, review_calls=N
 
     def decision(**kwargs):
         review_calls.append(kwargs["decisions_state"]["fields"])
+        if review_decision:
+            return review_decision(**kwargs)
         return SimpleNamespace(parsed={"answers": {"pau_only_amount": {"type": "noul", "noul": .94}}})
 
     monkeypatch.setattr(service.field_review, "request_decision", decision)
@@ -488,6 +491,101 @@ async def test_contract_clarifications_keep_document_out_of_mlflow(monkeypatch):
             attempts=[{"model": "test", "status": "ok", "response": "private-marker"}],
             token_usage=None, avg_total_tokens=None, tags={"x": "private-marker"}, params={"y": "private-marker"})
         assert ("request_type", kind) in logged and "private-marker" not in repr(logged)
+
+
+@pytest.mark.parametrize("first_number", ["0101 P 223344", "0101 223344"], ids=["indexed", "numeric"])
+async def test_composite_contract_individual_amounts(monkeypatch, first_number):
+    creditor = "ООО «Пример»"
+    separate = f"Выделить в отдельное производство требование {creditor} по договору №303 от 05.06.2022."
+    rows = []
+    for name, marker, number, date, debt, penalty, fee, total in (
+        ("эмиссионного контракт", "№", first_number, "01.02.2020", 100, 10, 3, 110),
+        ("договору", "№ №", "202", "03.04.2021", 200, 20, 5, 221),
+    ):
+        ref = f"{marker}{number} от {date}"
+        principal = f"{debt} руб. основного долга"
+        sanction = f"{penalty} руб. неустойки"
+        duty = f"{fee} руб. государственной пошлины при подаче заявления"
+        if number == "202":
+            duty += ", уплаченной платежным поручением №82"
+        part = (f"{name} {ref} в размере {total} руб., из которых {principal}, {sanction}, а также {duty}")
+        row = claim("", f"{total} руб.")
+        row.update(contract={"name": name, "number": number, "date": date, "quote": ref},
+                   breakdown_quote=part, included_total={"value": f"{total} руб.", "quote": part}, components=[
+                       {"kind": "principal", "amount": f"{debt} руб.", "quote": principal},
+                       {"kind": "sanction", "amount": f"{penalty} руб.", "quote": sanction},
+                       {"kind": "duty", "amount": f"{fee} руб.", "quote": duty},
+                   ])
+        rows.append(row)
+    order = (f"Включить в третью очередь реестра требование {creditor} в размере _____ руб., в том числе:\n"
+             f"- по договору на предоставление возобновляемой кредитной линии путем подписания "
+             f"{rows[0]['breakdown_quote']};\n- по {rows[1]['breakdown_quote']}.")
+    for row in rows:
+        row.update(decision_quote=order, salary_quote=order)
+    data = {"claims_complete": True, "claims": rows, "amount_allocation": "individual",
+            "amount_allocation_quote": order, "uncertainty": "", "creditor": {"value": creditor, "quote": creditor}}
+    missing = {k: v for k, v in rows[0].items() if k in contracts.ObligationEvidence.model_fields}
+    patch = {"number": first_number, "quote": rows[0]["breakdown_quote"], "components_complete": True,
+             "components": rows[0]["components"][:2], "included_total": rows[0]["included_total"],
+             "total_scope": "without_duty"}
+
+    def scores(state):
+        if "numbers" in state:
+            return .36, .94
+        return ({first_number: .97, "202": .96, "303": .29, "0101": .84}[state["contract"]["number"]],)
+
+    def review_decision(**kwargs):
+        return SimpleNamespace(parsed={"answers": {
+            key: {"type": "noul", "noul": {"pledge_resolution": .33, "included_total": .91}[key]}
+            for key in kwargs["decisions_questions"]}})
+
+    allocations, evidence, reviews = [], [], []
+    reconcile, build = contracts.reconcile, service.build_fields
+
+    async def observe(*args, **kwargs):
+        result = await reconcile(*args, **kwargs)
+        allocations.append(result)
+        return result
+
+    def observe_build(document, *args, **kwargs):
+        evidence.append(document)
+        return build(document, *args, **kwargs)
+
+    monkeypatch.setattr(contracts, "reconcile", observe)
+    monkeypatch.setattr(service, "build_fields", observe_build)
+    fields, calls = await extract(monkeypatch, data, scores, order=separate + "\n" + order, review_calls=reviews,
+                                  review_decision=review_decision, missing_contract=missing, amounts=[patch])
+    allocation, = allocations
+    summary = fields["claims"]
+    issues = profile_field_issues(fields, "rtk3")
+    checks = summary["field_verifications"]
+    assert checks["claims/1/included_total"]["accepted"]
+    assert summary["value"][1]["included_total"] == "221 руб."
+    arithmetic = [i for i in issues if i.field_name == "claims" and "Компоненты не совпадают" in i.message]
+    assert arithmetic and review_requirement(1.0, arithmetic)[0]
+    for index in (0, 1):
+        path = f"claims/{index}/pledge_resolution"
+        assert not checks[path]["accepted"]
+        pledge = [i for i in issues if i.field_name == path]
+        assert pledge and review_requirement(1.0, pledge)[0]
+    assert [c.contract.model_dump() for c in evidence[-1].claims] == [r["contract"] for r in rows]
+    assert fields["creditor"]["value"] == creditor
+    assert fields["secured_by_pledge"]["value"] is None
+    keys = ("contract_number", "principal_debt", "financial_sanctions", "pau_only_amount", "priority_queue")
+    assert [tuple(r[k] for k in keys) for r in summary["value"]] == [
+        (first_number, "100.00", "10.00", "3.00", "3 очередь"),
+        ("202", "200.00", "20.00", "5.00", "3 очередь"),
+    ]
+    assert allocation.individual == {0, 1}, (allocation, [q for q, _ in calls], fields["total_claimed_amount"]["value"])
+    assert not allocation.missing and not allocation.covered_without_row and not allocation.proposals
+    assert not allocation.issues and not summary.get("evidence", {}).get("contract_proposals")
+    assert all(q == ["included"] and state["contract"]["number"] in {"303", "202"} for q, state in calls)
+    assert evidence[-1].claims_complete
+    assert "пропущенная строка" not in summary["validation_issue"]
+    assert "привязка индивидуальных сумм" not in summary["validation_issue"]
+    net = [Decimal(r["principal_debt"]) + Decimal(r["financial_sanctions"]) for r in summary["value"]]
+    assert [r["claimed_amount"] for r in summary["value"]] == [format(value, ".2f") for value in net]
+    assert fields["total_claimed_amount"]["value"] == format(sum(net), ".2f")
 
 
 async def test_individual_amounts_with_payment_orders(monkeypatch):

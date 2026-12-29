@@ -23,11 +23,16 @@ from ocr_platform.services.rtk3_evidence import (
     quoted,
 )
 from ocr_platform.services.rtk3_regex_candidates import (
+    BASIS_DATE,
     BASIS_DATE_LITERAL,
     BASIS_LIST_SEPARATOR,
 )
 
-_NUMBER = re.compile(r"(?:№|(?<!\w)N|#)\s*([\w/-]+(?:\.[\w/-]+)*)", re.IGNORECASE)
+# Only extend a number across spaces up to a literal «от <date>». A new N starts another reference.
+_NUMBER = re.compile(
+    rf"(?:№|(?<!\w)N|#)\s*([\w/-]+(?:\.[\w/-]+)*(?:(?:\s+(?!N\b)[a-zа-яё])?(?:\s+\d+)+(?={BASIS_DATE}))?)",
+    re.IGNORECASE,
+)
 _NAME = re.compile(
     r"\b(?:(?:кредитн\w* )?договор\w*(?: (?:о выпуске и обслуживании кредитн\w* карт\w*|(?:микро)?займ\w*))?"
     r"|эмиссионн\w+ контр?акт\w*|соглашени\w* о кредитовании)\s*:?\s*", re.IGNORECASE)
