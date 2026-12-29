@@ -432,6 +432,22 @@ def select_control_date(info: dict, candidates) -> None:
                 control_alternatives=[item.model_dump() for item in best if item is not chosen])
 
 
+_OBJECTION_TARGET = rf"(?:{_ADDRESSEE}|(?:конкурсному\s+)?кредитору)\b"
+_OBJECTION_LIST = re.compile(
+    rf"\b{_OBJECTION_TARGET}(?:(?:\s*,\s*|\s+и\s+){_OBJECTION_TARGET})+", re.IGNORECASE,
+)
+_OBJECTION_ROLE = re.compile(r"\b(должник|управляющ|кредитор)(?:у|ий|ему)?\b")
+
+
+def _enumerated_objections(recipient: str, event: str) -> bool:
+    # Compare distinct roles, not mentions of the creditor in the claim description.
+    roles = set(_OBJECTION_ROLE.findall(recipient.lower()))
+    return any(
+        len(roles.intersection(_OBJECTION_ROLE.findall(targets.lower()))) >= 2
+        for targets in _OBJECTION_LIST.findall(event)
+    ) and bool(re.search(rf"\b{_SUBMISSION}\b", event, re.IGNORECASE))
+
+
 def _validate_control(info: dict, operative: str, text: str) -> None:
     kind = info["control_kind"]
     quote = _quote(info, operative)
@@ -451,7 +467,8 @@ def _validate_control(info: dict, operative: str, text: str) -> None:
     recipient = info["control_recipient"]
     if kind == "objections":
         group = r"\b(?:участник|участвующ|лица(?:м|ми)?\b|кредитор(?:ы|ам|ов)\b)"
-        role = (re.search(group, recipient, re.I) and re.search(group, event, re.I)
+        collective = re.search(group, recipient, re.IGNORECASE) and re.search(group, event, re.IGNORECASE)
+        role = ((collective or _enumerated_objections(recipient, event))
                 and re.search(r"\bвозражени", re.sub(r"\bотзыв\w* на возражени\w*", "", event, flags=re.I), re.I))
     elif kind == "response":
         role = (_RECIPIENT.search(recipient) and re.search(_REVIEW_TARGET, event, re.I)

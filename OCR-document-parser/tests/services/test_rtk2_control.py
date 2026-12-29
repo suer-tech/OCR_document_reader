@@ -42,6 +42,71 @@ def test_control_priority(index):
     assert info["source"] == "resolutive_part" and "validation_issue" not in info
 
 
+@pytest.fixture(params=["incident", "separate_response"])
+def enumerated_objections(request):
+    from test_rtk2_contract import DUTY
+
+    prefix = TEXT.split("ОПРЕДЕЛИЛ:")[0]
+    if request.param == "incident":
+        # OCR0337: preserve the role order, inflections and date before the action.
+        event = ControlDate(
+            date="24.12.2026", kind="objections", page=1,
+            recipient="арбитражный управляющий, должник, конкурсный кредитор",
+            quote="Предложить арбитражному управляющему, должнику, конкурсному кредитору, при наличии "
+                  "мотивированных возражений в отношении требования кредитора в срок до 24.12.2026 "
+                  "представить в канцелярию арбитражного суда письменные возражения",
+        )
+        return prefix + "ОПРЕДЕЛИЛ:\n" + event.quote + " с приложением документов.\fРазъяснения.", event, ""
+    duty = DUTY.replace(" до 20.11.2026", "")
+    event = ControlDate(
+        date="24.12.2026", kind="objections", page=2, recipient="должник и финансовый управляющий",
+        quote="Должнику и финансовому управляющему представить возражения относительно требования "
+              "кредитора до 24.12.2026.",
+    )
+    return prefix + "\fОПРЕДЕЛИЛ:\n" + duty + "\n" + event.quote, event, duty
+
+
+def test_enumerated_objections(enumerated_objections):
+    text, event, _ = enumerated_objections
+    info = {"value": None}
+    select_control_date(info, [event])
+    assert info["value"] == event.date and info["control_kind"] == event.kind
+    assert info["control_recipient"] == event.recipient and info["control_page"] == event.page
+    assert info["evidence_quote"] == event.quote
+    guard_contract(text, {H: info})
+    assert "validation_issue" not in info, info.get("validation_issue")
+    assert info["value"] == event.date and info["source"] == "resolutive_part"
+    assert info["control_kind"] == event.kind and info["control_recipient"] == event.recipient
+    assert info["control_page"] == event.page and info["evidence_quote"] == event.quote
+
+
+@pytest.mark.asyncio
+async def test_enumerated_objections_delivery(monkeypatch, tmp_path, enumerated_objections):
+    text, event, duty = enumerated_objections
+    answer = rtk2_answer(
+        hearing_date=event.date, hearing_date_candidates=[event.model_dump()],
+        review_required=bool(duty), review_required_quote=duty or event.quote,
+    )
+    extraction = agent_transport(monkeypatch, [answer])
+    calls = decisions(monkeypatch, {H: score(.43)})
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert len(extraction) == 1
+    expected = {key: answer[key] for key in load_profile("rtk2")["fields"]}
+    expected["case_number"] = "А71-8761/2026"
+    assert len(expected) == 9
+    for data in (stored, returned["fields"], sent["fields"]):
+        assert {key: data[key]["value"] for key in expected} == expected
+        assert data["review_required"]["value"] is bool(duty)
+    questions = [key for _, body in calls for key in body["questions"]]
+    assert H not in questions, (questions, returned["human_review_reason"], returned["validation_issues"])
+    assert "validation_issue" not in stored[H] and stored[H]["source"] == "resolutive_part"
+    assert stored[H]["control_kind"] == event.kind and stored[H]["control_recipient"] == event.recipient
+    assert stored[H]["control_page"] == event.page and stored[H]["evidence_quote"] == event.quote
+    for public in (returned, sent):
+        assert public["validation_status"] == "ok" and not public["validation_issues"]
+        assert public["human_review_required"] is False and not public["human_review_reason"]
+
+
 @pytest.mark.asyncio
 async def test_control_delivery(monkeypatch, tmp_path):
     quote = TEXT.split("2. ")[-1]
