@@ -10,7 +10,7 @@ from ocr_platform.services.court_decision_legacy_rules import CASE_NUMBER_RE, MO
 from ocr_platform.services.rtk3_requisites import tax_identity, tax_name_matches
 
 REQUIRED_FIELDS = (
-    "case_number", "decision_date", "debtor_full_name", "procedure_type",
+    "case_number", "decision_date", "debtor_full_name",
     "creditor_name", "creditor_application_date", "review_required",
 )
 _NUMERIC_DATE = r"\d{1,2}(?P<sep>[./-])\d{1,2}(?P=sep)\d{4}"
@@ -401,7 +401,11 @@ def guard_filing(text: str, fields: dict[str, dict], pending_dates: dict | None)
 
 _CONTROL_RULES = {
     "scheduled": r"(?:назнач\w*[^;]{0,180}\bна|(?<!не )состоится|рассмотр\w*[^;]{0,100}\bна)\s*$",
-    "consideration_deadline": r"(?:предельный срок рассмотрения (?:обособленного спора|требования)\s*[:–—-]?|(?:рассмотр\w*|разрешения спора|резолютивной части)[^;]{0,240}(?:\bдо|не позднее))\s*$",
+    "consideration_deadline": (
+        r"(?:предельный срок рассмотрения (?:обособленного спора|требования|заявления)"
+        r"(?: в порядке [а-яё]+ производства)?\s*[:–—-]?"
+        r"|(?:рассмотр\w*|разрешения спора|резолютивной части)[^;]{0,240}(?:\bдо|не позднее))\s*$"
+    ),
     "consideration_after": r"(?:рассмотр\w*|требован\w*)[^;]{0,270}(?:после|не\s+ранее|начиная\s+с)\s*$",
     "objections": r"(?:до|не\s+позднее|по)\s*$",
     "response": r"(?:до|не\s+позднее|по)\s*$",

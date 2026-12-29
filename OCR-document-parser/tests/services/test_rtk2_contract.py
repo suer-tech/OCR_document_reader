@@ -343,7 +343,9 @@ async def test_individual_hearing_fallback(monkeypatch):
     monkeypatch.setattr(extraction_agent, "_get_lf_client", lambda: None)
     # Inspect before the hearing guard can overwrite the placeholder and conceal the defect.
     result = await extraction_agent._run_agent_extraction_impl(TEXT, requested, "rtk2", profile)
-    assert combined.await_count == 3 and generic.await_count == 2
+    # Both requested fields are optional, so the combined failure goes straight to individual extraction.
+    combined.assert_awaited_once()
+    assert generic.await_count == 2
     assert result["hearing_date"]["value"] is None and result["hearing_date"]["source"] == "rtk2_individual"
     assert result["procedure_type"]["value"] == "реализация имущества"
 

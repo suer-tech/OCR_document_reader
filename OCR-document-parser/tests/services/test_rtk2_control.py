@@ -553,6 +553,74 @@ async def test_corrected_header_with_absent_filing(monkeypatch):
     assert result["decision_date"]["field_verifications"]["decision_date"]["accepted"]
 
 
+@pytest.fixture
+def documentary_deadline():
+    limit = ControlDate(
+        date="04.03.2027", kind="consideration_deadline", recipient="Арбитражный суд", page=2,
+        quote="Предельный срок рассмотрения заявления в порядке документарного производства – 04 марта 2027 года.",
+    )
+    objections = ControlDate(
+        date="24.12.2026", kind="objections", recipient="Стороны (лица, участвующие в деле)", page=2,
+        quote="Стороны вправе представить возражения в срок до 24 декабря 2026 года.",
+    )
+    replies = ControlDate(
+        date="15.01.2027", kind="response", recipient=objections.recipient, page=2,
+        quote="Стороны вправе представить отзывы на возражения в срок до 15 января 2027 года.",
+    )
+    text = (
+        TEXT.split("ОПРЕДЕЛИЛ:")[0] + "ОПРЕДЕЛИЛ:\nРассмотреть спор без проведения судебного заседания.\f"
+        + objections.quote + "\n" + replies.quote + "\n" + limit.quote.replace(" –", "\n–")
+        + "\nЕсли отзыв на заявление поступил после истечения срока, он возвращается отправителю."
+    )
+    return text, [limit, objections, replies]
+
+
+def test_documentary_deadline(documentary_deadline):
+    text, candidates = documentary_deadline
+    limit = candidates[0]
+    info = {"value": None}
+    select_control_date(info, candidates)
+    assert info["value"] == "04.03.2027" and info["control_kind"] == "consideration_deadline"
+    assert info["control_recipient"] == limit.recipient and info["control_page"] == 2
+    assert info["evidence_quote"] == limit.quote
+    guard_contract(text, {H: info})
+    assert "validation_issue" not in info, info.get("validation_issue")
+    assert info["value"] == limit.date and info["source"] == "resolutive_part"
+    assert info["control_kind"] == limit.kind and info["control_page"] == 2
+    assert info["evidence_quote"] == limit.quote
+
+
+@pytest.mark.asyncio
+async def test_documentary_deadline_delivery(monkeypatch, tmp_path, documentary_deadline):
+    text, candidates = documentary_deadline
+    limit, objections, replies = candidates
+    review = "review_required"
+    quote = objections.quote + " " + replies.quote
+    answer = rtk2_answer(
+        hearing_date=limit.date, hearing_date_candidates=[item.model_dump() for item in candidates],
+        review_required=False, review_required_quote=quote,
+    )
+    agent_transport(monkeypatch, [answer])
+    calls = decisions(monkeypatch, {H: score(.95), review: score(.55)})
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    expected = {key: answer[key] for key in load_profile("rtk2")["fields"]}
+    expected["case_number"] = "А71-8761/2026"
+    assert len(expected) == 9
+    for data in (stored, returned["fields"], sent["fields"]):
+        assert {key: data[key]["value"] for key in expected} == expected
+        assert data[review]["value"] is False
+    for public in (returned, sent):
+        assert public["human_review_required"] is True
+        assert public["human_review_reason"] == "jev_field_requires_review"
+        assert [issue["field_name"] for issue in public["validation_issues"]] == [review]
+    assert not stored[review]["field_verifications"][review]["accepted"]
+    assert calls[-1][1]["state"] == {"document": text, "fields": {review: {"value": False, "quote": quote}}}
+    assert [list(body["questions"]) for _, body in calls] == [[review]]
+    assert "validation_issue" not in stored[H]
+    assert stored[H]["control_kind"] == limit.kind and stored[H]["control_page"] == 2
+    assert stored[H]["evidence_quote"] == limit.quote and stored[H]["source"] == "resolutive_part"
+
+
 def test_explicit_limit_after_objection_replies():
     limit = ControlDate(kind="consideration_deadline", recipient="суд", date="05.02.2027",
                         quote="Предельный срок рассмотрения обособленного спора 05.02.2027.")

@@ -69,6 +69,8 @@ review_required: boolean|null. true — суд разрешает, предла�
 
 Валидация и совместимость:
 Новые поля обязательны в составе результата, но неизвестные значения остаются null.
+Значение procedure_type необязательно. При его отсутствии сохраняй null без
+проверки наличия, дозаполнения или ручной сверки по этому полю.
 Если обязательное значение неизвестно, сведения противоречивы или review_required=null,
 validation_status=errors, human_review_required=true.
 Причина зависит от проверки (rtk2_requires_review или jev_field_requires_review).
