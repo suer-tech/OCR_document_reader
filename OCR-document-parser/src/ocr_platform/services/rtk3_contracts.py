@@ -6,6 +6,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Literal
 
+from pydantic import BaseModel, ConfigDict
+
 from ocr_platform.services.field_review import UNAVAILABLE
 from ocr_platform.services.rtk3_ambiguity import MAX_DECISIONS
 from ocr_platform.services.rtk3_evidence import (
@@ -24,7 +26,6 @@ from ocr_platform.services.rtk3_regex_candidates import (
     BASIS_DATE_LITERAL,
     BASIS_LIST_SEPARATOR,
 )
-from pydantic import BaseModel, ConfigDict
 
 _NUMBER = re.compile(r"(?:№|(?<!\w)N|#)\s*([\w/-]+(?:\.[\w/-]+)*)", re.IGNORECASE)
 _NAME = re.compile(
@@ -122,15 +123,17 @@ async def _check(ref, creditor, printed, act, ask, clarify):
     return included, covered, ""
 
 
-def _linked(claim: ClaimEvidence, number: str, act: AwardSource) -> bool:
+def _linked(claim: ClaimEvidence, number: str, act: AwardSource, contract_keys: set[str]) -> bool:
     local = claim.breakdown_quote or claim.decision_quote
-    return bool(_NUMBER.findall(compact(local)) == [compact(number)] and quoted(local, act.text)
+    # A clipped item can omit the shared contract heading and still include other numbered documents.
+    contracts = [key for key in _NUMBER.findall(compact(local)) if key in contract_keys]
+    return bool(contracts == [compact(number)] and quoted(local, act.text)
                 and (claim.components or claim.included_total.value)
                 and all(quoted(c.quote, local) and amount_supported(c.amount, c.quote) for c in claim.components)
                 and (not claim.included_total.value or amount_supported(claim.included_total.value, local)))
 
 
-async def _missing_amounts(result, claims, missing, act, clarify):
+async def _missing_amounts(result, claims, missing, act, clarify, contract_keys):
     requested = {compact(result.numbers[i]): i for i in missing}
     patches, route = await clarify("amounts", list[RowMoney], {
         "numbers": [result.numbers[i] for i in missing],
@@ -150,19 +153,19 @@ async def _missing_amounts(result, claims, missing, act, clarify):
             "components_complete": patch.components_complete, "included_total": patch.included_total,
             "total_scope": patch.total_scope,
         })
-        if (_linked(updated, result.numbers[i], act) and all(c in patch.components for c in old.components)
+        if (_linked(updated, result.numbers[i], act, contract_keys) and all(c in patch.components for c in old.components)
                 and (not old.included_total.value or old.included_total == patch.included_total)):
             claims[i] = updated
             result.routes.add(route)
             result.individual.add(i)
 
 
-async def _allocation(result, response, act, ask, clarify):
+async def _allocation(result, response, act, ask, clarify, contract_keys):
     claims = response["claims"]
     mode = response.get("amount_allocation")
     missing = []
     for i, row in enumerate(claims):
-        if _linked(row, result.numbers[i], act):
+        if _linked(row, result.numbers[i], act, contract_keys):
             result.individual.add(i)
         else:
             missing.append(i)
@@ -188,7 +191,7 @@ async def _allocation(result, response, act, ask, clarify):
             mode = "partial" if missing and result.individual and answers["common"] else "shared"
         else:
             if missing:
-                await _missing_amounts(result, claims, missing, act, clarify)
+                await _missing_amounts(result, claims, missing, act, clarify, contract_keys)
                 if not result.individual.intersection(missing) and not result.issues:
                     result.issues.append("JEV указал на разбивку, но цитаты с недостающими суммами не получены.")
             mode = "partial" if answers["common"] else "individual"
@@ -292,7 +295,7 @@ async def reconcile(response, act: AwardSource, creditor: str, ask, clarify) -> 
         if not covered:
             result.outside.add(index)
     if len(claims) > 1 or result.outside or len(found) > 1:
-        await _allocation(result, response, act, ask, clarify)
+        await _allocation(result, response, act, ask, clarify, found.keys() | counts.keys())
     else:
         result.individual.add(0)
     return result
