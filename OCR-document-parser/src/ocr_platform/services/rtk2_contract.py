@@ -432,6 +432,13 @@ def select_control_date(info: dict, candidates) -> None:
                 control_alternatives=[item.model_dump() for item in best if item is not chosen])
 
 
+# An impersonal receipt deadline names the court, not the senders.
+_COURT_OBJECTIONS = re.compile(
+    r"\bвозражения (?:относительно требования|на требование) (?:кредитора )?"
+    r"должны поступить (?:непосредственно )?в (?:арбитражный )?суд "
+    r"(?:до истечения (?:указанного )?срока\s*,?\s*(?:т\.\s*е\.|то есть) )?"
+    + _CONTROL_RULES["objections"], re.IGNORECASE,
+)
 _OBJECTION_TARGET = rf"(?:{_ADDRESSEE}|(?:конкурсному\s+)?кредитору)\b"
 _OBJECTION_LIST = re.compile(
     rf"\b{_OBJECTION_TARGET}(?:(?:\s*,\s*|\s+и\s+){_OBJECTION_TARGET})+", re.IGNORECASE,
@@ -460,16 +467,17 @@ def _validate_control(info: dict, operative: str, text: str) -> None:
     value = date_value(info["value"])
     # Do not attach a neighbouring duty or an appeal deadline to this event.
     clauses = re.split(r";\s*|(?<=\.)\s+(?=[А-ЯЁ])|,\s*(?=к (?:судебному )?заседанию)", quote)
-    event = next((part for part in clauses if any(
-        date_value(m[0]) == value and re.search(_CONTROL_RULES[kind], part[:m.start()], re.I)
-        for m in DATE.finditer(part)
-    )), "")
+    event, before_date = next((
+        (part, part[:m.start()]) for part in clauses for m in DATE.finditer(part)
+        if date_value(m[0]) == value and re.search(_CONTROL_RULES[kind], part[:m.start()], re.IGNORECASE)
+    ), ("", ""))
     recipient = info["control_recipient"]
     if kind == "objections":
         group = r"\b(?:участник|участвующ|лица(?:м|ми)?\b|кредитор(?:ы|ам|ов)\b)"
         collective = re.search(group, recipient, re.IGNORECASE) and re.search(group, event, re.IGNORECASE)
-        role = ((collective or _enumerated_objections(recipient, event))
-                and re.search(r"\bвозражени", re.sub(r"\bотзыв\w* на возражени\w*", "", event, flags=re.I), re.I))
+        without_replies = re.sub(r"\bотзыв\w* на возражени\w*", "", event, flags=re.IGNORECASE)
+        role = ((collective or _enumerated_objections(recipient, event) or _COURT_OBJECTIONS.search(before_date))
+                and re.search(r"\bвозражени", without_replies, re.IGNORECASE))
     elif kind == "response":
         role = (_RECIPIENT.search(recipient) and re.search(_REVIEW_TARGET, event, re.I)
                 and re.search(r"\bотзыв", event, re.I))

@@ -91,12 +91,65 @@ async def test_enumerated_objections_delivery(monkeypatch, tmp_path, enumerated_
     calls = decisions(monkeypatch, {H: score(.43)})
     returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
     assert len(extraction) == 1
+    _assert_objections_delivery(answer, event, bool(duty), calls, returned, sent, stored)
+
+
+@pytest.fixture
+def court_objections():
+    # OCR0366: both reports share the same impersonal court-receipt clause.
+    day = "24.12.2026"
+    event = ControlDate(
+        date=day, kind="objections", page=2, recipient="лица, участвующие в деле (в арбитражный суд)",
+        quote="Установить, что возражения относительно требования должны поступить "
+              f"непосредственно в арбитражный суд до истечения указанного срока , т.е. до {day} .",
+    )
+    response = ControlDate(
+        date=day, kind="response", page=2, recipient="должник, финансовый управляющий",
+        quote=f"Должнику, финансовому управляющему в срок до {day} представить письменный "
+              "мотивированный отзыв на требование кредитора.",
+    )
+    text = (TEXT.split("ОПРЕДЕЛИЛ:")[0] + "\fО П Р Е Д Е Л И Л :\n"
+            "Рассмотреть требование по истечении тридцати календарных дней со дня его предъявления.\n"
+            + event.quote.replace("поступить ", "поступить\n").replace(f"до {day}", f"до\n{day}")
+            + "\n" + response.quote)
+    return text, event, response
+
+
+def test_court_objections(court_objections):
+    text, event, response = court_objections
+    info = {"value": None}
+    select_control_date(info, [event, response])
+    expected = {"value": event.date, "control_kind": "objections", "control_page": 2,
+                "control_recipient": event.recipient, "evidence_quote": event.quote}
+    assert {key: info[key] for key in expected} == expected
+    assert not info["control_alternatives"]
+    guard_contract(text, {H: info})
+    assert "validation_issue" not in info, info.get("validation_issue")
+    assert {key: info[key] for key in expected} == expected
+    assert info["source"] == "resolutive_part"
+
+
+@pytest.mark.asyncio
+async def test_court_objections_delivery(monkeypatch, tmp_path, court_objections):
+    text, event, response = court_objections
+    answer = rtk2_answer(
+        hearing_date=event.date, hearing_date_candidates=[event.model_dump(), response.model_dump()],
+        review_required=True, review_required_quote=response.quote,
+    )
+    extraction = agent_transport(monkeypatch, [answer])
+    calls = decisions(monkeypatch, {H: score(.59)})
+    returned, sent, stored = await worker_result(monkeypatch, tmp_path, text)
+    assert len(extraction) == 1
+    _assert_objections_delivery(answer, event, True, calls, returned, sent, stored)
+
+
+def _assert_objections_delivery(answer, event, review_required, calls, returned, sent, stored):
     expected = {key: answer[key] for key in load_profile("rtk2")["fields"]}
     expected["case_number"] = "А71-8761/2026"
     assert len(expected) == 9
     for data in (stored, returned["fields"], sent["fields"]):
         assert {key: data[key]["value"] for key in expected} == expected
-        assert data["review_required"]["value"] is bool(duty)
+        assert data["review_required"]["value"] is review_required
     questions = [key for _, body in calls for key in body["questions"]]
     assert H not in questions, (questions, returned["human_review_reason"], returned["validation_issues"])
     assert "validation_issue" not in stored[H] and stored[H]["source"] == "resolutive_part"
