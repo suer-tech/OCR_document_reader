@@ -1,26 +1,30 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
-import json
-import httpx
 from pathlib import Path
+
+import httpx
 from openai import OpenAI
 
-from ocr_platform.observability import timeline, trace_http
 from ocr_platform.config.settings import get_settings
+from ocr_platform.observability import timeline, trace_http
 from ocr_platform.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
 
-def _clean_ocr_output(text: str) -> str:
+def _clean_ocr_output(text: str, *, json_with_boxes: bool) -> str:
     text = text.strip()
     # Удаляем маркеры markdown (```json ... ```)
     text = re.sub(r'^```(?:json)?\s*', '', text)
     text = re.sub(r'\s*```$', '', text)
     text = text.strip()
+
+    if not json_with_boxes:
+        return text
 
     try:
         data = json.loads(text)
@@ -86,7 +90,8 @@ def run_router_ai_ocr(file_path: str, ocr_config: dict | None = None) -> str:
     )
 
     prompt_text = "Extract all text from this document accurately. Preserve the reading order."
-    if ocr_config and ocr_config.get("output_format") == "json_with_boxes":
+    json_with_boxes = (ocr_config or {}).get("output_format") == "json_with_boxes"
+    if json_with_boxes:
         prompt_text = "Extract all text from this document accurately. Return a JSON array of objects. Each object must represent a text bounding box and have exactly two fields: 'box_2d' (an array of 4 coordinates [ymin, xmin, ymax, xmax]) and 'text_content' (the extracted raw text). Preserve the reading order."
 
     try:
@@ -113,7 +118,7 @@ def run_router_ai_ocr(file_path: str, ocr_config: dict | None = None) -> str:
         )
         extracted = resp.choices[0].message.content
         if extracted and extracted.strip():
-            cleaned = _clean_ocr_output(extracted)
+            cleaned = _clean_ocr_output(extracted, json_with_boxes=json_with_boxes)
             logger.info("router_ai_ocr_succeeded", file_path=file_path, text_length=len(cleaned))
             return cleaned
         timeline.model_outcome("ocr", [], model, error="empty_content")
